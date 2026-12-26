@@ -5,12 +5,14 @@
 //!
 //! [`NonlinearCircuit`]: crate::nonlinear::NonlinearCircuit
 use crate::{ElectricPotential, ElectricalImpedance};
+use tyche_core::{Counter, Seed, SplitMix64, UserDomain};
 mod sensitivity;
 pub use sensitivity::DividerSensitivity;
 mod study;
 pub use study::{Extreme, Probe, Samples, Sensitivity, Spread, Study, StudyError};
-mod uniform;
-use uniform::Uniform;
+
+const DIVIDER_DOMAIN: u64 = u64::from_le_bytes(*b"eldivtol");
+type DividerStream = Counter<UserDomain<DIVIDER_DOMAIN>, SplitMix64>;
 
 /// Closed resistance interval in ohms. Equal endpoints model a fixed resistor.
 #[derive(Clone, Copy)]
@@ -26,8 +28,8 @@ impl ResistorRange {
         (low > 0. && high.is_finite() && low <= high).then_some(Self { low, high })
     }
 
-    fn draw(self, rng: &mut Uniform) -> f64 {
-        (self.high - self.low).mul_add(rng.next(), self.low)
+    fn draw(self, unit: f64) -> f64 {
+        (self.high - self.low).mul_add(unit, self.low)
     }
 }
 
@@ -86,14 +88,20 @@ impl DividerTolerance {
         .map(|(u, l)| self.output(u, l))
     }
 
-    /// Stream independent uniform draws in upper/lower order. The seed initializes
-    /// SplitMix64; its high 53 bits map each draw into [0,1). Storage is constant.
+    /// Stream independent uniform draws in upper/lower order using Tyche's
+    /// domain-separated SplitMix64 counter stream. Its high 53 bits map each
+    /// draw into `[0, 1)`. Storage is constant.
     pub fn samples(
         &self,
         seed: u64,
         count: usize,
     ) -> impl ExactSizeIterator<Item = ElectricPotential> + '_ {
-        let mut rng = Uniform(seed);
-        (0..count).map(move |_| self.output(self.upper.draw(&mut rng), self.lower.draw(&mut rng)))
+        let seed = Seed::new(seed);
+        (0..count).map(move |draw| {
+            let draw = u64::try_from(draw).unwrap_or(u64::MAX);
+            let upper = DividerStream::unit::<f64>(seed, draw, 0);
+            let lower = DividerStream::unit::<f64>(seed, draw, 1);
+            self.output(self.upper.draw(upper), self.lower.draw(lower))
+        })
     }
 }

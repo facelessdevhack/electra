@@ -123,6 +123,7 @@ dependencies = [
  "athena-core",
  "electra-ac",
  "electra-network",
+ "tyche-core",
 ]
 
 [[package]]
@@ -784,6 +785,15 @@ dependencies = [
  "tracing",
  "tracing-core",
  "tracing-log",
+]
+
+[[package]]
+name = "tyche-core"
+version = "0.7.14"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "adbb0c4c1b0af5de5834fb36b75fa065f8c6ae49b401127b31762f1f0d1e8151"
+dependencies = [
+ "eunomia",
 ]
 
 [[package]]

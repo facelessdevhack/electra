@@ -1,9 +1,17 @@
 //! Tolerances of the parts of a whole circuit.
-use super::uniform::Uniform;
 use crate::nonlinear::{NewtonOptions, NonlinearCircuit, NonlinearError, Output, Slope, Varied};
 use crate::{Dimensionless, ElectricCurrent, ElectricPotential, Element};
 use aequitas::{Quantity, systems::si::dimensions};
 use std::{fmt, marker::PhantomData, num::NonZero, sync::Mutex, thread};
+use tyche_core::{
+    CheckedMoments, Counter, SampleVariance, Seed, SplitMix64, StandardNormal, UserDomain,
+};
+
+const STUDY_UNIFORM_DOMAIN: u64 = u64::from_le_bytes(*b"elstudyt");
+type StudyUniformStream = Counter<UserDomain<STUDY_UNIFORM_DOMAIN>, SplitMix64>;
+
+const STUDY_NORMAL_DOMAIN: u64 = u64::from_le_bytes(*b"elstudyn");
+type StudyNormalStream = Counter<UserDomain<STUDY_NORMAL_DOMAIN>, SplitMix64>;
 
 /// Most independent tolerances of a complete set of corners.
 const MOST_CORNERS: usize = 20;
@@ -297,12 +305,20 @@ impl<'c, 'm> Study<'c, 'm> {
     /// Draw every tolerance at random. A seed gives the same samples on every run, for any
     /// number of processors, and more draws extend the same sequence.
     pub fn monte_carlo(&self, seed: u64, draws: usize) -> Result<Samples, StudyError> {
+        let seed = Seed::new(seed);
         self.run(draws, |draw, settings| {
-            let mut random = Uniform::of_draw(seed, draw);
-            for (setting, factor) in settings.iter_mut().zip(&self.factors) {
+            let sample = u64::try_from(draw).unwrap_or(u64::MAX);
+            for (factor_idx, (setting, factor)) in
+                settings.iter_mut().zip(&self.factors).enumerate()
+            {
+                let factor_key = u64::try_from(factor_idx).unwrap_or(u64::MAX);
                 *setting = match factor.spread {
-                    Spread::Uniform => 2. * random.next() - 1.,
-                    Spread::Normal { deviations } => normal(&mut random, deviations.into_base()),
+                    Spread::Uniform => {
+                        2. * StudyUniformStream::unit::<f64>(seed, sample, factor_key) - 1.
+                    }
+                    Spread::Normal { deviations } => {
+                        normal(seed, sample, factor_key, deviations.into_base())
+                    }
                 };
             }
         })
@@ -445,14 +461,15 @@ impl<'c, 'm> Study<'c, 'm> {
 }
 
 /// Normal value between -1 and 1, which are `deviations` standard deviations from zero.
-fn normal(random: &mut Uniform, deviations: f64) -> f64 {
+fn normal(seed: Seed, sample: u64, factor: u64, deviations: f64) -> f64 {
+    let factor_seed = Seed::new(StudyNormalStream::word(seed, sample, factor));
+    let mut attempt = 0_u64;
     loop {
-        // Box and Muller. The logarithm needs a number above zero.
-        let radius = (-2. * (1. - random.next()).ln()).sqrt();
-        let value = radius * (std::f64::consts::TAU * random.next()).cos();
+        let value = StandardNormal::<f64, SplitMix64>::at(factor_seed, attempt, 0);
         if value.abs() <= deviations {
             return value / deviations;
         }
+        attempt = attempt.wrapping_add(1);
     }
 }
 
@@ -501,28 +518,29 @@ impl Samples {
         self.raw(probe).map(Quantity::from_base)
     }
 
-    /// Mean and sum of the squared differences from it, by Welford's recurrence.
-    fn moments<D>(&self, probe: Probe<D>) -> [f64; 3] {
-        self.raw(probe)
-            .fold([0.; 3], |[count, mean, squares], value| {
-                let count = count + 1.;
-                let before = value - mean;
-                let mean = mean + before / count;
-                [count, mean, squares + before * (value - mean)]
-            })
+    /// Online sample moments backed by Tyche's translation-stable accumulator.
+    fn moments<D>(&self, probe: Probe<D>) -> CheckedMoments<f64> {
+        let mut moments = CheckedMoments::new();
+        for value in self.raw(probe) {
+            let _ = moments.update(value);
+        }
+        moments
     }
 
     /// Mean value, zero without samples.
     #[must_use]
     pub fn mean<D>(&self, probe: Probe<D>) -> Quantity<f64, D> {
-        Quantity::from_base(self.moments(probe)[1])
+        Quantity::from_base(self.moments(probe).mean().unwrap_or(0.))
     }
 
     /// Standard deviation, estimated with one degree of freedom less than samples.
     #[must_use]
     pub fn deviation<D>(&self, probe: Probe<D>) -> Quantity<f64, D> {
-        let [count, _, squares] = self.moments(probe);
-        Quantity::from_base((squares / (count - 1.).max(1.)).sqrt())
+        let std_dev = self
+            .moments(probe)
+            .standard_deviation::<SampleVariance>()
+            .unwrap_or(0.);
+        Quantity::from_base(std_dev)
     }
 
     /// Least and largest value.
