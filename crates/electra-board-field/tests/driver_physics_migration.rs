@@ -1,0 +1,349 @@
+//! Differential parity tests for physics slices migrated from `kwavers-driver`.
+use aequitas::systems::si::quantities::{Area, ElectricCharge};
+use electra_ac::{
+    Capacitance, Dimensionless, ElectricCurrent, ElectricPotential, ElectricalImpedance, Frequency,
+    Inductance, Length, TemperatureDifference, ThermodynamicTemperature, Time,
+    conductor::ANNEALED_COPPER_RESISTIVITY,
+};
+use electra_board::{
+    board::{Board, LayerId, NetClassKind, Track},
+    geom::{Nm, Point},
+};
+use electra_board_field::{
+    ampacity, dielectric, pdn_budget, si_emi,
+    trace::{Bar, ShuntSection},
+};
+
+#[test]
+fn ampacity_skin_electromigration_and_via_mechanics_match_driver_formulas() {
+    // 1 A, 10 C rise, 1 oz external copper -> ~0.299 mm.
+    let w_ext = ampacity::ipc2221_min_width(
+        ElectricCurrent::from_base(1.),
+        TemperatureDifference::from_base(10.),
+        1.,
+        false,
+    );
+    let w_int = ampacity::ipc2221_min_width(
+        ElectricCurrent::from_base(1.),
+        TemperatureDifference::from_base(10.),
+        1.,
+        true,
+    );
+    assert!(
+        w_ext.to_mm() > 0.25 && w_ext.to_mm() < 0.35,
+        "w_ext={}",
+        w_ext.to_mm()
+    );
+    assert!(
+        w_int.0 > w_ext.0 * 2,
+        "internal tracks must be substantially wider"
+    );
+    assert_eq!(
+        ampacity::ipc2221_min_width(
+            ElectricCurrent::from_base(0.),
+            TemperatureDifference::from_base(10.),
+            1.,
+            false
+        ),
+        Nm(0)
+    );
+
+    let mut board = Board::new(());
+    let n_thin = board.add_net("N_THIN", NetClassKind::Power);
+    let n_ok = board.add_net("N_OK", NetClassKind::Power);
+    board.tracks.push(Track {
+        start: Point::new(Nm(0), Nm(0)),
+        end: Point::new(Nm::from_mm(5.), Nm(0)),
+        width: Nm::from_mm(0.15),
+        layer: LayerId(0),
+        net: n_thin,
+    });
+    board.tracks.push(Track {
+        start: Point::new(Nm(0), Nm::from_mm(2.)),
+        end: Point::new(Nm::from_mm(5.), Nm::from_mm(2.)),
+        width: Nm::from_mm(1.0),
+        layer: LayerId(0),
+        net: n_ok,
+    });
+    let deficits = ampacity::ampacity_check(
+        &board,
+        |_| ElectricCurrent::from_base(1.),
+        TemperatureDifference::from_base(10.),
+        1.,
+        false,
+    );
+    assert_eq!(deficits.len(), 1);
+    assert_eq!(deficits[0].net, n_thin);
+    assert!(deficits[0].actual.into_base() < deficits[0].required.into_base());
+
+    // Skin depth of copper at 2 MHz is ~46.7 um (IACS 1.7241e-8).
+    let d2m = ampacity::copper_skin_depth(Frequency::from_base(2e6)).into_base();
+    assert!((d2m - 46.7e-6).abs() < 1e-6, "d2m={d2m}");
+    let d100m = ampacity::copper_skin_depth(Frequency::from_base(100e6)).into_base();
+    assert!(d100m < d2m / 7.);
+
+    // AC resistance ratio limits.
+    let low = ampacity::foil_ac_resistance_factor(
+        Length::from_base(35e-6),
+        Frequency::from_base(10.),
+        ANNEALED_COPPER_RESISTIVITY,
+    )
+    .into_base();
+    assert!((low - 1.).abs() < 1e-12);
+    let high = ampacity::foil_ac_resistance_factor(
+        Length::from_base(35e-6),
+        Frequency::from_base(100e6),
+        ANNEALED_COPPER_RESISTIVITY,
+    )
+    .into_base();
+    assert!(high > 2.5, "high={high}");
+
+    // Black's equation: halving J at fixed T with n=2 quadruples MTTF.
+    let mttf = ampacity::black_mttf_relative(
+        20.,
+        ThermodynamicTemperature::from_base(358.15),
+        10.,
+        ThermodynamicTemperature::from_base(358.15),
+        2.,
+        0.9,
+    )
+    .into_base();
+    assert!((mttf - 4.).abs() < 1e-12);
+
+    assert!(
+        (ampacity::annular_ring(Length::from_base(0.6e-3), Length::from_base(0.3e-3)).into_base()
+            - 0.15e-3)
+            .abs()
+            < 1e-12
+    );
+    assert!(
+        (ampacity::pth_aspect_ratio(Length::from_base(1.6e-3), Length::from_base(0.2e-3))
+            .into_base()
+            - 8.)
+            .abs()
+            < 1e-12
+    );
+}
+
+#[test]
+fn dielectric_ipc2221_paschen_and_caf_match_driver_contracts() {
+    let cases = [
+        (15., 0.1e-3),
+        (30., 0.1e-3),
+        (50., 0.6e-3),
+        (100., 0.6e-3),
+        (150., 0.6e-3),
+        (170., 1.25e-3),
+        (250., 1.25e-3),
+        (300., 1.25e-3),
+        (500., 2.5e-3),
+        (1000., 5.0e-3),
+    ];
+    for (v, want_m) in cases {
+        let got = dielectric::ipc2221_min_spacing(ElectricPotential::from_base(v)).into_base();
+        assert!(
+            (got - want_m).abs() < 1e-12,
+            "v={v} got={got} want={want_m}"
+        );
+    }
+
+    let (vmin, pd_min) = dielectric::paschen_min_air();
+    // Analytic minimum for A=15, B=365, gamma=0.01: pd* = e*ln(101)/15, V_min = 365*pd*.
+    let want_pd = std::f64::consts::E * 101_f64.ln() / 15.;
+    let want_vmin = 365. * want_pd;
+    assert!(
+        (vmin.into_base() - want_vmin).abs() < 1e-12,
+        "vmin={vmin:?} want={want_vmin}"
+    );
+    assert!(
+        (pd_min - want_pd).abs() < 1e-12,
+        "pd_min={pd_min} want={want_pd}"
+    );
+    assert!(!dielectric::air_breakdown_possible(
+        ElectricPotential::from_base(150.)
+    ));
+    assert!(dielectric::air_breakdown_possible(
+        ElectricPotential::from_base(400.)
+    ));
+
+    let caf = dielectric::caf_ttf_relative(
+        Length::from_base(0.5e-3),
+        ElectricPotential::from_base(100.),
+        Length::from_base(1.0e-3),
+        ElectricPotential::from_base(200.),
+    )
+    .into_base();
+    assert!((caf - 2.).abs() < 1e-12);
+}
+
+#[test]
+fn pdn_budget_resonance_holdup_and_cavity_modes() {
+    let zt = pdn_budget::target_impedance(
+        ElectricPotential::from_base(0.05),
+        ElectricCurrent::from_base(2.),
+    )
+    .into_base();
+    assert!((zt - 0.025).abs() < 1e-12);
+
+    let c_hold = pdn_budget::holdup_capacitance(
+        ElectricCurrent::from_base(1.5),
+        Time::from_base(10e-6),
+        ElectricPotential::from_base(0.5),
+    )
+    .into_base();
+    assert!((c_hold - 30e-6).abs() < 1e-12);
+
+    let srf = pdn_budget::self_resonant_frequency(
+        Inductance::from_base(0.5e-9),
+        Capacitance::from_base(100e-9),
+    )
+    .into_base();
+    assert!((srf - 22.5079e6).abs() < 1e4, "srf={srf}");
+
+    let far = pdn_budget::anti_resonance_frequency(
+        Inductance::from_base(10e-9),
+        Capacitance::from_base(100e-9),
+    )
+    .into_base();
+    assert!((far - 5.0329e6).abs() < 1e3, "far={far}");
+
+    let d_max = pdn_budget::max_decoupling_distance(
+        Capacitance::from_base(100e-9),
+        Frequency::from_base(10e6),
+        0.5e-6, // 0.5 nH/mm
+        Inductance::from_base(0.5e-9),
+    )
+    .into_base();
+    assert!(d_max > 0.003 && d_max < 0.006, "d_max={d_max}");
+
+    let f10 = pdn_budget::plane_resonance(
+        Length::from_base(0.1),
+        Length::from_base(0.08),
+        Dimensionless::from_base(4.3),
+        1,
+        0,
+    )
+    .into_base();
+    assert!((f10 - 722.8e6).abs() < 1e6, "f10={f10}");
+}
+
+#[test]
+fn si_and_emi_models_match_bem_and_closed_forms() {
+    let w = Length::from_base(0.35e-3);
+    let h = Length::from_base(0.20e-3);
+    let er = Dimensionless::from_base(4.3);
+    let z_hammerstad = si_emi::microstrip_impedance(w, h, er).into_base();
+
+    let plane = Bar {
+        bottom: Length::from_base(0.),
+        width: Length::from_base(10e-3),
+        thickness: Length::from_base(0.035e-3),
+    };
+    let track = Bar {
+        bottom: Length::from_base(0.235e-3),
+        width: w,
+        thickness: Length::from_base(0.035e-3),
+    };
+    let z_bem = ShuntSection::microstrip(track, plane, er)
+        .unwrap()
+        .characteristic_impedance()
+        .into_base();
+    assert!(
+        ((z_hammerstad - z_bem) / z_bem).abs() < 0.12,
+        "z_h={z_hammerstad} z_bem={z_bem}"
+    );
+
+    let z_sl = si_emi::stripline_impedance(
+        Length::from_base(0.2e-3),
+        Length::from_base(0.035e-3),
+        Length::from_base(0.5e-3),
+        er,
+    )
+    .into_base();
+    assert!(z_sl > 30. && z_sl < 70., "z_sl={z_sl}");
+
+    let k = si_emi::crosstalk_coupling(Length::from_base(0.4e-3), h).into_base();
+    assert!((k - 0.2).abs() < 1e-12);
+    let z_diff =
+        si_emi::differential_microstrip_impedance(w, h, Length::from_base(0.4e-3), er).into_base();
+    assert!((z_diff - 2. * z_hammerstad * (1. - k)).abs() < 1e-12);
+
+    let zm = si_emi::branch_match_impedance(
+        ElectricalImpedance::from_base(50.),
+        Dimensionless::from_base(0.2),
+    )
+    .into_base();
+    assert!((zm - 75.).abs() < 1e-12);
+
+    assert!(
+        (si_emi::channel_operating_margin_db(
+            ElectricPotential::from_base(10.),
+            ElectricPotential::from_base(1.)
+        ) - 20.)
+            .abs()
+            < 1e-12
+    );
+    assert!(si_emi::within_skew(
+        Length::from_base(0.006),
+        Length::from_base(0.0063),
+        w,
+        h,
+        er,
+        Time::from_base(5e-12)
+    ));
+    let deg = si_emi::risetime_degradation_ps_per_m(
+        Length::from_base(0.3e-3),
+        Length::from_base(1.0e-3),
+        er,
+        Dimensionless::from_base(0.02),
+        Frequency::from_base(1e9),
+        1.,
+    );
+    assert!(deg > 100. && deg < 1000., "deg={deg}");
+
+    // 50 pF * 150 V / 5 ns = 1.5 A.
+    let i_cap = si_emi::capacitive_drive_current(
+        Capacitance::from_base(50e-12),
+        ElectricPotential::from_base(150.),
+        Time::from_base(5e-9),
+    )
+    .into_base();
+    assert!((i_cap - 1.5).abs() < 1e-12);
+    let v_ov = si_emi::inductive_overshoot(
+        Inductance::from_base(10e-9),
+        ElectricCurrent::from_base(1.5),
+        Time::from_base(5e-9),
+    )
+    .into_base();
+    assert!((v_ov - 3.).abs() < 1e-12);
+
+    let p_sw = si_emi::switching_loss(
+        Frequency::from_base(2e6),
+        Capacitance::from_base(50e-12),
+        ElectricPotential::from_base(150.),
+    )
+    .into_base();
+    assert!((p_sw - 2.25).abs() < 1e-12);
+    let p_gate = si_emi::gate_drive_power(
+        ElectricCharge::from_base(10e-9),
+        ElectricPotential::from_base(10.),
+        Frequency::from_base(2e6),
+    )
+    .into_base();
+    assert!((p_gate - 0.2).abs() < 1e-12);
+    let p_rr = si_emi::reverse_recovery_loss(
+        ElectricCharge::from_base(5e-9),
+        ElectricPotential::from_base(150.),
+        Frequency::from_base(2e6),
+    )
+    .into_base();
+    assert!((p_rr - 1.5).abs() < 1e-12);
+
+    let emi = si_emi::radiated_emi_dbuv_m(
+        Frequency::from_base(2e6),
+        Area::from_base(100e-6),
+        ElectricCurrent::from_base(1.5),
+        Length::from_base(3.),
+    );
+    assert!(emi.is_finite() && emi > 0. && emi < 80., "emi={emi}");
+}
