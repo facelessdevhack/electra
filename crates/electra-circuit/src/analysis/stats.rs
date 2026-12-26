@@ -3,33 +3,12 @@ use crate::ElectricPotential;
 use crate::analysis::mna::nonlinear::{NewtonOptions, NonlinearError};
 use crate::netlist::{Overrides, OwnedNonlinearPoint, ParseError, parse_nonlinear};
 use std::collections::BTreeMap;
-use std::f64::consts::TAU;
+use tyche_core::{
+    CheckedMoments, Counter, SampleVariance, Seed, SplitMix64, StandardNormal, UserDomain,
+};
 
-/// Zero-dependency deterministic SplitMix64 PRNG.
-struct SplitMix64(u64);
-
-impl SplitMix64 {
-    fn next_u64(&mut self) -> u64 {
-        self.0 = self.0.wrapping_add(0x9e37_79b9_7f4a_7c15);
-        let mut z = self.0;
-        z = (z ^ (z >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
-        z = (z ^ (z >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
-        z ^ (z >> 31)
-    }
-
-    /// Uniform sample in `(0, 1]`.
-    fn uniform_open01(&mut self) -> f64 {
-        let bits = self.next_u64() >> 11; // 53 bits
-        ((bits + 1) as f64) * (1. / ((1u64 << 53) as f64))
-    }
-
-    /// Standard normal sample via Box-Muller transform.
-    fn standard_normal(&mut self) -> f64 {
-        let u1 = self.uniform_open01();
-        let u2 = self.uniform_open01();
-        (-2. * u1.ln()).sqrt() * (TAU * u2).cos()
-    }
-}
+const MC_UNIFORM_DOMAIN: u64 = u64::from_le_bytes(*b"elmcunif");
+type McUniformStream = Counter<UserDomain<MC_UNIFORM_DOMAIN>, SplitMix64>;
 
 /// Parameter variation distribution for [`monte_carlo`].
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -51,14 +30,16 @@ pub enum ParamDistribution {
 }
 
 impl ParamDistribution {
-    fn sample(self, rng: &mut SplitMix64) -> f64 {
+    fn sample(self, seed: Seed, trial: u64, param_idx: u64) -> f64 {
         match self {
-            Self::Gaussian { nominal, sigma } => nominal + sigma * rng.standard_normal(),
+            Self::Gaussian { nominal, sigma } => {
+                nominal + sigma * StandardNormal::<f64, SplitMix64>::at(seed, trial, param_idx)
+            }
             Self::Uniform {
                 nominal,
                 half_width,
             } => {
-                let u = 2. * rng.uniform_open01() - 1.;
+                let u = 2. * McUniformStream::open_unit::<f64>(seed, trial, param_idx) - 1.;
                 nominal + half_width * u
             }
         }
@@ -345,42 +326,63 @@ pub fn monte_carlo(
             )));
         }
     }
-    let mut rng = SplitMix64(spec.seed);
-    let mut samples: BTreeMap<String, Vec<f64>> = BTreeMap::new();
-    for _ in 0..spec.trials {
+    struct Accumulator {
+        moments: CheckedMoments<f64>,
+        min: f64,
+        max: f64,
+    }
+    let seed = Seed::new(spec.seed);
+    let mut samples: BTreeMap<String, Accumulator> = BTreeMap::new();
+    for trial in 0..spec.trials {
+        let trial_key = u64::try_from(trial).unwrap_or(u64::MAX);
         let overrides: Vec<(String, f64)> = spec
             .distributions
             .iter()
-            .map(|(name, dist)| (name.clone(), dist.sample(&mut rng)))
+            .enumerate()
+            .map(|(param_idx, (name, dist))| {
+                let param_key = u64::try_from(param_idx).unwrap_or(u64::MAX);
+                (name.clone(), dist.sample(seed, trial_key, param_key))
+            })
             .collect();
         let pt = solve(deck_text, &overrides, None, options)?;
         for (node, v) in pt.volts {
             if node.as_ref() != "0" {
-                samples
+                let val = v.into_base();
+                let acc = samples
                     .entry(node.to_string())
-                    .or_default()
-                    .push(v.into_base());
+                    .or_insert_with(|| Accumulator {
+                        moments: CheckedMoments::new(),
+                        min: f64::INFINITY,
+                        max: f64::NEG_INFINITY,
+                    });
+                acc.moments
+                    .update(val)
+                    .map_err(|e| NonlinearError::Source(e.to_string()))?;
+                acc.min = acc.min.min(val);
+                acc.max = acc.max.max(val);
             }
         }
     }
     let mut nodes = BTreeMap::new();
-    for (name, vals) in samples {
-        let n = vals.len() as f64;
-        let mean = vals.iter().sum::<f64>() / n;
-        let var = if vals.len() > 1 {
-            vals.iter().map(|v| (v - mean).powi(2)).sum::<f64>() / (n - 1.)
+    for (name, acc) in samples {
+        let mean = acc
+            .moments
+            .mean()
+            .map_err(|e| NonlinearError::Source(e.to_string()))?;
+        let std_dev = if acc.moments.count() > 1 {
+            acc.moments
+                .standard_deviation::<SampleVariance>()
+                .map_err(|e| NonlinearError::Source(e.to_string()))?
         } else {
             0.
         };
-        let min = vals.iter().copied().fold(f64::INFINITY, f64::min);
-        let max = vals.iter().copied().fold(f64::NEG_INFINITY, f64::max);
         nodes.insert(
             name,
             NodeStats {
                 mean: ElectricPotential::from_base(mean),
-                std_dev: ElectricPotential::from_base(var.sqrt()),
-                min: ElectricPotential::from_base(min),
-                max: ElectricPotential::from_base(max),
+                std_dev: ElectricPotential::from_base(std_dev),
+                min: ElectricPotential::from_base(acc.min),
+                max: ElectricPotential::from_base(acc.max),
             },
         );
     }
