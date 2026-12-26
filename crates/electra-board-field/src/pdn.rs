@@ -1,12 +1,12 @@
 //! Board-geometry parasitics for capacitor-bank comparisons.
 use electra_ac::{
-    Capacitance, Complex64, ElectricalImpedance, Frequency, Inductance, Length,
+    AngularFrequency, Capacitance, Complex64, ElectricalImpedance, Frequency, Inductance, Length,
     conductor::{ConductorError, ImpedancePerLength, Metal, RoundWire, Tube},
     pdn::{BankError, CapacitorBranch, SeriesCapacitor},
 };
 
 use aequitas::systems::si::constants::VACUUM_PERMEABILITY;
-use std::f64::consts::{PI, TAU};
+use std::f64::consts::PI;
 
 /// Invalid geometry, component input, or unrepresentable impedance.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -145,7 +145,8 @@ impl ViaPair {
         if !hertz.is_finite() || hertz <= 0.0 {
             return Err(PdnError::DynamicRange);
         }
-        let reactance = TAU * hertz * self.inductance.into_base();
+        let reactance =
+            AngularFrequency::from_frequency(frequency).into_base() * self.inductance.into_base();
         if !reactance.is_finite() || reactance <= 0.0 {
             return Err(PdnError::DynamicRange);
         }

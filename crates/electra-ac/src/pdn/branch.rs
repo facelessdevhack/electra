@@ -55,9 +55,9 @@ impl SeriesCapacitor {
 impl CapacitorBranch for SeriesCapacitor {
     #[inline]
     fn impedance(self, frequency: Frequency) -> Result<ElectricalImpedance<Complex64>, BankError> {
-        let inductive: ElectricalImpedance = (frequency * self.esl) * std::f64::consts::TAU;
-        let susceptance: ElectricConductance =
-            (frequency * self.capacitance) * std::f64::consts::TAU;
+        let tau = crate::angular::cycle();
+        let inductive: ElectricalImpedance = (frequency * self.esl) * tau;
+        let susceptance: ElectricConductance = (frequency * self.capacitance) * tau;
         let capacitive = susceptance.into_base().recip();
         let reactance = inductive.into_base() - capacitive;
         if !reactance.is_finite()
@@ -117,7 +117,7 @@ impl CapacitorBranch for DissipativeCapacitor {
         let lossless = self.series.impedance(frequency)?;
         // 1/(jwC) (1/k - 1), so that the reactance keeps the digits of ESL and C.
         let susceptance: ElectricConductance =
-            (frequency * self.series.capacitance) * std::f64::consts::TAU;
+            (frequency * self.series.capacitance) * crate::angular::cycle();
         let excess = (Complex64::from(1.) - factor) / factor / susceptance.into_base();
         Ok(lossless + ElectricalImpedance::from_base(Complex64::new(excess.im, -excess.re)))
     }

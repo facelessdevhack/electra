@@ -6,5 +6,5 @@ mod section;
 mod step;
 pub use cable::{CoaxCable, LineCoefficients};
 pub use line::{Line, TwoPort};
-pub use model::DelayedReciprocalModel;
+pub use model::{DelayedReciprocalModel, EvenModeGain, OddModeGain};
 pub use section::CoaxSection;
