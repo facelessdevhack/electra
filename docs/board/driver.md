@@ -8,6 +8,12 @@ The source baseline is [kwavers 34fa3f47](https://github.com/ryancinsight/kwaver
 | `board` | Nets, layer IDs, pad connectivity, tracks, vias, zone boundaries and storage | `board::Board` specializes the shared storage to the driver grid. Routing, audit, fabrication, simulation and IO continue to use that alias. |
 | `place` | Role classification, placement rotation and legal rotation policy | The driver owns footprint catalogues, the annealing schedule and its physics-guided placement objectives. |
 | `route` | Midpoint and per-layer electrical trace length in original segment order | Pair auditing, coupled routing and the negotiated-congestion search remain in the driver. |
+| `dfm` | Generic `Board<S>` DFM passes: collinear merge, body-junction splits, dangling-stub trim, via dedup, teardrops, plane distribution, corner mitering, clearance-bounded widening, quietest layer, and ground pour | Grid-coupled `pad_entry_stubs`, `remove_orphan_copper`, and diagonal cleanup remain queued for Phase 3. |
+| `electra-board-field::{ampacity, dielectric, pdn_budget, si_emi}` | Aequitas-typed IPC-2221 ampacity/spacing, skin depth, foil AC resistance, Black electromigration, Paschen air breakdown, CAF lifetime, PDN budget/resonance, Hammerstad/Wadell impedance, crosstalk/skew, switching losses, and CISPR-22 loop EMI | Consumer cut-over wrappers in `repos/kwavers` are queued until its working tree is clean. |
 | `kicad` | Deterministic sequence UUID formatting and duplicate UUID audit | Driver board and schematic writers retain their emission order and generator/version conventions. |
+
+See [kwavers-driver-migration.md](kwavers-driver-migration.md) for the full
+Phase 1–6 vertical-slice ledger, Aequitas SI type mapping, and permanent
+domain boundary.
 
 The board owns its copper vectors exactly once. The grid type is chosen at compile time. Net-domain classification walks the original name without allocating uppercase text or a token vector. The UUID audit borrows each unique value and allocates output strings only for duplicates.
