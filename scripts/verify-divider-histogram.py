@@ -1,24 +1,24 @@
-"""Exact integer reference for the v0.5 divider histogram regression."""
-from itertools import count
+"""Exact integer reference for the divider histogram regression using Tyche's SplitMix64 counter stream."""
 
 MASK = 2**64 - 1
 SCALE = 2**53
+TAG = int.from_bytes(b"eldivtol", "little")
+INDEX_STEP = 0x9E3779B97F4A7C15
+DRAW_STEP = 0xD1B54A32D192ED03
 
 
-def draws(seed):
-    for index in count(1):
-        word = (seed + index * 0x9e3779b97f4a7c15) & MASK
-        word = ((word ^ (word >> 30)) * 0xbf58476d1ce4e5b9) & MASK
-        word = ((word ^ (word >> 27)) * 0x94d049bb133111eb) & MASK
-        yield (word ^ (word >> 31)) >> 11
+def word(seed, index, draw):
+    key = (seed + TAG + index * INDEX_STEP + draw * DRAW_STEP) & MASK
+    z = ((key ^ (key >> 30)) * 0xBF58476D1CE4E5B9) & MASK
+    z = ((z ^ (z >> 27)) * 0x94D049BB133111EB) & MASK
+    return (z ^ (z >> 31)) >> 11
 
 
 if __name__ == "__main__":
-    stream = draws(2026)
     bins = [0] * 6
-    for _ in range(16384):
-        upper = 950 * SCALE + 100 * next(stream)
-        lower = 1900 * SCALE + 200 * next(stream)
+    for index in range(16384):
+        upper = 950 * SCALE + 100 * word(2026, index, 0)
+        lower = 1900 * SCALE + 200 * word(2026, index, 1)
         # Compare exact tap voltage to each threshold in tenths of a volt.
         slot = sum(90 * lower >= t * (upper + lower) for t in range(58, 63))
         bins[slot] += 1

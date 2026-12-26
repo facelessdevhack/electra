@@ -30,7 +30,7 @@ fn corners_and_replayed_histogram_match_independent_reference() {
             let slot = [5.8, 5.9, 6., 6.1, 6.2].partition_point(|&edge| edge <= v);
             bins[slot] += 1;
         }
-        assert_eq!(bins, [5, 2023, 6166, 6162, 2028, 0]);
+        assert_eq!(bins, [2, 2107, 6161, 6123, 1991, 0]);
     }
 }
 #[test]
