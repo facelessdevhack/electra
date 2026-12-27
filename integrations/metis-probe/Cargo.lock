@@ -532,6 +532,7 @@ dependencies = [
 name = "electra-metis-probe"
 version = "0.9.0"
 dependencies = [
+ "aequitas 0.14.0",
  "electra-ac",
  "electra-board",
  "electra-board-field",

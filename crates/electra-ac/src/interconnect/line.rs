@@ -1,9 +1,9 @@
 use super::CoaxSection;
+use crate::angular::angular;
 use crate::{
     Capacitance, Complex64, ElectricConductance, ElectricalImpedance, Frequency, Inductance,
     Length, Time,
 };
-use std::f64::consts::TAU;
 
 /// Uniform line described by its four integrated RLGC parameters over the route.
 #[derive(Clone, Copy, Debug)]
@@ -73,7 +73,7 @@ impl Line {
     /// `sinh(gamma) / gamma`, so an electrically short route, or one whose
     /// characteristic impedance is far from the reference, keeps its reflection.
     pub fn at(self, frequency: Frequency, reference: ElectricalImpedance) -> Option<TwoPort> {
-        let w = TAU * frequency.into_base();
+        let w = angular(frequency).into_base();
         let reference = reference.into_base();
         if !w.is_finite() || w <= 0. || !reference.is_finite() || reference <= 0. {
             return None;

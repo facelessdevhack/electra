@@ -11,6 +11,7 @@
 //! assert!((point.magnitude().into_base() - std::f64::consts::FRAC_1_SQRT_2).abs() < 1e-14);
 //! # Ok::<(), electra_ac::AcError>(())
 //! ```
+mod angular;
 pub mod conductor;
 pub mod dielectric;
 mod error;
@@ -30,13 +31,16 @@ pub mod touchstone;
 pub mod vector_fit;
 pub use summation::PhasorSum;
 
+pub use aequitas::Quantity;
+pub use aequitas::systems::si::levels::{AmplitudeLevel, Decibel, Neper};
 pub use aequitas::systems::si::quantities::{
-    Angle, BeamFlexuralRigidity, Capacitance, Dimensionless, ElasticModulus, ElectricConductance,
-    ElectricCurrent, ElectricDipoleMoment, ElectricFieldStrength, ElectricPotential,
-    ElectricalImpedance, Energy, Force, Frequency, Inductance, Length, LengthPerElectricPotential,
-    MagneticPermeability, Permittivity, Power, Pressure, ReciprocalTemperature,
-    TemperatureDifference, ThermodynamicTemperature, Time, Torque,
+    Angle, AngularFrequency, BeamFlexuralRigidity, Capacitance, Dimensionless, ElasticModulus,
+    ElectricConductance, ElectricCurrent, ElectricDipoleMoment, ElectricFieldStrength,
+    ElectricPotential, ElectricalImpedance, Energy, Force, Frequency, Inductance, Length,
+    LengthPerElectricPotential, MagneticPermeability, Permittivity, Power, Pressure,
+    ReciprocalTemperature, TemperatureDifference, ThermodynamicTemperature, Time, Torque,
 };
+pub use aequitas::systems::si::units::Millimeter;
 pub use error::AcError;
 pub use eunomia::Complex64;
 pub use ladder::{RcLadder, Stage, noise};
