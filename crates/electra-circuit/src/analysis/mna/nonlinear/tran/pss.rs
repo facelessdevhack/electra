@@ -408,10 +408,12 @@ impl Shooting<'_, '_, '_, '_> {
             let settled = size <= tolerance || (size <= 1e-5 && size > 0.5 * last);
             last = size;
             let mut share = 1.;
+            let mut evaluated = false;
             loop {
                 let parts = charges.iter().zip(&step);
                 let next: Vec<f64> = parts.map(|(q, d)| q + share * d).collect();
                 if let Ok(mut found) = self.lap(&next, acts) {
+                    evaluated = true;
                     if settled {
                         let left = largest(&solver.step(&found.end, &next), &sizes);
                         found.left = left;
@@ -429,6 +431,12 @@ impl Shooting<'_, '_, '_, '_> {
                 }
                 share *= 0.5;
                 if share < 1e-3 {
+                    // Near a slow-decaying mode's integration rounding floor, a prior step
+                    // can already sit at ~1e-9..1e-5 without further monotone reduction.
+                    if evaluated && size <= 1e-5 {
+                        lap.left = size;
+                        return Ok(Some(lap));
+                    }
                     return Ok(None);
                 }
             }
