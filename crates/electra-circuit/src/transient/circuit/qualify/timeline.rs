@@ -65,6 +65,13 @@ pub struct Timeline {
 impl Timeline {
     /// Pattern that runs once.
     pub fn new(windows: &[Window]) -> Result<Self, CircuitError> {
+        // The time counts from zero, so a pause late in a long run is known less exactly.
+        Self::sorted(windows, |last| 8. * f64::EPSILON * last)
+    }
+
+    /// Windows sorted by switch and time. Those of one switch that are no further apart than
+    /// `rounding`, a function of the later time, leave no pause and are refused.
+    fn sorted(windows: &[Window], rounding: impl Fn(f64) -> f64) -> Result<Self, CircuitError> {
         let valid = |w: &Window| {
             let (on, off) = (w.on.into_base(), w.off.into_base());
             on.is_finite() && off.is_finite() && on < off
@@ -74,10 +81,9 @@ impl Timeline {
             let on = a.on.into_base().total_cmp(&b.on.into_base());
             a.switch.0.cmp(&b.switch.0).then(on)
         });
-        // Windows of one switch that meet within rounding leave no pause.
         let apart = |w: &[Window]| {
             let [off, on] = [w[0].off, w[1].on].map(Time::into_base);
-            w[0].switch != w[1].switch || on - off > SAME * on.abs().max(off.abs())
+            w[0].switch != w[1].switch || on - off > rounding(on.abs().max(off.abs()))
         };
         if windows.iter().all(valid) && windows.windows(2).all(apart) {
             let cycle = None;
@@ -105,7 +111,7 @@ impl Timeline {
             Window { on, off, ..*w }
         };
         let windows: Vec<Window> = windows.iter().map(moved).collect();
-        let mut pattern = Self::new(&windows)?;
+        let mut pattern = Self::sorted(&windows, |_| SAME * t)?;
         // Windows of one switch must not meet across the end of a period either.
         let mut groups = pattern.windows.chunk_by(|a, b| a.switch == b.switch);
         let meets = |w: &[Window]| match w {

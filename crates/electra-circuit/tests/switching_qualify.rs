@@ -976,3 +976,32 @@ fn windows_that_touch_within_rounding_are_refused() {
         assert!(gates.rounded(ns(1.)).unwrap().edges().is_empty());
     }
 }
+
+#[test]
+fn a_short_pause_late_in_a_long_run_counts() {
+    let mut net = SwitchedNetlist::new();
+    let node = net.node();
+    let switch = net.switch(node, GROUND, ohm(1.)).unwrap();
+    let driver = |pulse| GateDriver {
+        mismatch: ns(0.),
+        pulse: ns(pulse),
+    };
+    for start in [0., 1e9, 1e10, 1e11] {
+        let pair = [
+            window(switch, start, start + 100.),
+            window(switch, start + 105., start + 200.),
+        ];
+        let gates = Timeline::new(&pair).unwrap();
+        assert_eq!(gates.edges().len(), 4, "{start}");
+        assert_eq!(gates.brief(&driver(6.)).len(), 1, "{start}");
+        assert!(gates.brief(&driver(4.)).is_empty(), "{start}");
+    }
+    // Sums that differ only in the last digits leave no pause at any time.
+    for start in [0., 1e9, 1e10] {
+        let meet = [
+            window(switch, start, start + 0.1 + 0.2),
+            window(switch, start + 0.3, start + 1.),
+        ];
+        assert!(Timeline::new(&meet).is_err(), "{start}");
+    }
+}
