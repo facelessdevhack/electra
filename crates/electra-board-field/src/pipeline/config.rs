@@ -1,10 +1,13 @@
-//! Co-optimization tunables ([`CoOpt`]) and per-role footprint power dissipation model.
+//! Co-optimization tunables ([`CoOpt`]), extension hooks ([`CoOptHooks`]), and per-role
+//! footprint power dissipation model.
 
 use aequitas::systems::si::quantities::Power;
 use electra_board::{
-    geom::Nm,
-    place::{AnnealParams, Axis, FootprintDef, PlaceConfig, PlaceWeights, Role},
-    rules::CreepageRule,
+    audit::{AuditPolicy, FaultReport},
+    board::Board,
+    geom::{GridSpec, Nm},
+    place::{AnnealParams, Axis, Component, FootprintDef, PlaceConfig, PlaceWeights, Role},
+    rules::{CreepageRule, DesignRules},
 };
 
 /// Tunables for the adversarial place↔route co-optimization loop.
@@ -39,6 +42,23 @@ pub struct CoOpt {
     pub seed_groups: bool,
     /// Maximum PathFinder negotiation iterations per routing round.
     pub pathfinder_max_iter: usize,
+}
+
+/// Domain-specific post-audit callback invoked during [`crate::pipeline::cooptimize_with`] to
+/// overlay extra violation hotspots and `risk_score` terms onto each round's [`FaultReport`].
+pub type DomainAuditHook =
+    fn(&Board<GridSpec>, &[Component], &[FootprintDef], &DesignRules, &mut FaultReport);
+
+/// Caller-supplied policy and domain-audit overlay hooks for
+/// [`crate::pipeline::cooptimize_with`] and its layer/area search wrappers.
+#[derive(Debug, Clone, Default)]
+pub struct CoOptHooks {
+    /// Audit policy applied to each round's routed board (high-speed prefixes, clock tokens,
+    /// AC coupling, and galvanic isolation policies).
+    pub audit_policy: AuditPolicy,
+    /// Optional domain-specific post-audit callback that overlays extra violation hotspots and
+    /// `risk_score` terms onto each round's [`FaultReport`].
+    pub domain_audit: Option<DomainAuditHook>,
 }
 
 #[must_use]

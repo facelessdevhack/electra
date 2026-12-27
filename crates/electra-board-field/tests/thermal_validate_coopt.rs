@@ -14,7 +14,7 @@ use aequitas::systems::si::{
 };
 use electra_ac::conductor::ANNEALED_COPPER_RESISTIVITY;
 use electra_board::{
-    audit::AuditPolicy,
+    audit::{AuditPolicy, FaultReport},
     board::{Board, LayerId, NetClassKind, NetId, Track, Via, ViaKind},
     cost::PhysicsCost,
     geom::{GridSpec, Nm, Point},
@@ -34,8 +34,10 @@ use electra_board_field::{
     },
     pdn_budget,
     pipeline::{
-        CoOpt, CoOptResult, cooptimize, cooptimize::grid_occupancy_shorts, cooptimize_min_area,
-        cooptimize_min_layers, role_footprint_dissipation,
+        CoOpt, CoOptHooks, CoOptResult, apply_density_equalization, cooptimize,
+        cooptimize_min_area, cooptimize_min_area_with, cooptimize_min_layers,
+        cooptimize_min_layers_with, cooptimize_with, grid_occupancy_shorts, layers_used,
+        role_footprint_dissipation,
     },
     rail::ThermalResistance,
     si_emi,
@@ -1005,4 +1007,200 @@ fn thermal_density_emi_and_symmetric_seeding_guidance() {
     };
     let sym_res = cooptimize(&tmpl, colocated, &lib, &DesignRules::holohv(), &sym_cfg);
     assert!(component_clearance_violations(&sym_res.comps, &lib, Nm::from_mm(0.5)).is_empty());
+}
+
+#[test]
+fn density_equalization_and_cooptimize_with_hooks() {
+    // 1. Direct verification of `apply_density_equalization`: five clustered passive parts
+    //    must spread outward to lower the area-density Poisson peak without violating clearance.
+    let spec = GridSpec::cover(Nm::from_mm(60.0), Nm::from_mm(40.0), Nm::from_mm(0.5), 4).unwrap();
+    let mut tmpl = Board::new(spec);
+    let nets: Vec<NetId> = (0..5)
+        .map(|i| tmpl.add_net(format!("TX_{i}"), NetClassKind::Signal))
+        .collect();
+    let passive = FootprintDef::new(
+        "PASV",
+        (Nm::from_mm(4.0), Nm::from_mm(4.0)),
+        Role::Passive,
+        vec![
+            PadDef {
+                offset: Point::new(-Nm::from_mm(1.0), Nm(0)),
+                size: (Nm::from_mm(0.8), Nm::from_mm(0.8)),
+                layers: vec![LayerId(0)],
+                power_pin: false,
+            },
+            PadDef {
+                offset: Point::new(Nm::from_mm(1.0), Nm(0)),
+                size: (Nm::from_mm(0.8), Nm::from_mm(0.8)),
+                layers: vec![LayerId(0)],
+                power_pin: false,
+            },
+        ],
+    );
+    let lib = vec![passive];
+    let mk = |net: NetId, x, y, refdes: &str| Component {
+        fp: 0,
+        nets: vec![Some(net), Some(net)],
+        refdes: refdes.into(),
+        placement: Placement {
+            pos: Point::new(Nm::from_mm(x), Nm::from_mm(y)),
+            rot: Rot::R0,
+        },
+        ..Default::default()
+    };
+    let mut clustered = vec![
+        mk(nets[0], 25.0, 20.0, "R1"),
+        mk(nets[1], 30.0, 20.0, "R2"),
+        mk(nets[2], 35.0, 20.0, "R3"),
+        mk(nets[3], 30.0, 15.0, "R4"),
+        mk(nets[4], 30.0, 25.0, "R5"),
+    ];
+    let cfg = CoOpt {
+        rounds: 2,
+        patience: 2,
+        place: PlaceConfig {
+            board: (Nm::from_mm(60.0), Nm::from_mm(40.0)),
+            margin: Nm::from_mm(2.0),
+            thermal_spacing: Nm::from_mm(0.0),
+            courtyard_clearance: Nm::from_mm(0.5),
+            weights: PlaceWeights::default(),
+            isolation_axis: Axis::X,
+        },
+        anneal: AnnealParams {
+            steps: 1_500,
+            ..Default::default()
+        },
+        density_weight: 10.0,
+        seed_groups: false,
+        ..Default::default()
+    };
+    let area_peak = |cs: &[Component]| -> f64 {
+        solve_board(
+            spec,
+            cs,
+            &lib,
+            |fp| Power::from_base(fp.courtyard.0.to_mm() * fp.courtyard.1.to_mm()),
+            ThermalConductivity::from_base(20.0),
+            Length::from_base(1.6e-3),
+            HeatTransferCoefficient::from_base(10.0),
+            150,
+        )
+        .peak()
+        .into_base()
+    };
+    let peak_before = area_peak(&clustered);
+    // Include an out-of-bounds movable index to verify bounds-safe handling.
+    let movable = vec![0, 1, 2, 3, 4, 99];
+    apply_density_equalization(spec, &mut clustered, &lib, &movable, &cfg);
+    let peak_after = area_peak(&clustered);
+    assert!(
+        peak_after < peak_before,
+        "density equalization must strictly lower density peak: before={peak_before} after={peak_after}"
+    );
+    assert!(component_clearance_violations(&clustered, &lib, Nm::from_mm(0.5)).is_empty());
+
+    // 2. Verify `cooptimize_with`, `cooptimize_min_layers_with`, and `cooptimize_min_area_with`
+    //    apply custom `AuditPolicy` (discriminating against `AuditPolicy::default()`),
+    //    `domain_audit` overlay, and propagate results cleanly.
+    fn overlay_domain_fault(
+        _board: &Board<GridSpec>,
+        comps: &[Component],
+        _lib: &[FootprintDef],
+        _rules: &DesignRules,
+        report: &mut FaultReport,
+    ) {
+        report.risk_score += 42.5;
+        if let Some(first) = comps.first() {
+            report.hotspots.push(first.placement.pos);
+        }
+    }
+
+    let hooks = CoOptHooks {
+        audit_policy: AuditPolicy {
+            high_speed_prefixes: &["TX_"],
+            ..AuditPolicy::default()
+        },
+        domain_audit: Some(overlay_domain_fault),
+    };
+    let mut tx_tmpl = Board::new(spec);
+    let tx0 = tx_tmpl.add_net("TX_0", NetClassKind::Signal);
+    let sig1 = tx_tmpl.add_net("SIG_1", NetClassKind::Signal);
+    let two_comps = vec![
+        Component {
+            fp: 0,
+            nets: vec![Some(tx0), Some(sig1)],
+            refdes: "R1".into(),
+            placement: Placement {
+                pos: Point::new(Nm::from_mm(15.0), Nm::from_mm(20.0)),
+                rot: Rot::R0,
+            },
+            ..Default::default()
+        },
+        Component {
+            fp: 0,
+            nets: vec![Some(tx0), Some(sig1)],
+            refdes: "R2".into(),
+            placement: Placement {
+                pos: Point::new(Nm::from_mm(45.0), Nm::from_mm(20.0)),
+                rot: Rot::R0,
+            },
+            ..Default::default()
+        },
+    ];
+    let baseline = cooptimize(
+        &tx_tmpl,
+        two_comps.clone(),
+        &lib,
+        &DesignRules::holohv(),
+        &cfg,
+    );
+    assert_eq!(
+        baseline.report.reference_plane_absence_violations, 0,
+        "default AuditPolicy must not classify Signal net TX_0 as high-speed"
+    );
+    let hooked = cooptimize_with(
+        &tx_tmpl,
+        two_comps.clone(),
+        &lib,
+        &DesignRules::holohv(),
+        &cfg,
+        &hooks,
+    );
+    assert!(
+        hooked.report.reference_plane_absence_violations > 0,
+        "custom AuditPolicy with high_speed_prefixes=[\"TX_\"] must flag TX_0 missing reference plane"
+    );
+    assert!(
+        hooked.report.risk_score >= baseline.report.risk_score + 42.5 - 1e-6,
+        "domain_audit risk overlay must appear in CoOptResult.report: hooked={} baseline={}",
+        hooked.report.risk_score,
+        baseline.report.risk_score
+    );
+    assert_eq!(layers_used(&hooked.board), hooked.layers_used);
+
+    let min_l = cooptimize_min_layers_with(
+        &tx_tmpl,
+        &two_comps,
+        &lib,
+        &DesignRules::holohv(),
+        &cfg,
+        &hooks,
+        &[2, 4],
+    )
+    .expect("layer options non-empty");
+    assert!(min_l.report.reference_plane_absence_violations > 0);
+    assert!(min_l.report.risk_score >= 42.5);
+
+    let min_a = cooptimize_min_area_with(
+        &tx_tmpl,
+        &two_comps,
+        &lib,
+        &DesignRules::holohv(),
+        &cfg,
+        &hooks,
+        &[(Nm::from_mm(40.0), Nm::from_mm(25.0))],
+    )
+    .expect("size options non-empty");
+    assert!(min_a.report.reference_plane_absence_violations > 0);
+    assert!(min_a.report.risk_score >= 42.5);
 }
