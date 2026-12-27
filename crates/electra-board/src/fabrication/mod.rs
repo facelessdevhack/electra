@@ -4,7 +4,9 @@ mod error;
 mod excellon;
 mod export;
 mod gerber;
+pub mod kicad_cli;
 mod nearby;
+pub mod readiness;
 mod snapshot;
 mod verify;
 
@@ -13,6 +15,8 @@ pub use error::FabricationError;
 pub use excellon::{DrillSummary, inspect_excellon};
 pub use export::export_package;
 pub use gerber::{GerberSummary, inspect_gerber};
+pub use kicad_cli::{DrcDefectCount, DrcOptions, DrcReport, FabBundle, KiCadCli};
+pub use readiness::{FabReadiness, fabrication_readiness, is_exact_footprint};
 pub use snapshot::{BoardSnapshot, Component, CopperFeature, Hole, Pad, Plating, Side};
 pub use verify::{PackageSummary, inspect_package, verify_package};
 

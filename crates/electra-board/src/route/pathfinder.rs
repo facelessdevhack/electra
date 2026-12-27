@@ -1,0 +1,340 @@
+//! The negotiated-congestion routing loop (PathFinder).
+//!
+//! Nets negotiate shared grid nodes through iterative rip-up and re-route: each iteration raises
+//! the cost of over-capacity nodes via accumulated history and an escalating present factor, until
+//! no node exceeds capacity (legal routing).
+
+use std::collections::HashSet;
+
+use crate::board::{NetClassKind, NetId};
+use crate::cost::RoutingCost;
+use crate::route::emission::{via_nodes, via_shadow_nodes};
+use crate::route::grid::{Grid, NodeId};
+
+/// A foreign-pad clearance halo: the grid nodes that nets *other than* `net` must keep out of so
+/// their copper holds clearance from this pad's physical extent.
+#[derive(Debug, Clone)]
+pub struct PadObstacle {
+    /// The net that owns the pad (`None` for an unconnected pad — keepout for every net).
+    pub net: Option<NetId>,
+    /// Nets belonging to the same component as this pad, exempt from creepage rules against it.
+    pub same_component_nets: Vec<NetId>,
+    /// Track-clearance halo for low-voltage signal nets (normal clearance).
+    pub nodes_signal: Vec<NodeId>,
+    /// Creepage track-clearance halo for low-voltage signal nets.
+    pub nodes_signal_creepage: Vec<NodeId>,
+    /// Track-clearance halo for high-voltage nets (normal clearance).
+    pub nodes_hv: Vec<NodeId>,
+    /// Creepage track-clearance halo for high-voltage nets.
+    pub nodes_hv_creepage: Vec<NodeId>,
+    /// Track-clearance halo for power rails (normal clearance).
+    pub nodes_power: Vec<NodeId>,
+    /// Creepage track-clearance halo for power rails.
+    pub nodes_power_creepage: Vec<NodeId>,
+    /// Wider via keepout: nodes a foreign *via* must avoid (annular ring > track width).
+    pub via_keepout: Vec<NodeId>,
+    /// Whether this pad is *drilled* (thru-hole). Drilled pad via keepout applies to all nets.
+    pub drilled: bool,
+    /// Shrunken keepout halo for unconnected or large/thermal pads (geometry guard only).
+    pub nodes_shrunken: Vec<NodeId>,
+    /// Whether this pad belongs to an HV (`NetClassKind::Hv`) net.
+    pub is_hv_pad: bool,
+    /// Whether this pad has a large area (> 16 mm²).
+    pub is_large_pad: bool,
+}
+
+/// A net's routing job: its electrical class and the grid nodes its pads map to.
+#[derive(Debug, Clone)]
+pub struct NetTerminals {
+    /// The net being routed.
+    pub net: NetId,
+    /// Electrical class (drives cost and track width).
+    pub class: NetClassKind,
+    /// Logical terminals the net must connect. Each inner vector is one pad's equivalent access
+    /// nodes.
+    pub terminal_groups: Vec<Vec<NodeId>>,
+}
+
+/// A routed net: the set of grid nodes it occupies and the edges (consecutive node pairs) that
+/// form its tree.
+#[derive(Debug, Clone, Default)]
+pub struct NetRoute {
+    /// Distinct nodes the net occupies (claimed for congestion accounting).
+    pub nodes: Vec<NodeId>,
+    /// Tree edges as `(from, to)` node pairs.
+    pub edges: Vec<(NodeId, NodeId)>,
+    /// Whether every terminal was connected.
+    pub connected: bool,
+}
+
+/// Tunable schedule for the PathFinder negotiation loop.
+#[derive(Debug, Clone, Copy)]
+pub struct PathFinderParams {
+    /// Maximum negotiation iterations before giving up.
+    pub max_iter: usize,
+    /// Initial present-congestion factor.
+    pub present0: f64,
+    /// Per-iteration multiplier on the present-congestion factor (escalation).
+    pub present_mul: f64,
+    /// History accumulation gain per iteration.
+    pub history_gain: f32,
+    /// Per-iteration fractional decay applied to the history of nodes that are no longer
+    /// over-capacity (`0.0` disables decay).
+    pub history_decay: f32,
+}
+
+impl Default for PathFinderParams {
+    fn default() -> Self {
+        PathFinderParams {
+            max_iter: 40,
+            present0: 0.5,
+            present_mul: 1.6,
+            history_gain: 0.5,
+            history_decay: 0.05,
+        }
+    }
+}
+
+fn route_priority(class: NetClassKind) -> u8 {
+    match class {
+        NetClassKind::Hv => 0,
+        NetClassKind::Signal => 1,
+        NetClassKind::Power => 2,
+        NetClassKind::Ground => 3,
+    }
+}
+
+/// Outcome of a routing run.
+#[derive(Debug, Clone)]
+pub struct RouteOutcome {
+    /// One route per input net (same order).
+    pub routes: Vec<NetRoute>,
+    /// Whether the routing is legal: no grid node exceeds capacity.
+    pub legal: bool,
+    /// Whether every net connected all its terminals.
+    pub complete: bool,
+    /// Number of over-capacity nodes remaining (`0` when `legal`).
+    pub overused_nodes: usize,
+    /// Iterations actually run.
+    pub iterations: usize,
+}
+
+/// The router: owns the grid resource model and the (physics-guided) cost.
+pub struct Router<C: RoutingCost> {
+    pub(super) grid: Grid,
+    pub(super) cost: C,
+    pub(super) params: PathFinderParams,
+}
+
+impl<C: RoutingCost> Router<C> {
+    /// Build a router over a grid with a cost model and the default schedule.
+    pub fn new(grid: Grid, cost: C) -> Self {
+        Router {
+            grid,
+            cost,
+            params: PathFinderParams::default(),
+        }
+    }
+
+    /// Override the negotiation schedule.
+    #[must_use]
+    pub fn with_params(mut self, params: PathFinderParams) -> Self {
+        self.params = params;
+        self
+    }
+
+    /// Borrow the underlying grid mutably (for blocking foreign keepouts before routing).
+    pub fn grid_mut(&mut self) -> &mut Grid {
+        &mut self.grid
+    }
+
+    /// Borrow the underlying grid (e.g. to read the congestion field back for co-optimization).
+    pub fn grid(&self) -> &Grid {
+        &self.grid
+    }
+
+    /// Route all nets to convergence (legal) or `max_iter`. Foreign pads are hard keepouts per net.
+    pub fn route(&mut self, nets: &[NetTerminals]) -> RouteOutcome {
+        self.route_with_obstacles(nets, &[])
+    }
+
+    /// Like [`Router::route`], but each net additionally avoids the clearance **halo** of every
+    /// foreign pad ([`PadObstacle`]).
+    pub fn route_with_obstacles(
+        &mut self,
+        nets: &[NetTerminals],
+        obstacles: &[PadObstacle],
+    ) -> RouteOutcome {
+        let mut scratch = crate::route::search::Scratch::new(self.grid.len());
+
+        let own: Vec<HashSet<NodeId>> = nets
+            .iter()
+            .map(|n| n.terminal_groups.iter().flatten().copied().collect())
+            .collect();
+        let all_terminals: HashSet<NodeId> = nets
+            .iter()
+            .flat_map(|n| n.terminal_groups.iter().flatten().copied())
+            .collect();
+        let forbidden: Vec<HashSet<NodeId>> = nets
+            .iter()
+            .enumerate()
+            .map(|(i, n)| {
+                let mut f: HashSet<NodeId> = all_terminals.difference(&own[i]).copied().collect();
+                for ob in obstacles {
+                    if ob.net != Some(n.net) {
+                        let is_same_component = ob.same_component_nets.contains(&n.net);
+                        let is_same_component_hv = is_same_component
+                            && n.class == NetClassKind::Hv
+                            && ob.is_hv_pad
+                            && !ob.drilled;
+                        let nodes = if (is_same_component && ob.is_large_pad && ob.net.is_some())
+                            || is_same_component_hv
+                        {
+                            &ob.nodes_shrunken
+                        } else {
+                            match n.class {
+                                NetClassKind::Signal => {
+                                    if is_same_component {
+                                        &ob.nodes_signal
+                                    } else {
+                                        &ob.nodes_signal_creepage
+                                    }
+                                }
+                                NetClassKind::Ground => {
+                                    if is_same_component {
+                                        &ob.nodes_power
+                                    } else {
+                                        &ob.nodes_power_creepage
+                                    }
+                                }
+                                NetClassKind::Hv => {
+                                    if is_same_component {
+                                        &ob.nodes_hv
+                                    } else {
+                                        &ob.nodes_hv_creepage
+                                    }
+                                }
+                                NetClassKind::Power => {
+                                    if is_same_component {
+                                        &ob.nodes_power
+                                    } else {
+                                        &ob.nodes_power_creepage
+                                    }
+                                }
+                            }
+                        };
+                        f.extend(nodes.iter().copied());
+                    }
+                }
+                for own_node in &own[i] {
+                    f.remove(own_node);
+                }
+                f
+            })
+            .collect();
+        let via_forbidden: Vec<HashSet<NodeId>> = nets
+            .iter()
+            .map(|n| {
+                let mut f = HashSet::new();
+                for ob in obstacles {
+                    if ob.net != Some(n.net) || ob.drilled {
+                        f.extend(ob.via_keepout.iter().copied());
+                    }
+                }
+                f
+            })
+            .collect();
+
+        let mut routes: Vec<NetRoute> = vec![NetRoute::default(); nets.len()];
+        let mut legal = false;
+        let mut overused = 0;
+        let mut iterations = 0;
+        let spec = *self.grid.spec();
+        let mut route_order: Vec<usize> = (0..nets.len()).collect();
+        route_order.sort_by_key(|&idx| {
+            (
+                route_priority(nets[idx].class),
+                std::cmp::Reverse(nets[idx].terminal_groups.len()),
+                idx,
+            )
+        });
+
+        let mut prev_overused = usize::MAX;
+        let mut stall_count = 0u32;
+
+        for iter in 0..self.params.max_iter {
+            let base_present = self.params.present0 * self.params.present_mul.powi(iter as i32);
+            let stall_boost = if stall_count >= 3 {
+                2.0_f64.powi((stall_count / 3) as i32).min(8.0)
+            } else {
+                1.0
+            };
+            let present = base_present * stall_boost;
+
+            let overuse_bits: Vec<bool> = if iter == 0 {
+                vec![]
+            } else {
+                self.grid.overuse_bitset()
+            };
+
+            for &i in &route_order {
+                let needs_reroute = overuse_bits.is_empty()
+                    || routes[i].nodes.is_empty()
+                    || routes[i].nodes.iter().any(|n| overuse_bits[n.0]);
+                if !needs_reroute {
+                    continue;
+                }
+
+                let net = &nets[i];
+                for &n in &routes[i].nodes {
+                    self.grid.release(n);
+                }
+                for sn in via_shadow_nodes(&routes[i], &spec) {
+                    self.grid.release(sn);
+                }
+                for vn in via_nodes(&routes[i], &spec) {
+                    self.grid.clear_via(vn);
+                }
+                let route =
+                    self.route_one(net, &forbidden[i], &via_forbidden[i], present, &mut scratch);
+                let nid = net.net.0 as i32;
+                for &n in &route.nodes {
+                    self.grid.claim(n, nid);
+                }
+                for sn in via_shadow_nodes(&route, &spec) {
+                    self.grid.claim(sn, nid);
+                }
+                for vn in via_nodes(&route, &spec) {
+                    self.grid.set_via(vn, net.net.0 as i32);
+                }
+                routes[i] = route;
+            }
+
+            overused = self
+                .grid
+                .accumulate_history(self.params.history_gain, self.params.history_decay);
+            iterations = iter + 1;
+
+            if overused < prev_overused {
+                stall_count = 0;
+            } else {
+                stall_count = stall_count.saturating_add(1);
+            }
+            prev_overused = overused;
+
+            if overused == 0 {
+                legal = true;
+                break;
+            }
+        }
+
+        let complete = routes.iter().all(|r| r.connected);
+        RouteOutcome {
+            routes,
+            legal,
+            complete,
+            overused_nodes: overused,
+            iterations,
+        }
+    }
+}

@@ -1,14 +1,24 @@
-//! KiCad object identity, validation, and native `.kicad_pcb` parsing/export.
+//! KiCad object identity, validation, footprint import, and native `.kicad_pcb` parsing/export.
 mod curve;
+pub mod export;
+pub mod footprint_import;
 mod pcb;
+pub mod pcb_grid;
 mod read;
-mod sexpr;
+pub mod sexpr;
 mod write;
+pub use export::{
+    KiCadExportOptions, save_kicad_pcb, save_kicad_project, write_kicad_dru, write_kicad_pcb,
+    write_kicad_pro, write_kicad_sch,
+};
+pub use footprint_import::{ImportError, import_kicad_mod, parse_kicad_mod};
 pub use pcb::{
     KicadArc, KicadConnection, KicadFootprint, KicadKeepout, KicadLayer, KicadNet, KicadPad,
     KicadPadKind, KicadPadShape, KicadPcb, KicadRings, KicadSegment, KicadVia, KicadViaKind,
     KicadZone,
 };
+pub use pcb_grid::{PcbGridError, parse_kicad_pcb_on_grid};
+pub use sexpr::{Sexpr, SexprError, parse_sexpr};
 /// Format an emission sequence number using the driver's deterministic UUID convention.
 pub fn sequence_uuid(sequence: u64) -> String {
     format!("00000000-0000-0000-0000-{sequence:012x}")

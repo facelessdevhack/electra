@@ -1,6 +1,7 @@
 use super::Report;
 use crate::finding::{Finding, Level, Verdict};
 use crate::rules::{RULES, find};
+use std::collections::BTreeMap;
 use std::io::{Result, Write};
 
 pub(super) fn write(report: &Report, out: &mut impl Write) -> Result<()> {
@@ -33,6 +34,18 @@ pub(super) fn write(report: &Report, out: &mut impl Write) -> Result<()> {
         }
         for source in rule.sources {
             writeln!(out, "  Source: {}, {}", source.title, source.url)?;
+        }
+    }
+    let mut extra: BTreeMap<&str, Vec<&Finding>> = BTreeMap::new();
+    for finding in &report.findings {
+        if find(finding.rule).is_none() {
+            extra.entry(finding.rule).or_default().push(finding);
+        }
+    }
+    for (rule_id, found) in extra {
+        writeln!(out, "\n{rule_id}")?;
+        for finding in found {
+            write_finding(finding, out)?;
         }
     }
     let count = |level| report.findings.iter().filter(|f| f.level == level).count();

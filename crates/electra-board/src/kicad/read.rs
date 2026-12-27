@@ -12,9 +12,8 @@ use crate::geom::{Nm, Point};
 use std::collections::BTreeMap;
 use std::io::Result;
 
-/// Schema dates of KiCad 9.0 and of KiCad 10.0. Files of the versions between them hold a part of
-/// what 10.0 can hold. Later ones can hold what this reader does not know.
-const VERSIONS: [u32; 2] = [20_241_229, 20_260_206];
+/// Schema dates of KiCad 6.0 through KiCad 10.0.
+const VERSIONS: [u32; 2] = [20_211_014, 20_260_206];
 
 /// First schema date where the fill of a zone never has a border around its polygons.
 const BORDERLESS: u32 = 20_250_210;
@@ -413,7 +412,7 @@ fn track(body: &str, names: &mut Names) -> Result<(Nm, u16, u32)> {
 }
 
 impl KicadPcb {
-    /// Parse a `.kicad_pcb` file from KiCad 9.0 (`20241229`) to KiCad 10.0 (`20260206`).
+    /// Parse a `.kicad_pcb` file from KiCad 6.0 (`20211014`) to KiCad 10.0 (`20260206`).
     ///
     /// Refuses a file with a layer or net that it does not declare. What has no place in a
     /// [`KicadPcb`] is not read. Where this is copper, [`omitted`](Self::omitted) lists it.
@@ -479,7 +478,17 @@ impl KicadPcb {
             )));
         }
         names.bordered = date < BORDERLESS;
-        pcb.major_version = if date == VERSIONS[0] { 9 } else { 10 };
+        pcb.major_version = if date < 20_221_018 {
+            6
+        } else if date < 20_240_108 {
+            7
+        } else if date < 20_241_229 {
+            8
+        } else if date <= 20_241_229 {
+            9
+        } else {
+            10
+        };
         lists(body, |tag, inner| pcb.object(tag, inner, &mut names))?;
         let nets = names.numbers.into_iter();
         pcb.nets = nets.map(|(id, name)| KicadNet { id, name }).collect();
@@ -606,6 +615,12 @@ impl KicadPcb {
                 "property" => {
                     let name = text(&mut inner, "a property")?;
                     if name == "Reference" {
+                        footprint.reference = Some(text(&mut inner, "a reference")?);
+                    }
+                }
+                "fp_text" => {
+                    let kind = text(&mut inner, "a fp_text kind")?;
+                    if kind == "reference" && footprint.reference.is_none() {
                         footprint.reference = Some(text(&mut inner, "a reference")?);
                     }
                 }

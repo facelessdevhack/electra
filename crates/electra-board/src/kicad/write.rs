@@ -7,7 +7,7 @@ use crate::geom::{Nm, Point};
 use std::io::{Result, Write};
 
 /// Length in millimetres, exact to the nanometre.
-fn mm(length: Nm) -> String {
+pub(super) fn mm(length: Nm) -> String {
     let (sign, size) = (if length.0 < 0 { "-" } else { "" }, length.0.unsigned_abs());
     let (whole, rest) = (size / 1_000_000, size % 1_000_000);
     if rest == 0 {
@@ -17,8 +17,48 @@ fn mm(length: Nm) -> String {
     format!("{sign}{whole}.{}", digits.trim_end_matches('0'))
 }
 
-fn xy(p: Point) -> String {
+pub(super) fn xy(p: Point) -> String {
     format!("{} {}", mm(p.x), mm(p.y))
+}
+
+/// KiCad copper-layer name for layer index `l` on an `nlayers` stack.
+pub(super) fn layer_name(l: u16, nlayers: usize) -> std::borrow::Cow<'static, str> {
+    if l == 0 {
+        "F.Cu".into()
+    } else if usize::from(l) + 1 >= nlayers {
+        "B.Cu".into()
+    } else {
+        format!("In{l}.Cu").into()
+    }
+}
+
+/// KiCad layer ordinal (F.Cu = 0, In{n} = n, B.Cu = 31).
+pub(super) fn layer_ordinal(l: u16, nlayers: usize) -> u32 {
+    if usize::from(l) + 1 >= nlayers {
+        31
+    } else {
+        u32::from(l)
+    }
+}
+
+/// Exact KiCad millimetres for routed copper, preserving four decimal places on the 100 nm
+/// lattice and six decimal places off it.
+pub(super) struct SegmentMm(pub i64);
+
+impl std::fmt::Display for SegmentMm {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let magnitude = self.0.unsigned_abs();
+        if self.0 < 0 {
+            f.write_str("-")?;
+        }
+        let whole = magnitude / 1_000_000;
+        let fraction = magnitude % 1_000_000;
+        if fraction.is_multiple_of(100) {
+            write!(f, "{whole}.{:04}", fraction / 100)
+        } else {
+            write!(f, "{whole}.{fraction:06}")
+        }
+    }
 }
 
 fn outline(points: &[Point]) -> String {
@@ -43,6 +83,21 @@ impl KicadPcb {
     /// Fails if this would lose copper that [`omitted`](Self::omitted) lists, for rings that
     /// KiCad 9 does not know ([`KicadRings::Ends`]), and for a layer that is not declared. Drawings on other layers are not part of a [`KicadPcb`].
     pub fn write(&self, out: &mut impl Write) -> Result<()> {
+        self.write_with_options(out, "electra", "20241229")
+    }
+
+    /// Write this board using explicit `(version ...)` and `(generator ...)` header metadata.
+    ///
+    /// # Errors
+    ///
+    /// Returns an I/O / `InvalidData` error if omitted copper exists, [`KicadRings::Ends`] is
+    /// present, an undeclared layer is referenced, or writing to `out` fails.
+    pub fn write_with_options(
+        &self,
+        out: &mut impl Write,
+        generator: &str,
+        version: &str,
+    ) -> Result<()> {
         if let Some(first) = self.omitted.first() {
             return Err(invalid(&format!(
                 "the board has copper that is not held here: {first}"
@@ -53,7 +108,11 @@ impl KicadPcb {
             let name = found.map(|layer| quote(&layer.name));
             name.ok_or_else(|| invalid(&format!("the layer {ordinal} is not declared")))
         };
-        writeln!(out, "(kicad_pcb (version 20241229) (generator \"electra\")")?;
+        writeln!(
+            out,
+            "(kicad_pcb (version {version}) (generator {})",
+            quote(generator)
+        )?;
         writeln!(out, "  (layers")?;
         for layer in &self.layers {
             let (name, kind) = (quote(&layer.name), &layer.kind);

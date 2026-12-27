@@ -1,10 +1,32 @@
-//! Routed copper measurements.
+//! Negotiated-congestion routing (PathFinder) and routed copper measurements.
+//!
+//! # Module layout
+//!
+//! * `grid` — the 3D grid resource model (per-node capacity, occupancy, history).
+//! * `search` — the A\* per-net grow-loop (state machine + cost-driven expansion).
+//! * `search_guards` — diagonal-routing geometry guards (foreign-edge crossing, via-column
+//!   clearance).
+//! * `pathfinder` — the iterative PathFinder negotiation loop (`Router`, `RouteOutcome`).
+//! * `tree` — Prim-style (power/ground) + chain-tip (signal/HV) `route_one` growth.
+//! * `emission` — `apply_to_board` track/via emission + via-column shadow helpers.
+
 use crate::{
     board::{LayerId, Track},
     geom::{Nm, Point, length_from_nm},
 };
 use aequitas::systems::si::quantities::Length;
 use std::collections::BTreeMap;
+
+pub mod emission;
+pub mod grid;
+pub mod pathfinder;
+pub mod search;
+pub(crate) mod search_guards;
+mod tree;
+
+pub use grid::{Grid, NodeId};
+pub use pathfinder::{NetRoute, NetTerminals, PadObstacle, PathFinderParams, RouteOutcome, Router};
+
 /// Midpoint of a track segment.
 pub fn track_midpoint(track: &Track) -> Point {
     Point::new(

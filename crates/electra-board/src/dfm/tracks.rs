@@ -1,10 +1,25 @@
-//! Track-geometry DFM passes: collinear merge, body-junction splits, and dangling-stub trimming.
+//! Track-geometry DFM passes: collinear merge, body-junction splits, dangling-stub trimming,
+//! pad-entry stubs, and orphan-copper removal.
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
 
 use super::{pad_touches_layer, via_touches_layer};
 use crate::board::{Board, LayerId, NetId, Track};
-use crate::geom::{Nm, Point, orient};
+use crate::geom::{GridSpec, Nm, Point, dist_point_seg_nm, dist_seg_seg_nm, orient};
+use crate::rules::DesignRules;
+
+/// Anchor describing a component pad for [`pad_entry_stubs`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PadEntryAnchor {
+    /// Pad centre on the board.
+    pub pos: Point,
+    /// Pad dimensions `(width, height)` in nanometres (after component rotation).
+    pub size: (Nm, Nm),
+    /// Copper layers on which this pad is accessible.
+    pub layers: Vec<LayerId>,
+    /// Net assigned to the pad, or `None` for unconnected/mechanical pads.
+    pub net: Option<NetId>,
+}
 
 /// Merge runs of collinear, same-`(net, layer, width)` axis-aligned track
 /// segments into one segment each.
@@ -196,4 +211,223 @@ pub fn trim_dangling_stubs<S>(board: &mut Board<S>, anchor_tolerance: Nm) -> usi
         }
     }
     removed_total
+}
+
+/// Add short same-net entry stubs from each pad's exact centre to the grid node the router targets.
+///
+/// The router works on grid-cell centres. This pass makes the connection between an off-grid pad
+/// centre and its snapped grid cell explicit as copper in the board model, skipping any stub that
+/// would violate `rules.min_clearance` against another net's pad (or an unconnected pad). For a
+/// multi-layer (drilled) pad, a stub is emitted on every copper layer in `board.spec`; for SMD
+/// pads, only their declared copper layers are used. Returns the number of stubs added.
+pub fn pad_entry_stubs(
+    board: &mut Board<GridSpec>,
+    anchors: &[PadEntryAnchor],
+    rules: &DesignRules,
+) -> usize {
+    let spec = board.spec;
+
+    let all_pads: Vec<(Point, f64, Option<NetId>)> = anchors
+        .iter()
+        .map(|a| {
+            let half_diag = (a.size.0.0 as f64).hypot(a.size.1.0 as f64) / 2.0;
+            (a.pos, half_diag, a.net)
+        })
+        .collect();
+
+    let mut added = 0usize;
+    for anchor in anchors {
+        let Some(net) = anchor.net else { continue };
+        let exact = anchor.pos;
+        let (ix, iy) = spec.cell_of(exact);
+        let snapped = spec.point_of(ix, iy);
+        if snapped == exact {
+            continue;
+        }
+        let class = board.class_of(net);
+        let track_width = rules.track_for(class);
+        let guard_margin = rules.min_clearance.0 as f64 + (track_width.0 / 2) as f64;
+        let would_violate = all_pads.iter().any(|&(opos, half_diag, onet)| {
+            if onet == Some(net) || opos == exact {
+                return false;
+            }
+            let min_center_dist = half_diag + guard_margin;
+            dist_point_seg_nm(opos, snapped, exact) < min_center_dist
+        });
+        if would_violate {
+            continue;
+        }
+        if anchor.layers.len() > 1 {
+            for l in 0..spec.nlayers {
+                board.tracks.push(Track {
+                    start: snapped,
+                    end: exact,
+                    width: track_width,
+                    layer: LayerId(l as u16),
+                    net,
+                });
+                added += 1;
+            }
+        } else {
+            for &layer in &anchor.layers {
+                board.tracks.push(Track {
+                    start: snapped,
+                    end: exact,
+                    width: track_width,
+                    layer,
+                    net,
+                });
+                added += 1;
+            }
+        }
+    }
+    added
+}
+
+/// Remove **orphan copper** — tracks and vias that belong to a copper island containing no netted pad.
+///
+/// A negotiated re-route or placement change can leave disconnected fragments (a via plus a stub)
+/// that connect to no netted pad. Connectivity unions grid cells along each track and via barrel
+/// and across each pad's layers, plus a geometric touch-union of overlapping same-net tracks.
+/// No-net pads (fiducials, mechanical holes) do not count as anchors. Returns the total number of
+/// track and via items removed.
+pub fn remove_orphan_copper(board: &mut Board<GridSpec>) -> usize {
+    let spec = board.spec;
+    if spec.is_empty() || (board.tracks.is_empty() && board.vias.is_empty()) {
+        return 0;
+    }
+    let stride = spec.nx * spec.ny;
+    let n = stride * spec.nlayers;
+    let node = |ix: usize, iy: usize, l: usize| ix + iy * spec.nx + l * stride;
+
+    let mut parent: Vec<u32> = (0..n as u32).collect();
+    fn find(parent: &mut [u32], mut x: u32) -> u32 {
+        while parent[x as usize] != x {
+            parent[x as usize] = parent[parent[x as usize] as usize];
+            x = parent[x as usize];
+        }
+        x
+    }
+    let union = |parent: &mut Vec<u32>, a: usize, b: usize| {
+        let (ra, rb) = (find(parent, a as u32), find(parent, b as u32));
+        if ra != rb {
+            parent[ra as usize] = rb;
+        }
+    };
+
+    for t in &board.tracks {
+        let (sx, sy) = spec.cell_of(t.start);
+        let (ex, ey) = spec.cell_of(t.end);
+        let l = t.layer.0 as usize;
+        if l >= spec.nlayers {
+            continue;
+        }
+        if sx == ex {
+            for y in sy.min(ey)..sy.max(ey) {
+                union(&mut parent, node(sx, y, l), node(sx, y + 1, l));
+            }
+        } else if sy == ey {
+            for x in sx.min(ex)..sx.max(ex) {
+                union(&mut parent, node(x, sy, l), node(x + 1, sy, l));
+            }
+        } else if (ex as i64 - sx as i64).unsigned_abs() == (ey as i64 - sy as i64).unsigned_abs() {
+            let dx: i64 = if ex >= sx { 1 } else { -1 };
+            let dy: i64 = if ey >= sy { 1 } else { -1 };
+            let (mut cx, mut cy) = (sx as i64, sy as i64);
+            for _ in 0..(ex as i64 - sx as i64).unsigned_abs() {
+                union(
+                    &mut parent,
+                    node(cx as usize, cy as usize, l),
+                    node((cx + dx) as usize, (cy + dy) as usize, l),
+                );
+                cx += dx;
+                cy += dy;
+            }
+        } else {
+            union(&mut parent, node(sx, sy, l), node(ex, ey, l));
+        }
+    }
+
+    for v in &board.vias {
+        let (vx, vy) = spec.cell_of(v.pos);
+        let lo = (v.from.0.min(v.to.0) as usize).min(spec.nlayers - 1);
+        let hi = (v.from.0.max(v.to.0) as usize).min(spec.nlayers - 1);
+        for l in lo..hi {
+            union(&mut parent, node(vx, vy, l), node(vx, vy, l + 1));
+        }
+    }
+
+    for p in &board.pads {
+        let (px, py) = spec.cell_of(p.pos);
+        let layers: Vec<usize> = if p.layers.len() > 1 {
+            (0..spec.nlayers).collect()
+        } else {
+            p.layers
+                .iter()
+                .map(|l| l.0 as usize)
+                .filter(|&l| l < spec.nlayers)
+                .collect()
+        };
+        if let Some((&first, rest)) = layers.split_first() {
+            for &l in rest {
+                union(&mut parent, node(px, py, first), node(px, py, l));
+            }
+        }
+    }
+
+    let mut by_net_layer: HashMap<(u32, u16), Vec<usize>> = HashMap::new();
+    for (i, t) in board.tracks.iter().enumerate() {
+        if (t.layer.0 as usize) < spec.nlayers {
+            by_net_layer
+                .entry((t.net.0, t.layer.0))
+                .or_default()
+                .push(i);
+        }
+    }
+    for idxs in by_net_layer.values() {
+        for a in 0..idxs.len() {
+            let ta = &board.tracks[idxs[a]];
+            let (ax, ay) = spec.cell_of(ta.start);
+            let l = ta.layer.0 as usize;
+            let ha = ta.width.0 as f64 / 2.0;
+            for &j in &idxs[a + 1..] {
+                let tb = &board.tracks[j];
+                if dist_seg_seg_nm(ta.start, ta.end, tb.start, tb.end)
+                    <= ha + tb.width.0 as f64 / 2.0
+                {
+                    let (bx, by) = spec.cell_of(tb.start);
+                    union(&mut parent, node(ax, ay, l), node(bx, by, l));
+                }
+            }
+        }
+    }
+
+    let mut pad_roots = HashSet::new();
+    for p in &board.pads {
+        if p.net.is_none() {
+            continue;
+        }
+        let (px, py) = spec.cell_of(p.pos);
+        let l = p
+            .layers
+            .first()
+            .map_or(0, |x| (x.0 as usize).min(spec.nlayers - 1));
+        pad_roots.insert(find(&mut parent, node(px, py, l) as u32));
+    }
+
+    let before = board.tracks.len() + board.vias.len();
+    board.tracks.retain(|t| {
+        let l = t.layer.0 as usize;
+        if l >= spec.nlayers {
+            return false;
+        }
+        let (sx, sy) = spec.cell_of(t.start);
+        pad_roots.contains(&find(&mut parent, node(sx, sy, l) as u32))
+    });
+    board.vias.retain(|v| {
+        let (vx, vy) = spec.cell_of(v.pos);
+        let l = (v.from.0.min(v.to.0) as usize).min(spec.nlayers - 1);
+        pad_roots.contains(&find(&mut parent, node(vx, vy, l) as u32))
+    });
+    before - (board.tracks.len() + board.vias.len())
 }

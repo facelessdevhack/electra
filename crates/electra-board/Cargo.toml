@@ -10,6 +10,7 @@ repository.workspace = true
 
 [dependencies]
 aequitas.workspace = true
+tyche-core.workspace = true
 
 [lints]
 workspace = true

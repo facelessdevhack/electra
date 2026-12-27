@@ -6,7 +6,7 @@ use aequitas::systems::si::constants::{
     BOLTZMANN_CONSTANT, ELEMENTARY_CHARGE, VACUUM_PERMEABILITY,
 };
 use electra_ac::{
-    Dimensionless, ElectricCurrent, Frequency, Length, TemperatureDifference,
+    Dimensionless, ElectricCurrent, ElectricalImpedance, Frequency, Length, TemperatureDifference,
     ThermodynamicTemperature,
     conductor::{ANNEALED_COPPER_RESISTIVITY, Resistivity},
 };
@@ -199,4 +199,32 @@ pub fn pth_aspect_ratio(board_thickness: Length, drill: Length) -> Dimensionless
         return Dimensionless::from_base(f64::INFINITY);
     }
     Dimensionless::from_base(board_thickness.into_base() / d)
+}
+
+/// DC resistance `R = ρ · l / (w · t)` of a copper track of `length`, `width`, copper weight
+/// `copper_oz` (oz/ft²), and conductor `resistivity`.
+///
+/// Returns `0 Ω` for non-positive or non-finite geometry.
+#[must_use]
+pub fn track_resistance(
+    length: Length,
+    width: Length,
+    copper_oz: f64,
+    resistivity: Resistivity,
+) -> ElectricalImpedance {
+    let l = length.into_base();
+    let w = width.into_base();
+    let t = copper_thickness(copper_oz).into_base();
+    let rho = resistivity.into_base();
+    if !(l.is_finite()
+        && l > 0.
+        && w.is_finite()
+        && w > 0.
+        && t > 0.
+        && rho.is_finite()
+        && rho >= 0.)
+    {
+        return ElectricalImpedance::default();
+    }
+    ElectricalImpedance::from_base(rho * l / (w * t))
 }

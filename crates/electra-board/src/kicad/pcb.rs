@@ -1,4 +1,4 @@
-//! KiCad 9 and 10 boards and their conversion to a [`Board`].
+//! KiCad 6 through 10 boards and their conversion to a [`Board`].
 use super::{curve, sexpr::invalid};
 use crate::board::{Board, LayerId, NetClassKind, NetId, Pad, Track, Via, Zone, ZoneFill};
 use crate::geom::{Nm, Point};
@@ -237,12 +237,12 @@ pub struct KicadZone {
     pub fills: Vec<(u16, Vec<Point>)>,
 }
 
-/// Parsed native representation of a KiCad 9 or 10 `.kicad_pcb` board.
+/// Parsed native representation of a KiCad 6–10 `.kicad_pcb` board.
 #[derive(Debug, Clone, PartialEq)]
 pub struct KicadPcb {
     /// Schema version string (e.g. `"20241229"` or `"20260206"`).
     pub version: String,
-    /// Major KiCad format version (`9` or `10`).
+    /// Major KiCad format version (`6` through `10`).
     pub major_version: u8,
     /// Declared board layers.
     pub layers: Vec<KicadLayer>,

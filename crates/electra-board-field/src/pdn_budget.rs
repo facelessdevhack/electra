@@ -110,3 +110,42 @@ pub fn plane_resonance(a: Length, b: Length, er: Dimensionless, m: u32, n: u32) 
     let term = (f64::from(m) / am).powi(2) + (f64::from(n) / bm).powi(2);
     Frequency::from_base(c / (2. * eps.sqrt()) * term.sqrt())
 }
+
+/// PDN impedance magnitude `|Z(f)|` of a parallel capacitor bank at frequency `freq`.
+///
+/// Each entry in `caps` is `(capacitance, esr, esl)` and is modelled as series
+/// `ESR + j(ω·ESL − 1/(ω·C))`. Returns `+∞` for an empty bank or non-positive frequency.
+#[must_use]
+pub fn pdn_impedance_at_freq(
+    caps: &[(Capacitance, ElectricalImpedance, Inductance)],
+    freq: Frequency,
+) -> ElectricalImpedance {
+    let f_hz = freq.into_base();
+    if caps.is_empty() || !(f_hz.is_finite() && f_hz > 0.) {
+        return ElectricalImpedance::from_base(f64::INFINITY);
+    }
+    let omega = TAU * f_hz;
+    let mut y_re = 0.0f64;
+    let mut y_im = 0.0f64;
+    for &(cap, esr_q, esl_q) in caps {
+        let c = cap.into_base();
+        let esr = esr_q.into_base();
+        let esl = esl_q.into_base();
+        if !(c.is_finite() && c > 0. && esr.is_finite() && esl.is_finite()) {
+            continue;
+        }
+        let x = omega * esl - 1.0 / (omega * c);
+        let z_mag2 = esr * esr + x * x;
+        if !(z_mag2.is_finite() && z_mag2 > 0.) {
+            continue;
+        }
+        y_re += esr / z_mag2;
+        y_im += -x / z_mag2;
+    }
+    let y_mag = y_re.hypot(y_im);
+    if !(y_mag.is_finite() && y_mag > 0.) {
+        ElectricalImpedance::from_base(f64::INFINITY)
+    } else {
+        ElectricalImpedance::from_base(1.0 / y_mag)
+    }
+}

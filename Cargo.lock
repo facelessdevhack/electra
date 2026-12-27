@@ -42,6 +42,7 @@ name = "electra-board"
 version = "0.10.0"
 dependencies = [
  "aequitas",
+ "tyche-core",
 ]
 
 [[package]]
@@ -77,6 +78,8 @@ name = "electra-review"
 version = "0.1.0"
 dependencies = [
  "aequitas",
+ "electra-board",
+ "electra-board-field",
  "electra-circuit",
  "electra-schematic",
 ]

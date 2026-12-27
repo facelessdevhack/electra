@@ -26,16 +26,21 @@
 //!   (outer layers).
 
 mod copper;
+pub mod diagonal;
 mod miter;
-mod tracks;
+pub mod tracks;
 mod vias;
 
 use crate::board::{LayerId, NetId, Pad, Via, ViaKind};
 use crate::geom::{Nm, Point};
 
 pub use copper::{ground_pour, quietest_layer, widen_tracks};
+pub use diagonal::{chamfer_diagonal_traps, resolve_diagonal_via_clearance};
 pub use miter::miter_right_angle_corners;
-pub use tracks::{merge_collinear, split_track_body_junctions, trim_dangling_stubs};
+pub use tracks::{
+    PadEntryAnchor, merge_collinear, pad_entry_stubs, remove_orphan_copper,
+    split_track_body_junctions, trim_dangling_stubs,
+};
 pub use vias::{dedup_vias, default_resolve_via, plane_distribute_net, teardrops};
 
 /// Axis-aligned copper bounding box of the board outline in integer nanometres.

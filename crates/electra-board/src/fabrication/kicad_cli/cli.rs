@@ -1,0 +1,277 @@
+//! The [`KiCadCli`] process wrapper: locate `kicad-cli`, spawn it, and drive `pcb drc`,
+//! `pcb render`, and fabrication export subcommands.
+
+use std::path::{Path, PathBuf};
+use std::process::Command;
+
+use super::drc::{DrcReport, parse_drc_json};
+use super::fab::FabBundle;
+
+const DEFAULT_PROBE_PATHS: &[&str] = &[
+    r"C:\Program Files\KiCad\10.0\bin\kicad-cli.exe",
+    r"C:\Program Files\KiCad\9.0\bin\kicad-cli.exe",
+    r"C:\Program Files\KiCad\8.0\bin\kicad-cli.exe",
+    "/usr/bin/kicad-cli",
+    "/usr/local/bin/kicad-cli",
+    "/Applications/KiCad/KiCad.app/Contents/MacOS/kicad-cli",
+];
+
+/// Locate and invoke an external `kicad-cli` binary.
+#[derive(Debug, Clone)]
+pub struct KiCadCli {
+    /// Path to the executable that will be spawned.
+    pub path: PathBuf,
+}
+
+/// Options for KiCad PCB design-rule checking.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct DrcOptions {
+    /// Refill copper zones before DRC. Required when the board was modified programmatically.
+    pub refill_zones: bool,
+    /// Persist the refilled board. KiCad only accepts this together with `--refill-zones`.
+    pub save_board: bool,
+}
+
+impl KiCadCli {
+    /// Locate `kicad-cli` on `PATH` or at standard install locations.
+    ///
+    /// # Errors
+    ///
+    /// Returns `Err(String)` when `kicad-cli` cannot be found on `PATH` or in default probe paths.
+    pub fn locate() -> Result<Self, String> {
+        if let Some(p) = locate_on_path("kicad-cli") {
+            return Ok(Self { path: p });
+        }
+        for c in DEFAULT_PROBE_PATHS {
+            let p = PathBuf::from(c);
+            if p.exists() {
+                return Ok(Self { path: p });
+            }
+        }
+        Err(format!(
+            "kicad-cli not found. Searched PATH plus: {DEFAULT_PROBE_PATHS:?}. \
+             Install KiCad 7+ or place kicad-cli on PATH."
+        ))
+    }
+
+    /// Construct from an explicit executable path.
+    #[must_use]
+    pub fn with_path(path: impl Into<PathBuf>) -> Self {
+        Self { path: path.into() }
+    }
+
+    fn run(&self, args: &[&str]) -> Result<String, String> {
+        let output = Command::new(&self.path)
+            .args(args)
+            .output()
+            .map_err(|e| format!("failed to spawn {}: {e}", self.path.display()))?;
+        let stdout = String::from_utf8_lossy(&output.stdout).into_owned();
+        if !output.status.success() {
+            let stderr = String::from_utf8_lossy(&output.stderr).into_owned();
+            return Err(format!(
+                "kicad-cli {args:?} exited with status {}\n--- STDOUT ---\n{stdout}\n--- STDERR ---\n{stderr}",
+                output.status
+            ));
+        }
+        Ok(stdout)
+    }
+
+    /// Run `kicad-cli pcb drc` with JSON output written to a temporary file.
+    ///
+    /// # Errors
+    ///
+    /// Returns `Err(String)` if spawning fails, `kicad-cli` exits non-zero, or the report cannot
+    /// be read.
+    pub fn run_drc(&self, pcb: &Path) -> Result<DrcReport, String> {
+        self.drc(pcb)
+    }
+
+    /// Alias for [`Self::run_drc`]: run `kicad-cli pcb drc` with JSON output to a temporary file.
+    ///
+    /// # Errors
+    ///
+    /// Returns `Err(String)` if spawning fails, `kicad-cli` exits non-zero, or the report cannot
+    /// be read.
+    pub fn drc(&self, pcb: &Path) -> Result<DrcReport, String> {
+        let tmp = std::env::temp_dir().join("electra-kicad-drc.json");
+        self.drc_to(pcb, &tmp)
+    }
+
+    /// Run design-rule check and persist the KiCad JSON report at `out_json`.
+    ///
+    /// # Errors
+    ///
+    /// Returns `Err(String)` when either path is non-UTF-8, the subprocess exits non-zero, or the
+    /// JSON report cannot be read.
+    pub fn drc_to(&self, pcb: &Path, out_json: &Path) -> Result<DrcReport, String> {
+        self.drc_to_with_options(pcb, out_json, DrcOptions::default())
+    }
+
+    /// Run design-rule check with explicit zone-refill options.
+    ///
+    /// # Errors
+    ///
+    /// Returns `Err(String)` when either path is non-UTF-8, `--save-board` is requested without
+    /// `--refill-zones`, the subprocess fails, or the JSON report cannot be read.
+    pub fn drc_to_with_options(
+        &self,
+        pcb: &Path,
+        out_json: &Path,
+        options: DrcOptions,
+    ) -> Result<DrcReport, String> {
+        let _ = std::fs::remove_file(out_json);
+        let pcb_str = pcb
+            .to_str()
+            .ok_or_else(|| format!("non-utf8 pcb path: {}", pcb.display()))?;
+        let out_str = out_json
+            .to_str()
+            .ok_or_else(|| format!("non-utf8 DRC output path: {}", out_json.display()))?;
+        let args = drc_args(pcb_str, out_str, options)?;
+        let argv: Vec<&str> = args.iter().map(String::as_str).collect();
+        self.run(&argv)?;
+        let text = std::fs::read_to_string(out_json)
+            .map_err(|e| format!("failed to read DRC report {}: {e}", out_json.display()))?;
+        Ok(parse_drc_json(&text))
+    }
+
+    /// Render the board as a PNG via `kicad-cli pcb render`.
+    ///
+    /// # Errors
+    ///
+    /// Returns `Err(String)` when either path is non-UTF-8 or the subprocess fails.
+    pub fn render(&self, pcb: &Path, out_png: &Path) -> Result<(), String> {
+        let pcb_str = pcb
+            .to_str()
+            .ok_or_else(|| format!("non-utf8 pcb path: {}", pcb.display()))?;
+        let out_str = out_png
+            .to_str()
+            .ok_or_else(|| format!("non-utf8 png path: {}", out_png.display()))?;
+        self.run(&["pcb", "render", "--output", out_str, pcb_str])
+            .map(|_| ())
+    }
+
+    /// Export Gerbers, drill files, position CSV, optional 3D render, and optional BOM into `out_dir`.
+    ///
+    /// # Errors
+    ///
+    /// Returns `Err(String)` when output directories cannot be created, an input path is
+    /// non-UTF-8, or a required `kicad-cli` export command fails.
+    pub fn export_fab(
+        &self,
+        pcb: &Path,
+        sch: Option<&Path>,
+        out_dir: &Path,
+    ) -> Result<FabBundle, String> {
+        std::fs::create_dir_all(out_dir)
+            .map_err(|e| format!("failed to create {}: {e}", out_dir.display()))?;
+        let pcb_str = pcb
+            .to_str()
+            .ok_or_else(|| format!("non-utf8 pcb path: {}", pcb.display()))?;
+
+        let gerbers = out_dir.join("gerbers");
+        std::fs::create_dir_all(&gerbers)
+            .map_err(|e| format!("failed to create {}: {e}", gerbers.display()))?;
+        let g_out = gerbers
+            .to_str()
+            .ok_or_else(|| format!("non-utf8 gerber path: {}", gerbers.display()))?;
+        self.run(&["pcb", "export", "gerbers", "--output", g_out, pcb_str])?;
+
+        let drill = out_dir.join("drill");
+        std::fs::create_dir_all(&drill)
+            .map_err(|e| format!("failed to create {}: {e}", drill.display()))?;
+        let d_out = drill
+            .to_str()
+            .ok_or_else(|| format!("non-utf8 drill path: {}", drill.display()))?;
+        self.run(&["pcb", "export", "drill", "--output", d_out, pcb_str])?;
+
+        let pos_path = out_dir.join("position.csv");
+        let p_out = pos_path
+            .to_str()
+            .ok_or_else(|| format!("non-utf8 pos path: {}", pos_path.display()))?;
+        self.run(&[
+            "pcb", "export", "pos", "--format", "csv", "--output", p_out, pcb_str,
+        ])?;
+
+        let render_path = out_dir.join("render.png");
+        let render_ok = self.render(pcb, &render_path).is_ok();
+
+        let bom_path = out_dir.join("bom.csv");
+        let bom_str = bom_path
+            .to_str()
+            .ok_or_else(|| format!("non-utf8 bom path: {}", bom_path.display()))?;
+        let mut bom_exported = false;
+        if let Some(sch) = sch {
+            let sch_str = sch
+                .to_str()
+                .ok_or_else(|| format!("non-utf8 sch path: {}", sch.display()))?;
+            if self
+                .run(&["sch", "export", "bom", "--output", bom_str, sch_str])
+                .is_ok()
+            {
+                bom_exported = true;
+            }
+        }
+
+        Ok(FabBundle {
+            gerber_dir: gerbers,
+            drill_dir: drill,
+            position_csv: pos_path,
+            render_png: render_ok.then_some(render_path),
+            bom_csv: bom_exported.then_some(bom_path),
+        })
+    }
+
+    /// Print the `kicad-cli` version string.
+    ///
+    /// # Errors
+    ///
+    /// Returns `Err(String)` when `kicad-cli version` fails to spawn or exits non-zero.
+    pub fn version(&self) -> Result<String, String> {
+        self.run(&["version"])
+    }
+}
+
+/// Assemble the `pcb drc` argument vector, rejecting `--save-board` without `--refill-zones`.
+///
+/// # Errors
+///
+/// Returns `Err(String)` when `options.save_board` is true while `options.refill_zones` is false.
+pub fn drc_args(pcb: &str, out_json: &str, options: DrcOptions) -> Result<Vec<String>, String> {
+    if options.save_board && !options.refill_zones {
+        return Err("KiCad DRC --save-board requires --refill-zones".to_owned());
+    }
+    let mut args = vec!["pcb".to_owned(), "drc".to_owned()];
+    if options.refill_zones {
+        args.push("--refill-zones".to_owned());
+    }
+    if options.save_board {
+        args.push("--save-board".to_owned());
+    }
+    args.extend([
+        "--format".to_owned(),
+        "json".to_owned(),
+        "--output".to_owned(),
+        out_json.to_owned(),
+        pcb.to_owned(),
+    ]);
+    Ok(args)
+}
+
+/// Locate an executable by name on `PATH`.
+#[must_use]
+pub fn locate_on_path(cmd: &str) -> Option<PathBuf> {
+    let path = std::env::var_os("PATH")?;
+    for dir in std::env::split_paths(&path) {
+        let direct = dir.join(cmd);
+        if direct.exists() {
+            return Some(direct);
+        }
+        if cfg!(windows) {
+            let ext = dir.join(format!("{cmd}.exe"));
+            if ext.exists() {
+                return Some(ext);
+            }
+        }
+    }
+    None
+}

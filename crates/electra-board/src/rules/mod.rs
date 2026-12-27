@@ -1,10 +1,12 @@
-//! Routed-length and via manufacturing margins. Positive values are inside the limit.
+//! Routed-length, via manufacturing margins, and PCB design rules. Positive margin values are inside the limit.
 pub mod contact;
+pub mod design;
 use crate::{
     board::{NetId, Track},
     geom::{Nm, length_from_nm},
 };
 use aequitas::systems::si::quantities::Length;
+pub use design::{CreepageRule, DesignRules, DielectricGrade, ViaPolicy};
 /// Capture and layout share the identifier independently of the constraint's display name.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct ConstraintId(pub u64);

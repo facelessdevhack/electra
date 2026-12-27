@@ -12,6 +12,11 @@ use electra_ac::{
     Capacitance, Dimensionless, ElectricCurrent, ElectricPotential, ElectricalImpedance, Frequency,
     Inductance, Length, Power, Time, conductor::ANNEALED_COPPER_RESISTIVITY,
 };
+use electra_board::{
+    board::NetId,
+    geom::Point,
+    place::{Component, FootprintDef, Role},
+};
 use std::f64::consts::PI;
 
 /// Effective relative permittivity `ε_eff` of a microstrip of width `w` over height `h`
@@ -246,4 +251,126 @@ pub fn radiated_emi_dbuv_m(
     } else {
         20. * e_uv_m.log10()
     }
+}
+
+/// Return loss in dB at a controlled-impedance boundary (`-20 · log₁₀(|Γ|)` where
+/// `Γ = (z_line - z_driver) / (z_line + z_driver)`).
+///
+/// Returns `+∞` for an exact match (`z_line == z_driver`) and `-∞` for negative or zero-sum
+/// impedances.
+#[must_use]
+pub fn return_loss_db(z_driver: ElectricalImpedance, z_line: ElectricalImpedance) -> f64 {
+    let zd = z_driver.into_base();
+    let zl = z_line.into_base();
+    if !(zd.is_finite() && zl.is_finite() && zd >= 0.0 && zl >= 0.0) {
+        return f64::NEG_INFINITY;
+    }
+    let denom = zl + zd;
+    if denom <= 0.0 {
+        return f64::NEG_INFINITY;
+    }
+    let gamma_mag = ((zl - zd) / denom).abs();
+    if gamma_mag == 0.0 {
+        return f64::INFINITY;
+    }
+    -20.0 * gamma_mag.log10()
+}
+
+/// Partial self-inductance (Grover/IPC) of a straight rectangular trace:
+/// `L = (μ₀ / 2π) · l · [ln(2l / (w + t)) + 0.5 + 0.2235 · (w + t) / l]`.
+///
+/// Returns `0 H` for non-positive geometry.
+#[must_use]
+pub fn trace_partial_inductance(length: Length, width: Length, thickness: Length) -> Inductance {
+    let l = length.into_base();
+    let wt = width.into_base() + thickness.into_base();
+    if !(l.is_finite() && l > 0.0 && wt.is_finite() && wt > 0.0) {
+        return Inductance::default();
+    }
+    let mu0 = *VACUUM_PERMEABILITY.as_base();
+    let val = (mu0 / (2.0 * PI)) * l * ((2.0 * l / wt).ln() + 0.5 + 0.2235 * wt / l);
+    Inductance::from_base(val.max(0.0))
+}
+
+/// First-order partial-inductance estimate `L ≈ μ₀ · √area` for a planar commutation loop.
+#[must_use]
+pub fn loop_inductance(area: Area) -> Inductance {
+    let a = area.into_base();
+    if !(a.is_finite() && a > 0.0) {
+        return Inductance::default();
+    }
+    let mu0 = *VACUUM_PERMEABILITY.as_base();
+    Inductance::from_base(mu0 * a.sqrt())
+}
+
+/// A device's decoupling commutation loop: its enclosed area, estimated loop inductance, and
+/// representative board location.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct CommutationLoop {
+    /// Enclosed loop area.
+    pub area: Area,
+    /// First-order loop inductance estimate.
+    pub inductance: Inductance,
+    /// Representative location (capacitor centre) for hotspot feedback.
+    pub at: Point,
+}
+
+fn polygon_area_m2(poly: &[Point]) -> f64 {
+    let n = poly.len();
+    if n < 3 {
+        return 0.0;
+    }
+    let mut acc: i128 = 0;
+    for i in 0..n {
+        let a = poly[i];
+        let b = poly[(i + 1) % n];
+        acc += i128::from(a.x.0) * i128::from(b.y.0) - i128::from(b.x.0) * i128::from(a.y.0);
+    }
+    (acc.abs() as f64 / 2.0) * 1.0e-18
+}
+
+fn pad_on_net(comp: &Component, lib: &[FootprintDef], net: NetId) -> Option<Point> {
+    comp.placed_pads(lib)
+        .find(|(_, _, n)| *n == Some(net))
+        .map(|(p, _, _)| p)
+}
+
+/// Construct commutation loops for every [`Role::Decoupling`] capacitor tied to an IC via `assoc_ic`.
+#[must_use]
+pub fn commutation_loops(comps: &[Component], lib: &[FootprintDef]) -> Vec<CommutationLoop> {
+    let mut loops = Vec::new();
+    for cap in comps {
+        if cap.fp >= lib.len() || !matches!(lib[cap.fp].role, Role::Decoupling) {
+            continue;
+        }
+        let Some(ic_idx) = cap.assoc_ic else {
+            continue;
+        };
+        let Some(ic) = comps.get(ic_idx) else {
+            continue;
+        };
+        if ic.fp >= lib.len() {
+            continue;
+        }
+        let nets: Vec<NetId> = cap.nets.iter().flatten().copied().collect();
+        if nets.len() != 2 {
+            continue;
+        }
+        let (Some(cap_a), Some(cap_b)) =
+            (pad_on_net(cap, lib, nets[0]), pad_on_net(cap, lib, nets[1]))
+        else {
+            continue;
+        };
+        let (Some(ic_a), Some(ic_b)) = (pad_on_net(ic, lib, nets[0]), pad_on_net(ic, lib, nets[1]))
+        else {
+            continue;
+        };
+        let area = Area::from_base(polygon_area_m2(&[cap_a, ic_a, ic_b, cap_b]));
+        loops.push(CommutationLoop {
+            area,
+            inductance: loop_inductance(area),
+            at: cap.placement.pos,
+        });
+    }
+    loops
 }

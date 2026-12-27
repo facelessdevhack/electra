@@ -22,6 +22,7 @@
 //! }
 //! # Ok::<(), electra_review::ConditionsError>(())
 //! ```
+pub mod board;
 mod conditions;
 mod design;
 mod finding;
@@ -29,6 +30,8 @@ mod measure;
 mod report;
 mod rules;
 mod series;
+
+pub use board::{BoardReviewSubject, review_board};
 
 pub use conditions::{
     Acceptance, Conditions, ConditionsError, NetConditions, PartConditions, Profile,

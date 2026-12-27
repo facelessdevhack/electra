@@ -1,4 +1,18 @@
-//! Footprint role and legal rigid rotations.
+//! Physics- and DFM-guided component placement, footprint definitions, and rigid rotations.
+
+pub mod anneal;
+pub mod component;
+pub mod energy;
+pub mod footprint;
+
+pub use anneal::{AnnealParams, anneal};
+pub use component::{
+    Component, ComponentClearanceViolation, Placement, Rect, component_clearance_violations,
+};
+pub use energy::{Axis, CongestionField, EnergyTerms, PlaceConfig, PlaceWeights, energy};
+pub use footprint::{
+    DielectricGrade, FootprintDef, IsolationDomain, Model3D, PackageFormFactor, PadDef,
+};
 /// Placement role — drives where a part *wants* to sit in the placement energy.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Role {

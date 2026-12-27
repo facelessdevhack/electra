@@ -7,6 +7,7 @@ mod extract;
 mod sexpr;
 mod sheet;
 mod spice;
+pub mod symbol;
 pub use bus::expand_bus_name;
 pub use extract::{
     ExtractedBus, ExtractedJunction, ExtractedLabel, ExtractedNet, ExtractedPin,

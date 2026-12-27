@@ -1,0 +1,202 @@
+//! AC coupling — high-frequency coplanar edge coupling check.
+
+use std::collections::HashMap;
+
+use aequitas::systems::si::{
+    quantities::{Capacitance, ElectricalImpedance},
+    units::Ohm,
+};
+
+use crate::board::{Board, NetClassKind, NetId};
+use crate::geom::{GridSpec, Nm, Point};
+
+/// Policy governing parasitic coplanar AC coupling checks in
+/// [`parasitic_ac_coupling_check_with`].
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct AcCouplingPolicy {
+    /// Edge-rate coupling factor in `Ω · pF` such that `Z = edge_coupling_factor / C_pF`
+    /// (default `13_642.0`, corresponding to a 1 ns edge-rate step on a 3.3 V line).
+    pub edge_coupling_factor: f64,
+    /// Minimum acceptable coupling impedance before a violation is raised (default `1000 Ω`).
+    pub min_impedance: ElectricalImpedance,
+    /// Additional net-name prefixes treated as high-edge-rate switching lines alongside
+    /// [`NetClassKind::Hv`] (default empty).
+    pub switching_prefixes: &'static [&'static str],
+}
+
+impl Default for AcCouplingPolicy {
+    fn default() -> Self {
+        Self {
+            edge_coupling_factor: 13_642.0,
+            min_impedance: ElectricalImpedance::from_unit::<Ohm>(1000.0),
+            switching_prefixes: &[],
+        }
+    }
+}
+
+/// Parasitic AC coupling violation: low impedance at switching edge rate between a switching line
+/// and a coplanar ground return.
+#[derive(Debug, Clone, PartialEq)]
+pub struct AcCouplingViolation {
+    /// High-speed/HV switching net name.
+    pub switching_net: String,
+    /// Reference ground net name.
+    pub ground_net: String,
+    /// Estimated parasitic capacitance.
+    pub capacitance: Capacitance,
+    /// Coupling impedance at the configured switching edge rate.
+    pub impedance: ElectricalImpedance,
+}
+
+/// Results of a parasitic AC coupling check.
+#[derive(Debug, Clone, Default)]
+pub struct AcCouplingReport {
+    /// List of violations.
+    pub violations: Vec<AcCouplingViolation>,
+    /// Hotspot midpoints of violating segments.
+    pub hotspots: Vec<Point>,
+    /// True if all switching nets meet or exceed the configured minimum coupling impedance.
+    pub pass: bool,
+}
+
+/// Estimates parasitic capacitance and impedance from high `dV/dt` switching tracks to adjacent
+/// coplanar ground tracks on the same layer using [`AcCouplingPolicy::default`].
+#[must_use]
+pub fn parasitic_ac_coupling_check(board: &Board<GridSpec>) -> AcCouplingReport {
+    parasitic_ac_coupling_check_with(board, &AcCouplingPolicy::default())
+}
+
+/// Estimates parasitic capacitance and impedance from switching tracks to adjacent coplanar ground
+/// tracks on the same layer under `policy`.
+#[must_use]
+pub fn parasitic_ac_coupling_check_with(
+    board: &Board<GridSpec>,
+    policy: &AcCouplingPolicy,
+) -> AcCouplingReport {
+    let is_switching = |net: NetId| {
+        let name = &board.nets[net.0 as usize].name;
+        board.class_of(net) == NetClassKind::Hv
+            || policy
+                .switching_prefixes
+                .iter()
+                .any(|prefix| name.starts_with(prefix))
+    };
+
+    let is_ground = |net: NetId| board.class_of(net) == NetClassKind::Ground;
+
+    let mut net_caps_pf: HashMap<NetId, f64> = HashMap::new();
+    let mut net_ground_name: HashMap<NetId, String> = HashMap::new();
+    let mut net_hotspots: HashMap<NetId, Vec<Point>> = HashMap::new();
+    let tr = &board.tracks;
+
+    for i in 0..tr.len() {
+        let ti = &tr[i];
+        let w_i = ti.width.to_mm();
+        let is_i_sw = is_switching(ti.net);
+        let is_i_gnd = is_ground(ti.net);
+
+        if !is_i_sw && !is_i_gnd {
+            continue;
+        }
+
+        for tj in tr.iter().skip(i + 1) {
+            if ti.layer != tj.layer {
+                continue;
+            }
+            let is_j_sw = is_switching(tj.net);
+            let is_j_gnd = is_ground(tj.net);
+
+            let (sw_net, gnd_net) = if is_i_sw && is_j_gnd {
+                (ti.net, tj.net)
+            } else if is_j_sw && is_i_gnd {
+                (tj.net, ti.net)
+            } else {
+                continue;
+            };
+
+            let (a, b) = (ti.start, ti.end);
+            let (c_pt, d_pt) = (tj.start, tj.end);
+            let horiz_i = a.y.0 == b.y.0;
+            let vert_i = a.x.0 == b.x.0;
+            let horiz_j = c_pt.y.0 == d_pt.y.0;
+            let vert_j = c_pt.x.0 == d_pt.x.0;
+
+            let mut overlap_nm = 0.0;
+            let mut spacing_nm = 0.0;
+            let mut midpoint = Point::new(Nm(0), Nm(0));
+
+            if horiz_i && horiz_j {
+                let overlap_min = a.x.0.min(b.x.0).max(c_pt.x.0.min(d_pt.x.0));
+                let overlap_max = a.x.0.max(b.x.0).min(c_pt.x.0.max(d_pt.x.0));
+                let overlap = (overlap_max - overlap_min) as f64;
+                if overlap > 0.0 {
+                    overlap_nm = overlap;
+                    spacing_nm = ((a.y.0 - c_pt.y.0).abs() as f64)
+                        - (ti.width.0 as f64 + tj.width.0 as f64) / 2.0;
+                    let mid_x = (overlap_min + overlap_max) / 2;
+                    let mid_y = (a.y.0 + c_pt.y.0) / 2;
+                    midpoint = Point::new(Nm(mid_x), Nm(mid_y));
+                }
+            } else if vert_i && vert_j {
+                let overlap_min = a.y.0.min(b.y.0).max(c_pt.y.0.min(d_pt.y.0));
+                let overlap_max = a.y.0.max(b.y.0).min(c_pt.y.0.max(d_pt.y.0));
+                let overlap = (overlap_max - overlap_min) as f64;
+                if overlap > 0.0 {
+                    overlap_nm = overlap;
+                    spacing_nm = ((a.x.0 - c_pt.x.0).abs() as f64)
+                        - (ti.width.0 as f64 + tj.width.0 as f64) / 2.0;
+                    let mid_x = (a.x.0 + c_pt.x.0) / 2;
+                    let mid_y = (overlap_min + overlap_max) / 2;
+                    midpoint = Point::new(Nm(mid_x), Nm(mid_y));
+                }
+            }
+
+            if overlap_nm > 0.0 && spacing_nm > 0.0 {
+                let spacing = spacing_nm * 1.0e-6;
+                if spacing > 0.0 && spacing <= 2.0 {
+                    let len = overlap_nm * 1.0e-6;
+                    let c_seg = len * 0.008 * (1.0 + 2.0 * w_i / spacing).ln();
+                    *net_caps_pf.entry(sw_net).or_default() += c_seg;
+                    net_ground_name
+                        .entry(sw_net)
+                        .or_insert_with(|| board.nets[gnd_net.0 as usize].name.clone());
+                    net_hotspots.entry(sw_net).or_default().push(midpoint);
+                }
+            }
+        }
+    }
+
+    let min_z_ohm = policy.min_impedance.in_unit::<Ohm>();
+    let mut violations = Vec::new();
+    let mut hotspots = Vec::new();
+    for (sw_net, c_total_pf) in net_caps_pf {
+        if c_total_pf > 0.0 {
+            let z_ohm = policy.edge_coupling_factor / c_total_pf;
+            if z_ohm < min_z_ohm {
+                let sw_name = board.nets[sw_net.0 as usize].name.clone();
+                let ground_net = net_ground_name
+                    .remove(&sw_net)
+                    .unwrap_or_else(|| "GND".to_string());
+                violations.push(AcCouplingViolation {
+                    switching_net: sw_name,
+                    ground_net,
+                    capacitance: Capacitance::from_base(c_total_pf * 1.0e-12),
+                    impedance: ElectricalImpedance::from_unit::<Ohm>(z_ohm),
+                });
+                if let Some(pts) = net_hotspots.get(&sw_net) {
+                    hotspots.extend(pts.iter().copied());
+                }
+            }
+        }
+    }
+
+    violations.sort_by(|a, b| a.switching_net.cmp(&b.switching_net));
+    hotspots.sort_by(|a, b| a.x.cmp(&b.x).then_with(|| a.y.cmp(&b.y)));
+    hotspots.dedup();
+    let pass = violations.is_empty();
+    AcCouplingReport {
+        violations,
+        hotspots,
+        pass,
+    }
+}
