@@ -4,6 +4,7 @@ use super::{
     mesh::{Rect, divide},
     positive,
 };
+use aequitas::systems::si::quantities::AngularFrequency;
 use electra_ac::{
     Capacitance, Dimensionless, ElectricConductance, ElectricalImpedance, Frequency, Inductance,
     Length, MagneticPermeability, Permittivity, Time, interconnect::Line,
@@ -142,7 +143,10 @@ impl ShuntSection {
         frequency: Frequency,
     ) -> Option<Line> {
         let point = series.at(frequency)?;
-        let (length, omega) = (length.into_base(), TAU * frequency.into_base());
+        let (length, omega) = (
+            length.into_base(),
+            AngularFrequency::from_frequency(frequency).into_base(),
+        );
         let capacitance = self.capacitance_per_length.into_base() * length;
         let loss = omega * loss_tangent.into_base() * self.filling.into_base();
         Line::new(

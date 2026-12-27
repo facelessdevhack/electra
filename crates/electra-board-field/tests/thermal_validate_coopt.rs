@@ -94,19 +94,23 @@ fn parity_fills_track_resistance_pdn_impedance_and_si_emi() {
             .is_infinite()
     );
 
-    // return_loss_db
+    let loss_db = |a, b| {
+        si_emi::return_loss(a, b)
+            .square_law_power()
+            .in_unit::<aequitas::systems::si::levels::Decibel>()
+    };
     let z50 = ElectricalImpedance::from_unit::<Ohm>(50.0);
     let z75 = ElectricalImpedance::from_unit::<Ohm>(75.0);
-    assert!(si_emi::return_loss_db(z50, z50).is_infinite());
+    assert!(loss_db(z50, z50).is_infinite());
     assert_eq!(
-        si_emi::return_loss_db(z50, ElectricalImpedance::from_unit::<Ohm>(0.0)),
+        loss_db(z50, ElectricalImpedance::from_unit::<Ohm>(0.0)),
         0.0
     );
     assert!(
-        si_emi::return_loss_db(ElectricalImpedance::from_unit::<Ohm>(-1.0), z50).is_infinite()
-            && si_emi::return_loss_db(ElectricalImpedance::from_unit::<Ohm>(-1.0), z50) < 0.0
+        loss_db(ElectricalImpedance::from_unit::<Ohm>(-1.0), z50).is_infinite()
+            && loss_db(ElectricalImpedance::from_unit::<Ohm>(-1.0), z50) < 0.0
     );
-    let rl = si_emi::return_loss_db(z50, z75);
+    let rl = loss_db(z50, z75);
     assert!((rl - 13.9794).abs() < 1e-3, "rl={rl}");
 
     // trace_partial_inductance (~6-10 nH/cm for typical PCB trace)

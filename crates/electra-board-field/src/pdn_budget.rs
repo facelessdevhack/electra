@@ -3,11 +3,14 @@
 //! Migrated from `kwavers-driver::physics::pdn` with Aequitas SI quantities at every physical
 //! boundary. For multi-branch complex impedance sweeps, see [`crate::pdn`].
 use aequitas::systems::si::constants::SPEED_OF_LIGHT;
+use aequitas::systems::si::quantities::AngularFrequency;
 use electra_ac::{
     Capacitance, Dimensionless, ElectricCurrent, ElectricPotential, ElectricalImpedance, Frequency,
     Inductance, Length, Time,
 };
-use std::f64::consts::TAU;
+
+/// Loop inductance per routed length (H/m).
+pub type InductancePerLength = <Inductance as std::ops::Div<Length>>::Output;
 
 /// PDN target impedance `Z_target = V_ripple / I_transient`.
 ///
@@ -50,7 +53,7 @@ pub fn self_resonant_frequency(esl: Inductance, capacitance: Capacitance) -> Fre
     if !(l.is_finite() && l > 0. && c.is_finite() && c > 0.) {
         return Frequency::from_base(f64::INFINITY);
     }
-    Frequency::from_base(1. / (TAU * (l * c).sqrt()))
+    AngularFrequency::from_base(1. / (l * c).sqrt()).frequency()
 }
 
 /// Dominant parallel anti-resonance frequency `f_ar = 1 / (2π √(L_bulk · C_local))` between
@@ -63,7 +66,7 @@ pub fn anti_resonance_frequency(l_bulk: Inductance, c_local: Capacitance) -> Fre
 }
 
 /// Maximum routed distance from a decoupling capacitor to its bypassed pin so its SRF remains
-/// at or above `f_keep`, given loop inductance per unit length (`loop_inductance_h_per_m` in H/m)
+/// at or above `f_keep`, given loop inductance per unit length (`loop_inductance` in H/m)
 /// and fixed mounting inductance `fixed_esl`.
 ///
 /// Returns zero if `fixed_esl` alone exceeds the inductance budget, and `+∞` for degenerate inputs.
@@ -71,7 +74,7 @@ pub fn anti_resonance_frequency(l_bulk: Inductance, c_local: Capacitance) -> Fre
 pub fn max_decoupling_distance(
     capacitance: Capacitance,
     f_keep: Frequency,
-    loop_inductance_h_per_m: f64,
+    loop_inductance: InductancePerLength,
     fixed_esl: Inductance,
 ) -> Length {
     let c = capacitance.into_base();
@@ -80,18 +83,18 @@ pub fn max_decoupling_distance(
         && c > 0.
         && f.is_finite()
         && f > 0.
-        && loop_inductance_h_per_m.is_finite()
-        && loop_inductance_h_per_m > 0.)
+        && loop_inductance.into_base().is_finite()
+        && loop_inductance.into_base() > 0.)
     {
         return Length::from_base(f64::INFINITY);
     }
-    let w = TAU * f;
+    let w = AngularFrequency::from_frequency(f_keep).into_base();
     let l_budget = 1. / (w * w * c);
     let trace_budget = l_budget - fixed_esl.into_base();
     if trace_budget <= 0. {
         return Length::default();
     }
-    Length::from_base(trace_budget / loop_inductance_h_per_m)
+    Inductance::from_base(trace_budget) / loop_inductance
 }
 
 /// Rectangular power-plane cavity resonance `f_mn = c / (2 √ε_r) · √((m/a)² + (n/b)²)` for mode

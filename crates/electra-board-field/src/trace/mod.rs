@@ -11,6 +11,7 @@ mod modes;
 mod shunt;
 
 use aequitas::systems::si::constants::VACUUM_PERMEABILITY;
+use aequitas::systems::si::quantities::AngularFrequency;
 pub use coupled::{CoupledLine, CoupledSeries, CoupledShunt};
 use electra_ac::{
     Complex64, ElectricalImpedance, Frequency, Length, MagneticPermeability, conductor::Metal,
@@ -233,11 +234,10 @@ impl SeriesLoop {
 
     /// Impedance at zero or any frequency up to the highest one resolved.
     pub fn at(&self, frequency: Frequency) -> Option<SeriesPoint> {
-        let frequency = frequency.into_base();
-        if !(0. ..=self.highest).contains(&frequency) {
+        if !(0. ..=self.highest).contains(&frequency.into_base()) {
             return None;
         }
-        let omega = TAU * frequency;
+        let omega = AngularFrequency::from_frequency(frequency).into_base();
         let [fine, coarse] =
             [&self.fine, &self.coarse].map(|modes| modes.loop_impedance(omega, self.balanced));
         // The error is of second order in the cell size.

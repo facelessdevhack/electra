@@ -1,4 +1,5 @@
 //! Differential parity tests for physics slices migrated from `kwavers-driver`.
+use aequitas::systems::si::levels::Decibel;
 use aequitas::systems::si::quantities::{Area, ElectricCharge};
 use aequitas::systems::si::{
     quantities::{CurrentDensity, Energy},
@@ -215,7 +216,7 @@ fn pdn_budget_resonance_holdup_and_cavity_modes() {
     let d_max = pdn_budget::max_decoupling_distance(
         Capacitance::from_base(100e-9),
         Frequency::from_base(10e6),
-        0.5e-6, // 0.5 nH/mm
+        Inductance::from_base(0.5e-9) / Length::from_unit::<Millimeter>(1.), // 0.5 nH/mm
         Inductance::from_base(0.5e-9),
     )
     .into_base();
@@ -281,10 +282,13 @@ fn si_and_emi_models_match_bem_and_closed_forms() {
     assert!((zm - 75.).abs() < 1e-12);
 
     assert!(
-        (si_emi::channel_operating_margin_db(
+        (si_emi::channel_operating_margin(
             ElectricPotential::from_base(10.),
             ElectricPotential::from_base(1.)
-        ) - 20.)
+        )
+        .square_law_power()
+        .in_unit::<Decibel>()
+            - 20.)
             .abs()
             < 1e-12
     );
@@ -296,7 +300,7 @@ fn si_and_emi_models_match_bem_and_closed_forms() {
         er,
         Time::from_base(5e-12)
     ));
-    let deg = si_emi::risetime_degradation_ps_per_m(
+    let deg = si_emi::risetime_degradation(
         Length::from_base(0.3e-3),
         Length::from_base(1.0e-3),
         er,
@@ -304,7 +308,10 @@ fn si_and_emi_models_match_bem_and_closed_forms() {
         Frequency::from_base(1e9),
         CopperWeight::from_oz_per_ft2(1.),
     );
-    assert!(deg > 100. && deg < 1000., "deg={deg}");
+    assert!(
+        deg.into_base() > 100e-12 && deg.into_base() < 1000e-12,
+        "deg={deg:?}"
+    );
 
     // 50 pF * 150 V / 5 ns = 1.5 A.
     let i_cap = si_emi::capacitive_drive_current(
@@ -344,11 +351,12 @@ fn si_and_emi_models_match_bem_and_closed_forms() {
     .into_base();
     assert!((p_rr - 1.5).abs() < 1e-12);
 
-    let emi = si_emi::radiated_emi_dbuv_m(
+    let emi = si_emi::radiated_emi(
         Frequency::from_base(2e6),
         Area::from_base(100e-6),
         ElectricCurrent::from_base(1.5),
         Length::from_base(3.),
     );
+    let emi = emi.square_law_power().in_unit::<Decibel>();
     assert!(emi.is_finite() && emi > 0. && emi < 80., "emi={emi}");
 }
