@@ -1,5 +1,6 @@
 //! Electro-thermal Poisson solver and source-field builders.
 
+use crate::ampacity::CopperWeight;
 use crate::planar::{deposit, relax};
 use aequitas::systems::si::quantities::{
     ElectricCurrent, Length, Power, TemperatureDifference, ThermalConductivity,
@@ -153,7 +154,7 @@ pub fn solve_electrothermal(
     board: &Board<GridSpec>,
     watts: impl Fn(&FootprintDef) -> Power,
     current: impl Fn(NetId) -> ElectricCurrent,
-    copper_oz: f64,
+    copper: CopperWeight,
     resistivity: Resistivity,
     k_eff: ThermalConductivity,
     thickness: Length,
@@ -161,7 +162,7 @@ pub fn solve_electrothermal(
     iters: usize,
 ) -> ThermalField {
     let mut q = power_source(spec, comps, lib, watts, thickness);
-    let j = joule_source(spec, board, current, copper_oz, resistivity, thickness);
+    let j = joule_source(spec, board, current, copper, resistivity, thickness);
     for (a, b) in q.iter_mut().zip(j.iter()) {
         *a += *b;
     }

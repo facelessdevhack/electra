@@ -8,7 +8,7 @@ use electra_board::board::{Board, NetId};
 use electra_board::geom::{GridSpec, Point};
 use electra_network::{RelaxationRow, sweep};
 
-use crate::ampacity::track_resistance;
+use crate::ampacity::{CopperWeight, track_resistance};
 
 /// Worst-case IR drop on a routed power net.
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -33,7 +33,7 @@ pub fn ir_drop(
     net: NetId,
     supply: Point,
     load_current: ElectricCurrent,
-    copper_oz: f64,
+    copper: CopperWeight,
     resistivity: Resistivity,
     iters: usize,
 ) -> Option<IrDrop> {
@@ -53,7 +53,7 @@ pub fn ir_drop(
         if len.into_base() <= 0.0 {
             continue;
         }
-        let r = track_resistance(len, t.width.length(), copper_oz, resistivity).into_base();
+        let r = track_resistance(len, t.width.length(), copper, resistivity).into_base();
         if !(r.is_finite() && r > 0.0) {
             continue;
         }

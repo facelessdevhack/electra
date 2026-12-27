@@ -3,6 +3,7 @@
 //!
 //! Migrated from `kwavers-driver::physics::{si, emi}` with Aequitas SI quantities at every
 //! physical boundary. For quasi-static 2D BEM RLGC extraction, see [`crate::trace`].
+use crate::ampacity::CopperWeight;
 use crate::ampacity::copper_thickness;
 use aequitas::systems::si::{
     constants::{SPEED_OF_LIGHT, VACUUM_PERMEABILITY},
@@ -151,7 +152,7 @@ pub fn risetime_degradation_ps_per_m(
     er: Dimensionless,
     tan_delta: Dimensionless,
     freq: Frequency,
-    copper_oz: f64,
+    copper: CopperWeight,
 ) -> f64 {
     let f_hz = freq.into_base();
     if !(f_hz.is_finite() && f_hz > 0.) {
@@ -161,7 +162,7 @@ pub fn risetime_degradation_ps_per_m(
     let c = *SPEED_OF_LIGHT.as_base();
     let rho = ANNEALED_COPPER_RESISTIVITY.into_base();
     let mu0 = *VACUUM_PERMEABILITY.as_base();
-    let t_cu = copper_thickness(copper_oz).into_base();
+    let t_cu = copper_thickness(copper).into_base();
     let rs = (PI * f_hz * mu0 * rho).sqrt();
     let z0 = microstrip_impedance(w, h, er).into_base().max(1.);
     let r_prime = rs / (w.into_base() + t_cu).max(1e-12);

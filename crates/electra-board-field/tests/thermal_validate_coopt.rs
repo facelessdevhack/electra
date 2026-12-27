@@ -63,17 +63,18 @@ fn parity_fills_track_resistance_pdn_impedance_and_si_emi() {
     let r = ampacity::track_resistance(
         Length::from_unit::<Millimeter>(50.0),
         Length::from_unit::<Millimeter>(0.25),
-        1.0,
+        ampacity::CopperWeight::from_oz_per_ft2(1.0),
         ANNEALED_COPPER_RESISTIVITY,
     );
     let expected_r = ANNEALED_COPPER_RESISTIVITY.into_base() * 0.05
-        / (0.25e-3 * ampacity::copper_thickness(1.0).into_base());
+        / (0.25e-3
+            * ampacity::copper_thickness(ampacity::CopperWeight::from_oz_per_ft2(1.0)).into_base());
     assert!((r.into_base() - expected_r).abs() < 1e-12);
     assert_eq!(
         ampacity::track_resistance(
             Length::from_base(0.05),
             Length::from_base(0.0),
-            1.0,
+            ampacity::CopperWeight::from_oz_per_ft2(1.0),
             ANNEALED_COPPER_RESISTIVITY,
         )
         .into_base(),
@@ -321,7 +322,7 @@ fn thermal_transient_vias_poisson_electrothermal_and_ir_drop() {
                 ElectricCurrent::default()
             }
         },
-        1.0,
+        ampacity::CopperWeight::from_oz_per_ft2(1.0),
         ANNEALED_COPPER_RESISTIVITY,
         k_eff,
         Length::from_base(1.6e-3),
@@ -352,13 +353,14 @@ fn thermal_transient_vias_poisson_electrothermal_and_ir_drop() {
         vpp,
         supply,
         ElectricCurrent::from_base(1.0),
-        1.0,
+        ampacity::CopperWeight::from_oz_per_ft2(1.0),
         ANNEALED_COPPER_RESISTIVITY,
         40_000,
     )
     .unwrap();
     let expected_drop = ANNEALED_COPPER_RESISTIVITY.into_base() * 0.05
-        / (0.25e-3 * ampacity::copper_thickness(1.0).into_base());
+        / (0.25e-3
+            * ampacity::copper_thickness(ampacity::CopperWeight::from_oz_per_ft2(1.0)).into_base());
     assert!(
         (drop_1oz.max_drop.into_base() - expected_drop).abs() < 0.01,
         "drop={} expected={expected_drop}",
@@ -369,7 +371,7 @@ fn thermal_transient_vias_poisson_electrothermal_and_ir_drop() {
         vpp,
         supply,
         ElectricCurrent::from_base(1.0),
-        2.0,
+        ampacity::CopperWeight::from_oz_per_ft2(2.0),
         ANNEALED_COPPER_RESISTIVITY,
         40_000,
     )
@@ -381,7 +383,7 @@ fn thermal_transient_vias_poisson_electrothermal_and_ir_drop() {
             vpp,
             supply,
             ElectricCurrent::default(),
-            1.0,
+            ampacity::CopperWeight::from_oz_per_ft2(1.0),
             ANNEALED_COPPER_RESISTIVITY,
             100,
         )
@@ -397,7 +399,7 @@ fn thermal_transient_vias_poisson_electrothermal_and_ir_drop() {
             vpp,
             supply,
             ElectricCurrent::from_base(1.0),
-            1.0,
+            ampacity::CopperWeight::from_oz_per_ft2(1.0),
             ANNEALED_COPPER_RESISTIVITY,
             100,
         )
@@ -591,7 +593,7 @@ fn validate_checks_census_skew_and_transmission_line() {
             }
         },
         TemperatureDifference::from_base(10.0),
-        1.0,
+        ampacity::CopperWeight::from_oz_per_ft2(1.0),
     );
     assert!(margin.into_base() < 0.0);
 

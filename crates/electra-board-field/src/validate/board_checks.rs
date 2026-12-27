@@ -1,6 +1,7 @@
 //! Board-geometry physics checks: HV creepage spacing, ampacity headroom, shared `core_checks`,
 //! HDI via census, micro-via aspect ratio check, and net length / group skew.
 
+use crate::ampacity::CopperWeight;
 use aequitas::systems::si::{
     quantities::{ElectricCurrent, Length, TemperatureDifference},
     units::Millimeter,
@@ -61,7 +62,7 @@ pub fn worst_ampacity_margin(
     board: &Board<GridSpec>,
     current_of: impl Fn(NetId) -> ElectricCurrent,
     temp_rise: TemperatureDifference,
-    copper_oz: f64,
+    copper: CopperWeight,
 ) -> Length {
     let mut worst_m = f64::INFINITY;
     for net in &board.nets {
@@ -81,9 +82,7 @@ pub fn worst_ampacity_margin(
         if !actual_m.is_finite() {
             continue;
         }
-        let required_m = ipc2221_min_width(current, temp_rise, copper_oz, true)
-            .length()
-            .into_base();
+        let required_m = ipc2221_min_width(current, temp_rise, copper, true).into_base();
         worst_m = worst_m.min(actual_m - required_m);
     }
     Length::from_base(worst_m)
