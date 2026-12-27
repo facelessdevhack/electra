@@ -14,6 +14,8 @@
 //! - [`Campaign`] runs single faults: an edge early or late, a pulse lost, a gate that
 //!   stays on, a shorted transistor, a stop at any instant. It returns the largest
 //!   voltage and current of every [`Device`] beside its [`Rating`].
+//! - [`SwitchedCircuit::closings`] gives the voltage against which each switch closes, and
+//!   how much it changes if the edge or the ring of the node moves a little.
 //! - [`SwitchedNetlist::unrated`] names the switches and diodes that no rating covers,
 //!   so that a part without a check is seen.
 //!
@@ -43,14 +45,16 @@
 //! # Ok::<(), electra_circuit::transient::circuit::CircuitError>(())
 //! ```
 mod campaign;
+mod closing;
 mod hazard;
 mod stress;
 mod timeline;
 
 pub use campaign::{Campaign, Case, Check, Fault, Permit, Protection, Report, Stop, Trip, Worst};
+pub use closing::{Closing, Drift};
 pub use hazard::{Short, Stranded, Wiring};
 pub use stress::{Device, Rating, Stress, Transistor, TransistorSpec, Watch};
 pub use timeline::{Edge, Gap, GateDriver, Timeline, Window};
 
 #[cfg(doc)]
-use super::SwitchedNetlist;
+use super::{SwitchedCircuit, SwitchedNetlist};

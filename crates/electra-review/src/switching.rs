@@ -8,7 +8,7 @@ use crate::{Basis, Evidence, Finding, Level, Measure, Report, Verdict};
 use electra_circuit::ElectricCurrent;
 use electra_circuit::transient::circuit::{
     Element, Inductor, Node, Switch, SwitchedNetlist,
-    qualify::{Device, Fault, GateDriver, Report as Campaign, Timeline, Wiring},
+    qualify::{Closing, Device, Fault, GateDriver, Report as Campaign, Timeline, Wiring},
 };
 
 /// A switched circuit with what is known about it.
@@ -31,6 +31,9 @@ pub struct SwitchingSubject<'a> {
     pub coils: &'a [(Inductor, &'a str, ElectricCurrent)],
     /// Parts with their ratings.
     pub devices: &'a [Device],
+    /// Voltage at which each switch closes, over the time by which tolerances move the edge
+    /// against it.
+    pub closings: Option<&'a [Closing]>,
     /// Results of the runs with faults, for the same devices.
     pub faults: Option<&'a Campaign>,
 }
@@ -54,8 +57,8 @@ fn say(mut finding: Finding, message: impl Into<String>, advice: impl Into<Strin
     finding
 }
 
-/// Check a switched circuit for shorts, driver margins, coils without a path, missing ratings and
-/// stress under faults. See [`SwitchingSubject`].
+/// Check a switched circuit for shorts, driver margins, coils without a path, missing ratings,
+/// closings that follow a ring and stress under faults. See [`SwitchingSubject`].
 #[must_use]
 pub fn review_switching(subject: &SwitchingSubject<'_>) -> Report {
     let mut findings = Vec::new();
@@ -63,6 +66,7 @@ pub fn review_switching(subject: &SwitchingSubject<'_>) -> Report {
     pulses(subject, &mut findings);
     coils(subject, &mut findings);
     ratings(subject, &mut findings);
+    closings(subject, &mut findings);
     faults(subject, &mut findings);
     debug_assert!(findings.iter().all(Finding::honest));
     Report {
@@ -276,6 +280,79 @@ fn ratings(subject: &SwitchingSubject<'_>, out: &mut Vec<Finding>) {
         basis: Basis::Calculated,
     });
     out.push(finding);
+}
+
+/// Share of the largest voltage within the span by which the voltage at a closing may change.
+const STEADY: f64 = 0.2;
+/// Share of its voltage limit below which a switch closes softly at any instant.
+const SOFT: f64 = 0.1;
+
+fn closings(subject: &SwitchingSubject<'_>, out: &mut Vec<Finding>) {
+    let new = |level, verdict, parts| finding("closing-voltage", level, verdict, parts);
+    let Some(closings) = subject.closings else {
+        out.push(say(
+            new(Level::Warning, Verdict::Open, Vec::new()),
+            "No run shows the voltage at which the switches close.",
+            "Run `SwitchedCircuit::closings` with the error of the driver and the tolerance of the \
+             parts.",
+        ));
+        return;
+    };
+    for device in subject.devices {
+        let own = closings.iter().filter(|c| {
+            let switch = Element::Switch(c.switch);
+            device.parts().any(|part| part == switch)
+        });
+        // The energy that a closing turns into heat grows with the voltage, so its change counts
+        // against the largest one.
+        let limit = SOFT * device.rating.voltage.into_base();
+        let change = |c: &&Closing| {
+            let most = c.range[1].into_base();
+            if most.is_infinite() {
+                most
+            } else if most > limit {
+                c.change().into_base() / most
+            } else {
+                0.
+            }
+        };
+        let Some(worst) = own.max_by(|a, b| change(a).total_cmp(&change(b))) else {
+            continue;
+        };
+        let name = &device.name;
+        if worst.range[1].into_base().is_infinite() {
+            out.push(
+                say(
+                    new(Level::Error, Verdict::Found, vec![name.clone()]),
+                    format!("The current of a coil has no path if {name} closes late."),
+                    "Let the switches overlap, or add a clamp.",
+                )
+                .because("instant of the closing", worst.at, Basis::Calculated),
+            );
+        } else if change(&worst) > STEADY {
+            out.push(
+                say(
+                    new(Level::Warning, Verdict::Found, vec![name.clone()]),
+                    format!("The voltage at which {name} closes depends on the instant."),
+                    "If the node is still on its way, lengthen the dead time. If it rings, let a \
+                     reading of the node choose the instant, damp the ring, or state the loss for \
+                     the whole tolerance.",
+                )
+                .because(
+                    "time by which the instant can move",
+                    worst.span,
+                    Basis::Conditions,
+                )
+                .because("voltage at the closing", worst.voltage, Basis::Simulated)
+                .because("least within the span", worst.range[0], Basis::Simulated)
+                .because(
+                    "largest within the span",
+                    worst.range[1],
+                    Basis::Simulated,
+                ),
+            );
+        }
+    }
 }
 
 /// The fault in words.
