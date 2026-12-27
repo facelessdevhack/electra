@@ -222,9 +222,10 @@ pub(super) fn collect_isolation_findings(subject: &BoardReviewSubject<'_>, out: 
 
 pub(super) fn collect_physics_findings(subject: &BoardReviewSubject<'_>, out: &mut Vec<Finding>) {
     for check in &subject.verification.physics.checks {
-        if check.pass {
+        if check.passes() {
             continue;
         }
+        let check = check.readout();
         let measured = match check.unit {
             "frac" => ev_measure(
                 format!("measured {}", check.name),

@@ -3,18 +3,21 @@
 //!
 //! Migrated from `kwavers-driver::physics::{si, emi}` with Aequitas SI quantities at every
 //! physical boundary. For quasi-static 2D BEM RLGC extraction, see [`crate::trace`].
-use crate::ampacity::copper_thickness;
+use crate::ampacity::{CopperWeight, copper_thickness};
 use aequitas::systems::si::{
     constants::{SPEED_OF_LIGHT, VACUUM_PERMEABILITY},
-    quantities::{Area, ElectricCharge},
+    levels::{AmplitudeLevel, Neper},
+    quantities::{Area, ElectricCharge, ElectricFieldStrength, ReciprocalLength},
+    units::{Hertz, Meter, Volt},
 };
+use aequitas::unit::prefixes::{Giga, Micro, Prefixed};
 use electra_ac::{
     Capacitance, Dimensionless, ElectricCurrent, ElectricPotential, ElectricalImpedance, Frequency,
     Inductance, Length, Power, Time, conductor::ANNEALED_COPPER_RESISTIVITY,
 };
 use electra_board::{
     board::NetId,
-    geom::Point,
+    geom::{Nm, Point},
     place::{Component, FootprintDef, Role},
 };
 use std::f64::consts::PI;
@@ -104,15 +107,15 @@ pub fn branch_match_impedance(
     ElectricalImpedance::from_base(z_driver.into_base() * (1. + g) / (1. - g))
 }
 
-/// Channel operating margin `20 log₁₀(signal / noise)` in dB (`-∞` on non-positive inputs).
+/// Channel operating margin as an amplitude ratio. Nonpositive or nonfinite
+/// measurements yield negative infinity.
 #[must_use]
-pub fn channel_operating_margin_db(signal: ElectricPotential, noise: ElectricPotential) -> f64 {
-    let s = signal.into_base();
-    let n = noise.into_base();
-    if !(s > 0. && n > 0.) {
-        return f64::NEG_INFINITY;
-    }
-    20. * (s / n).log10()
+pub fn channel_operating_margin(
+    signal: ElectricPotential,
+    noise: ElectricPotential,
+) -> AmplitudeLevel {
+    AmplitudeLevel::from_ratio(signal, noise)
+        .unwrap_or_else(|| AmplitudeLevel::from_unit::<Neper>(f64::NEG_INFINITY))
 }
 
 /// Propagation delay `length · √ε_eff / c` along a microstrip of given geometry and length.
@@ -142,32 +145,37 @@ pub fn within_skew(
     microstrip_propagation_delay(diff, w, h, er).into_base() <= budget.into_base()
 }
 
-/// Linearized 10–90% rise-time degradation estimate (ps/m) from skin-effect and dielectric loss
+/// Rise-time increase per unit length (s/m).
+pub type TimePerLength = <Time as std::ops::Div<Length>>::Output;
+
+/// Linearized 10–90% rise-time degradation estimate (s/m) from skin-effect and dielectric loss
 /// referenced to a 1 GHz bandwidth product (`0.35 / 1 GHz`).
 #[must_use]
-pub fn risetime_degradation_ps_per_m(
+pub fn risetime_degradation(
     w: Length,
     h: Length,
     er: Dimensionless,
     tan_delta: Dimensionless,
     freq: Frequency,
-    copper_oz: f64,
-) -> f64 {
+    copper: CopperWeight,
+) -> TimePerLength {
     let f_hz = freq.into_base();
     if !(f_hz.is_finite() && f_hz > 0.) {
-        return 0.;
+        return TimePerLength::default();
     }
     let eeff = microstrip_effective_er(w, h, er).into_base();
     let c = *SPEED_OF_LIGHT.as_base();
     let rho = ANNEALED_COPPER_RESISTIVITY.into_base();
     let mu0 = *VACUUM_PERMEABILITY.as_base();
-    let t_cu = copper_thickness(copper_oz).into_base();
+    let t_cu = copper_thickness(copper).into_base();
     let rs = (PI * f_hz * mu0 * rho).sqrt();
     let z0 = microstrip_impedance(w, h, er).into_base().max(1.);
     let r_prime = rs / (w.into_base() + t_cu).max(1e-12);
     let alpha_c = r_prime / (2. * z0);
     let alpha_d = PI * f_hz * eeff.sqrt() * tan_delta.into_base() / c;
-    (alpha_c + alpha_d) * (0.35 / 1e9) * 1e12
+    let bandwidth = Frequency::from_unit::<Prefixed<Giga, Hertz>>(1.);
+    let edge = Dimensionless::from_base(0.35) / bandwidth;
+    ReciprocalLength::from_base(alpha_c + alpha_d) * edge
 }
 
 /// Peak capacitive drive current `I = C · dV / dt`. Returns `+∞` for non-positive rise time.
@@ -225,55 +233,57 @@ pub fn reverse_recovery_loss(
     Power::from_base(qrr.into_base() * voltage.into_base() * freq.into_base())
 }
 
-/// First-order CISPR-22 small-loop radiated electric field in dBµV/m at distance `distance`:
-/// `E = (μ₀ · π / c) · f² · A · I / r`.
-///
-/// Returns `-∞` for non-positive inputs.
+/// Small-loop far-field amplitude relative to 1 µV/m at the given distance.
+/// Convert the result with `level.square_law_power().in_unit::<Decibel>()`.
+/// Nonpositive inputs or an invalid field yield negative infinity.
 #[must_use]
-pub fn radiated_emi_dbuv_m(
+pub fn radiated_emi(
     freq: Frequency,
     loop_area: Area,
     peak_current: ElectricCurrent,
     distance: Length,
-) -> f64 {
-    let f = freq.into_base();
-    let a = loop_area.into_base();
-    let i = peak_current.into_base();
-    let r = distance.into_base();
-    if !(f > 0. && a > 0. && i > 0. && r > 0.) {
-        return f64::NEG_INFINITY;
+) -> AmplitudeLevel {
+    let invalid = AmplitudeLevel::from_unit::<Neper>(f64::NEG_INFINITY);
+    if !(freq.into_base() > 0.
+        && loop_area.into_base() > 0.
+        && peak_current.into_base() > 0.
+        && distance.into_base() > 0.)
+    {
+        return invalid;
     }
-    let factor = *VACUUM_PERMEABILITY.as_base() * PI / *SPEED_OF_LIGHT.as_base();
-    let e_v_m = factor * f * f * a * i / r;
-    let e_uv_m = e_v_m * 1e6;
-    if e_uv_m <= 0. {
-        f64::NEG_INFINITY
-    } else {
-        20. * e_uv_m.log10()
-    }
+    let field: ElectricFieldStrength =
+        (VACUUM_PERMEABILITY * PI / SPEED_OF_LIGHT) * freq * freq * loop_area * peak_current
+            / distance;
+    let reference =
+        ElectricPotential::from_unit::<Prefixed<Micro, Volt>>(1.) / Length::from_unit::<Meter>(1.);
+    AmplitudeLevel::from_ratio(field, reference).unwrap_or(invalid)
 }
 
-/// Return loss in dB at a controlled-impedance boundary (`-20 · log₁₀(|Γ|)` where
+/// Return loss as an amplitude level, expressed in dB at a controlled-impedance boundary (`-20 · log₁₀(|Γ|)` where
 /// `Γ = (z_line - z_driver) / (z_line + z_driver)`).
 ///
 /// Returns `+∞` for an exact match (`z_line == z_driver`) and `-∞` for negative or zero-sum
 /// impedances.
 #[must_use]
-pub fn return_loss_db(z_driver: ElectricalImpedance, z_line: ElectricalImpedance) -> f64 {
+pub fn return_loss(z_driver: ElectricalImpedance, z_line: ElectricalImpedance) -> AmplitudeLevel {
     let zd = z_driver.into_base();
     let zl = z_line.into_base();
     if !(zd.is_finite() && zl.is_finite() && zd >= 0.0 && zl >= 0.0) {
-        return f64::NEG_INFINITY;
+        return AmplitudeLevel::from_unit::<Neper>(f64::NEG_INFINITY);
     }
     let denom = zl + zd;
     if denom <= 0.0 {
-        return f64::NEG_INFINITY;
+        return AmplitudeLevel::from_unit::<Neper>(f64::NEG_INFINITY);
     }
     let gamma_mag = ((zl - zd) / denom).abs();
     if gamma_mag == 0.0 {
-        return f64::INFINITY;
+        return AmplitudeLevel::from_unit::<Neper>(f64::INFINITY);
     }
-    -20.0 * gamma_mag.log10()
+    -AmplitudeLevel::from_ratio(
+        Dimensionless::from_base(gamma_mag),
+        Dimensionless::from_base(1.),
+    )
+    .unwrap_or_else(|| AmplitudeLevel::from_unit::<Neper>(f64::INFINITY))
 }
 
 /// Partial self-inductance (Grover/IPC) of a straight rectangular trace:
@@ -315,10 +325,10 @@ pub struct CommutationLoop {
     pub at: Point,
 }
 
-fn polygon_area_m2(poly: &[Point]) -> f64 {
+fn polygon_area(poly: &[Point]) -> Area {
     let n = poly.len();
     if n < 3 {
-        return 0.0;
+        return Area::default();
     }
     let mut acc: i128 = 0;
     for i in 0..n {
@@ -326,7 +336,8 @@ fn polygon_area_m2(poly: &[Point]) -> f64 {
         let b = poly[(i + 1) % n];
         acc += i128::from(a.x.0) * i128::from(b.y.0) - i128::from(b.x.0) * i128::from(a.y.0);
     }
-    (acc.abs() as f64 / 2.0) * 1.0e-18
+    let nm = Nm(1).length();
+    (nm * nm) * (acc.unsigned_abs() as f64 / 2.0)
 }
 
 fn pad_on_net(comp: &Component, lib: &[FootprintDef], net: NetId) -> Option<Point> {
@@ -365,7 +376,7 @@ pub fn commutation_loops(comps: &[Component], lib: &[FootprintDef]) -> Vec<Commu
         else {
             continue;
         };
-        let area = Area::from_base(polygon_area_m2(&[cap_a, ic_a, ic_b, cap_b]));
+        let area = polygon_area(&[cap_a, ic_a, ic_b, cap_b]);
         loops.push(CommutationLoop {
             area,
             inductance: loop_inductance(area),
@@ -373,4 +384,19 @@ pub fn commutation_loops(comps: &[Component], lib: &[FootprintDef]) -> Vec<Commu
         });
     }
     loops
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn shoelace_keeps_translated_half_square_nanometre() {
+        let p = |x: i64, y: i64| Point::new(Nm(1_000_000_000 + x), Nm(2_000_000_000 + y));
+        let mut triangle = [p(0, 0), p(1, 0), p(0, 1)];
+        let area: Area = polygon_area(&triangle);
+        assert_eq!(area.into_base(), 5e-19);
+        triangle.reverse();
+        assert_eq!(polygon_area(&triangle), area);
+        assert_eq!(polygon_area(&triangle[..2]), Area::default());
+    }
 }

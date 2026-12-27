@@ -2,8 +2,10 @@
 //!
 //! Migrated from `kwavers-driver::physics::ampacity` with Aequitas SI quantities at every
 //! physical boundary.
-use aequitas::systems::si::constants::{
-    BOLTZMANN_CONSTANT, ELEMENTARY_CHARGE, VACUUM_PERMEABILITY,
+use aequitas::systems::si::constants::{BOLTZMANN_CONSTANT, VACUUM_PERMEABILITY};
+use aequitas::systems::si::{
+    quantities::{CurrentDensity, Energy},
+    units::Inch,
 };
 use electra_ac::{
     Dimensionless, ElectricCurrent, ElectricalImpedance, Frequency, Length, TemperatureDifference,
@@ -20,57 +22,69 @@ use std::f64::consts::PI;
 /// Nominal copper foil thickness per oz/ft² weight (1 oz ≈ 34.8 µm).
 pub const COPPER_OZ_THICKNESS: Length = Length::from_base(34.8e-6);
 
-/// Exact international mil in metres (0.001 in = 25.4 µm).
-const METERS_PER_MIL: f64 = 0.0254e-3;
+/// Nominal foil weight relative to one ounce per square foot. This is a
+/// manufacturing specification, distinct from the finished track thickness.
+#[repr(transparent)]
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct CopperWeight(Dimensionless);
+
+impl CopperWeight {
+    /// Specify the nominal foil in oz/ft². Invalid weights yield zero thickness.
+    #[must_use]
+    pub const fn from_oz_per_ft2(ounces: f64) -> Self {
+        Self(Dimensionless::from_base(ounces))
+    }
+}
 
 /// Copper foil thickness for a copper weight in oz/ft².
 ///
 /// Returns zero for non-positive or non-finite copper weight.
 #[inline]
 #[must_use]
-pub fn copper_thickness(copper_oz: f64) -> Length {
-    if !(copper_oz.is_finite() && copper_oz > 0.) {
+pub fn copper_thickness(copper: CopperWeight) -> Length {
+    let copper = copper.0.into_base();
+    if !(copper.is_finite() && copper > 0.) {
         return Length::default();
     }
-    Length::from_base(copper_oz * COPPER_OZ_THICKNESS.into_base())
+    Length::from_base(copper * COPPER_OZ_THICKNESS.into_base())
 }
 
 /// Minimum IPC-2221 track width for `current` at temperature rise `temp_rise`.
 ///
 /// Uses the IPC-2221 curve `I = k · ΔT^0.44 · A^0.725` with `k = 0.048` for external layers
-/// and `k = 0.024` for internal layers (`A` in mil²). Returns `Nm(0)` for non-positive inputs.
+/// and `k = 0.024` for internal layers (`A` in mil²). Returns zero for non-positive inputs.
 #[must_use]
 pub fn ipc2221_min_width(
     current: ElectricCurrent,
     temp_rise: TemperatureDifference,
-    copper_oz: f64,
+    copper: CopperWeight,
     internal: bool,
-) -> Nm {
+) -> Length {
     let i_a = current.into_base();
     let dt = temp_rise.into_base();
-    let t_m = copper_thickness(copper_oz).into_base();
-    if !(i_a.is_finite() && i_a > 0. && dt.is_finite() && dt > 0. && t_m > 0.) {
-        return Nm(0);
+    let thickness = copper_thickness(copper);
+    if !(i_a.is_finite() && i_a > 0. && dt.is_finite() && dt > 0. && thickness.into_base() > 0.) {
+        return Length::default();
     }
     let k = if internal { 0.024 } else { 0.048 };
     let area_mil2 = (i_a / (k * dt.powf(0.44))).powf(1. / 0.725);
-    let thickness_mil = t_m / METERS_PER_MIL;
-    let width_mil = area_mil2 / thickness_mil;
-    Nm::from_mm(width_mil * (METERS_PER_MIL * 1e3))
+    let mil = Length::from_unit::<Inch>(0.001);
+    (mil * mil) * area_mil2 / thickness
 }
 
-/// Current density in A/mm² for a track carrying `current` with width `width` and `copper_oz` foil.
-///
-/// Returns `+∞` if cross-sectional area is non-positive.
+/// Current per cross-sectional area, in SI A/m². Nonpositive or invalid
+/// cross-sections return positive infinity.
 #[must_use]
-pub fn current_density_a_per_mm2(current: ElectricCurrent, width: Length, copper_oz: f64) -> f64 {
-    let w_mm = width.into_base() * 1e3;
-    let t_mm = copper_thickness(copper_oz).into_base() * 1e3;
-    let area_mm2 = w_mm * t_mm;
-    if !(area_mm2.is_finite() && area_mm2 > 0.) {
-        return f64::INFINITY;
+pub fn current_density(
+    current: ElectricCurrent,
+    width: Length,
+    copper: CopperWeight,
+) -> CurrentDensity {
+    let area = width * copper_thickness(copper);
+    if !(area.into_base().is_finite() && area.into_base() > 0.) {
+        return CurrentDensity::from_base(f64::INFINITY);
     }
-    current.into_base() / area_mm2
+    current / area
 }
 
 /// A net whose narrowest routed track falls below the IPC-2221 minimum width for its current.
@@ -91,7 +105,7 @@ pub fn ampacity_check<S>(
     board: &Board<S>,
     current: impl Fn(NetId) -> ElectricCurrent,
     temp_rise: TemperatureDifference,
-    copper_oz: f64,
+    copper: CopperWeight,
     internal: bool,
 ) -> Vec<AmpacityDeficit> {
     let mut narrowest: BTreeMap<u32, i64> = BTreeMap::new();
@@ -104,12 +118,13 @@ pub fn ampacity_check<S>(
     let mut deficits = Vec::new();
     for (id, width_nm) in narrowest {
         let net = NetId(id);
-        let required_nm = ipc2221_min_width(current(net), temp_rise, copper_oz, internal);
-        if width_nm < required_nm.0 {
+        let required = ipc2221_min_width(current(net), temp_rise, copper, internal);
+        let actual = Nm(width_nm).length();
+        if actual < required {
             deficits.push(AmpacityDeficit {
                 net,
-                actual: Nm(width_nm).length(),
-                required: required_nm.length(),
+                actual,
+                required,
             });
         }
     }
@@ -159,25 +174,31 @@ pub fn foil_ac_resistance_factor(
 /// Relative electromigration mean-time-to-failure from Black's equation:
 /// `MTTF / MTTF_ref = (J_ref / J)^n · exp((E_a / k_B) · (1/T - 1/T_ref))`.
 ///
-/// Current densities are in any consistent unit (e.g. A/mm²), and `ea_ev` is activation energy
-/// in electron-volts (typically `≈ 0.9 eV` for copper). Returns `+∞` for non-positive inputs.
+/// Supply activation energy with e.g. `Energy::from_unit::<ElectronVolt>(0.9)`.
+/// Returns positive infinity for non-positive current densities or temperatures.
+///
+/// ```compile_fail,E0308
+/// use aequitas::systems::si::quantities::{ElectricCurrent, CurrentDensity, ThermodynamicTemperature, Energy};
+/// use electra_board_field::ampacity::black_mttf_relative;
+/// let t = ThermodynamicTemperature::from_base(300.);
+/// let _ = black_mttf_relative(ElectricCurrent::from_base(1.), t, CurrentDensity::from_base(1.), t, 2., Energy::from_base(1e-19));
+/// ```
 #[must_use]
 pub fn black_mttf_relative(
-    j_ref_a_per_mm2: f64,
+    j_ref: CurrentDensity,
     t_ref: ThermodynamicTemperature,
-    j_a_per_mm2: f64,
+    j: CurrentDensity,
     temp: ThermodynamicTemperature,
     n: f64,
-    ea_ev: f64,
+    activation: Energy,
 ) -> Dimensionless {
     let tr = t_ref.into_base();
     let tk = temp.into_base();
-    if !(j_a_per_mm2 > 0. && j_ref_a_per_mm2 > 0. && tk > 0. && tr > 0.) {
+    if !(j.into_base() > 0. && j_ref.into_base() > 0. && tk > 0. && tr > 0.) {
         return Dimensionless::from_base(f64::INFINITY);
     }
-    let kb_ev = *BOLTZMANN_CONSTANT.as_base() / *ELEMENTARY_CHARGE.as_base();
-    let ratio =
-        (j_ref_a_per_mm2 / j_a_per_mm2).powf(n) * ((ea_ev / kb_ev) * (1. / tk - 1. / tr)).exp();
+    let activation_kelvin = (activation / BOLTZMANN_CONSTANT).into_base();
+    let ratio = (j_ref / j).into_base().powf(n) * (activation_kelvin * (1. / tk - 1. / tr)).exp();
     Dimensionless::from_base(ratio)
 }
 
@@ -202,19 +223,19 @@ pub fn pth_aspect_ratio(board_thickness: Length, drill: Length) -> Dimensionless
 }
 
 /// DC resistance `R = ρ · l / (w · t)` of a copper track of `length`, `width`, copper weight
-/// `copper_oz` (oz/ft²), and conductor `resistivity`.
+/// `copper` (oz/ft²), and conductor `resistivity`.
 ///
 /// Returns `0 Ω` for non-positive or non-finite geometry.
 #[must_use]
 pub fn track_resistance(
     length: Length,
     width: Length,
-    copper_oz: f64,
+    copper: CopperWeight,
     resistivity: Resistivity,
 ) -> ElectricalImpedance {
     let l = length.into_base();
     let w = width.into_base();
-    let t = copper_thickness(copper_oz).into_base();
+    let t = copper_thickness(copper).into_base();
     let rho = resistivity.into_base();
     if !(l.is_finite()
         && l > 0.

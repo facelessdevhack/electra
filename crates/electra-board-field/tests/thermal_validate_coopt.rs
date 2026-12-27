@@ -6,8 +6,8 @@ use std::f64::consts::PI;
 
 use aequitas::systems::si::{
     quantities::{
-        Area, Capacitance, ElectricCurrent, ElectricalImpedance, Frequency, HeatCapacity,
-        Inductance, Length, Power, ReciprocalTemperature, TemperatureDifference,
+        Area, Capacitance, Dimensionless, ElectricCurrent, ElectricalImpedance, Frequency,
+        HeatCapacity, Inductance, Length, Power, ReciprocalTemperature, TemperatureDifference,
         ThermalConductivity, ThermodynamicTemperature, VolumetricPowerDensity,
     },
     units::{Millimeter, Ohm},
@@ -48,7 +48,7 @@ use electra_board_field::{
         thermal_via_conductance, thermal_via_conductance_with_material, transient_rise,
     },
     validate::{
-        Check, PhysicsReport, check_transmission_line_lengths, core_checks, group_skew,
+        Bound, Check, PhysicsReport, check_transmission_line_lengths, core_checks, group_skew,
         microvia_aspect_check, min_hv_spacing, net_length, transmission_line_threshold, via_census,
         worst_ampacity_margin,
     },
@@ -63,17 +63,18 @@ fn parity_fills_track_resistance_pdn_impedance_and_si_emi() {
     let r = ampacity::track_resistance(
         Length::from_unit::<Millimeter>(50.0),
         Length::from_unit::<Millimeter>(0.25),
-        1.0,
+        ampacity::CopperWeight::from_oz_per_ft2(1.0),
         ANNEALED_COPPER_RESISTIVITY,
     );
     let expected_r = ANNEALED_COPPER_RESISTIVITY.into_base() * 0.05
-        / (0.25e-3 * ampacity::copper_thickness(1.0).into_base());
+        / (0.25e-3
+            * ampacity::copper_thickness(ampacity::CopperWeight::from_oz_per_ft2(1.0)).into_base());
     assert!((r.into_base() - expected_r).abs() < 1e-12);
     assert_eq!(
         ampacity::track_resistance(
             Length::from_base(0.05),
             Length::from_base(0.0),
-            1.0,
+            ampacity::CopperWeight::from_oz_per_ft2(1.0),
             ANNEALED_COPPER_RESISTIVITY,
         )
         .into_base(),
@@ -93,19 +94,23 @@ fn parity_fills_track_resistance_pdn_impedance_and_si_emi() {
             .is_infinite()
     );
 
-    // return_loss_db
+    let loss_db = |a, b| {
+        si_emi::return_loss(a, b)
+            .square_law_power()
+            .in_unit::<aequitas::systems::si::levels::Decibel>()
+    };
     let z50 = ElectricalImpedance::from_unit::<Ohm>(50.0);
     let z75 = ElectricalImpedance::from_unit::<Ohm>(75.0);
-    assert!(si_emi::return_loss_db(z50, z50).is_infinite());
+    assert!(loss_db(z50, z50).is_infinite());
     assert_eq!(
-        si_emi::return_loss_db(z50, ElectricalImpedance::from_unit::<Ohm>(0.0)),
+        loss_db(z50, ElectricalImpedance::from_unit::<Ohm>(0.0)),
         0.0
     );
     assert!(
-        si_emi::return_loss_db(ElectricalImpedance::from_unit::<Ohm>(-1.0), z50).is_infinite()
-            && si_emi::return_loss_db(ElectricalImpedance::from_unit::<Ohm>(-1.0), z50) < 0.0
+        loss_db(ElectricalImpedance::from_unit::<Ohm>(-1.0), z50).is_infinite()
+            && loss_db(ElectricalImpedance::from_unit::<Ohm>(-1.0), z50) < 0.0
     );
-    let rl = si_emi::return_loss_db(z50, z75);
+    let rl = loss_db(z50, z75);
     assert!((rl - 13.9794).abs() < 1e-3, "rl={rl}");
 
     // trace_partial_inductance (~6-10 nH/cm for typical PCB trace)
@@ -321,7 +326,7 @@ fn thermal_transient_vias_poisson_electrothermal_and_ir_drop() {
                 ElectricCurrent::default()
             }
         },
-        1.0,
+        ampacity::CopperWeight::from_oz_per_ft2(1.0),
         ANNEALED_COPPER_RESISTIVITY,
         k_eff,
         Length::from_base(1.6e-3),
@@ -352,13 +357,14 @@ fn thermal_transient_vias_poisson_electrothermal_and_ir_drop() {
         vpp,
         supply,
         ElectricCurrent::from_base(1.0),
-        1.0,
+        ampacity::CopperWeight::from_oz_per_ft2(1.0),
         ANNEALED_COPPER_RESISTIVITY,
         40_000,
     )
     .unwrap();
     let expected_drop = ANNEALED_COPPER_RESISTIVITY.into_base() * 0.05
-        / (0.25e-3 * ampacity::copper_thickness(1.0).into_base());
+        / (0.25e-3
+            * ampacity::copper_thickness(ampacity::CopperWeight::from_oz_per_ft2(1.0)).into_base());
     assert!(
         (drop_1oz.max_drop.into_base() - expected_drop).abs() < 0.01,
         "drop={} expected={expected_drop}",
@@ -369,7 +375,7 @@ fn thermal_transient_vias_poisson_electrothermal_and_ir_drop() {
         vpp,
         supply,
         ElectricCurrent::from_base(1.0),
-        2.0,
+        ampacity::CopperWeight::from_oz_per_ft2(2.0),
         ANNEALED_COPPER_RESISTIVITY,
         40_000,
     )
@@ -381,7 +387,7 @@ fn thermal_transient_vias_poisson_electrothermal_and_ir_drop() {
             vpp,
             supply,
             ElectricCurrent::default(),
-            1.0,
+            ampacity::CopperWeight::from_oz_per_ft2(1.0),
             ANNEALED_COPPER_RESISTIVITY,
             100,
         )
@@ -397,7 +403,7 @@ fn thermal_transient_vias_poisson_electrothermal_and_ir_drop() {
             vpp,
             supply,
             ElectricCurrent::from_base(1.0),
-            1.0,
+            ampacity::CopperWeight::from_oz_per_ft2(1.0),
             ANNEALED_COPPER_RESISTIVITY,
             100,
         )
@@ -515,7 +521,11 @@ fn field_audit_and_verify_all_detect_field_coupled_violations() {
         &comps,
         &lib,
         &rules,
-        PhysicsReport::new(vec![Check::upper("thermal rise", 10.0, 30.0, "K")]),
+        PhysicsReport::new(vec![Check::Rise(Bound::upper(
+            "thermal rise",
+            TemperatureDifference::from_base(10.0),
+            TemperatureDifference::from_base(30.0),
+        ))]),
         &HashMap::new(),
         &AuditPolicy::default(),
     );
@@ -561,8 +571,8 @@ fn validate_checks_census_skew_and_transmission_line() {
     assert_eq!((census.through, census.micro, census.vippo), (1, 1, 1));
 
     let rules = DesignRules::holohv();
-    assert!(microvia_aspect_check(&b, &rules, Length::from_unit::<Millimeter>(0.09)).pass);
-    assert!(!microvia_aspect_check(&b, &rules, Length::from_unit::<Millimeter>(0.2)).pass);
+    assert!(microvia_aspect_check(&b, &rules, Length::from_unit::<Millimeter>(0.09)).passes());
+    assert!(!microvia_aspect_check(&b, &rules, Length::from_unit::<Millimeter>(0.2)).passes());
 
     b.tracks.push(Track {
         start: Point::new(Nm::from_mm(1.0), Nm::from_mm(5.0)),
@@ -591,7 +601,7 @@ fn validate_checks_census_skew_and_transmission_line() {
             }
         },
         TemperatureDifference::from_base(10.0),
-        1.0,
+        ampacity::CopperWeight::from_oz_per_ft2(1.0),
     );
     assert!(margin.into_base() < 0.0);
 
@@ -607,8 +617,8 @@ fn validate_checks_census_skew_and_transmission_line() {
         TemperatureDifference::from_base(20.0),
         TemperatureDifference::from_base(30.0),
         Length::from_unit::<Millimeter>(0.2),
-        0.1,
-        0.3,
+        Dimensionless::from_base(0.1),
+        Dimensionless::from_base(0.3),
         0,
         0,
     );
@@ -1076,24 +1086,40 @@ fn density_equalization_and_cooptimize_with_hooks() {
         ..Default::default()
     };
     let area_peak = |cs: &[Component]| -> f64 {
-        solve_board(
-            spec,
-            cs,
-            &lib,
-            |fp| Power::from_base(fp.courtyard.0.to_mm() * fp.courtyard.1.to_mm()),
-            ThermalConductivity::from_base(20.0),
-            Length::from_base(1.6e-3),
-            HeatTransferCoefficient::from_base(10.0),
-            150,
-        )
-        .peak()
-        .into_base()
+        electra_board_field::pipeline::density_potential(spec, cs, &lib)
+            .iter()
+            .map(|d| d.into_base())
+            .fold(0.0, f64::max)
     };
+    // A rotated odd-nanometre courtyard hits a half-nm upper bound.
+    // Freeze the integer result of the pre-migration board projection.
+    let mut odd = clustered.clone();
+    let mut odd_lib = lib.clone();
+    odd_lib[0].courtyard = (Nm(3_166_673), Nm(2_500_081));
+    odd[1].placement.rot = Rot::R90;
+    odd[4].placement.pos.x = Nm(29_046_246);
+    let odd_spec = GridSpec::cover(Nm(60_000_000), Nm(40_000_000), Nm(815_433), 4).unwrap();
+    apply_density_equalization(odd_spec, &mut odd, &odd_lib, &[0, 1, 2, 3, 4, 99], &cfg);
+    assert_eq!(odd[4].placement.pos.y, Nm(36_749_960));
     let peak_before = area_peak(&clustered);
     // Include an out-of-bounds movable index to verify bounds-safe handling.
     let movable = vec![0, 1, 2, 3, 4, 99];
     apply_density_equalization(spec, &mut clustered, &lib, &movable, &cfg);
     let peak_after = area_peak(&clustered);
+    let coords: Vec<_> = clustered
+        .iter()
+        .map(|part| (part.placement.pos.x.0, part.placement.pos.y.0))
+        .collect();
+    assert_eq!(
+        coords,
+        [
+            (18_194_987, 18_577_481),
+            (27_999_215, 19_062_234),
+            (40_128_968, 16_100_434),
+            (33_275_453, 4_000_000),
+            (38_016_344, 27_645_015)
+        ]
+    );
     assert!(
         peak_after < peak_before,
         "density equalization must strictly lower density peak: before={peak_before} after={peak_after}"

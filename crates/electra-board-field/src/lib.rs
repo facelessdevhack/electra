@@ -5,6 +5,7 @@ pub mod dielectric;
 pub mod pdn;
 pub mod pdn_budget;
 pub mod pipeline;
+mod planar;
 pub mod rail;
 pub mod si_emi;
 pub mod thermal;

@@ -1,7 +1,7 @@
 //! Adversarial place↔route co-optimization loop ([`cooptimize()`], [`cooptimize_with()`], and
 //! static-dispatch [`cooptimize_with_audit()`]).
 
-use aequitas::systems::si::quantities::{Length, Power, ThermalConductivity};
+use aequitas::systems::si::quantities::{Length, ThermalConductivity};
 use electra_board::{
     audit::{AuditPolicy, FaultReport, emi_hotspots, rasterize_hotspots_radius, weakness_field},
     board::Board,
@@ -26,9 +26,9 @@ use crate::audit::audit_with_policy;
 use crate::thermal::{HeatTransferCoefficient, solve_board};
 
 use super::config::{CoOpt, CoOptHooks, DomainAudit, NoDomainAudit};
+use super::density_potential;
 use super::metrics::{
-    apply_density_equalization, footprint_area_mm2, grid_occupancy_shorts, layers_used,
-    placement_clearance_clean,
+    apply_density_equalization, grid_occupancy_shorts, layers_used, placement_clearance_clean,
 };
 use super::result::CoOptResult;
 
@@ -252,20 +252,10 @@ pub fn cooptimize_with_audit<D: DomainAudit>(
         let emi_points = emi_hotspots(&rb, Nm::from_mm(6.0));
         let emi = rasterize_hotspots_radius(&emi_points, spec, Nm::from_mm(3.0), 1.0);
 
-        let dfield = solve_board(
-            spec,
-            &comps,
-            lib,
-            |fp| Power::from_base(footprint_area_mm2(fp)),
-            k_eff,
-            thickness,
-            h_conv,
-            150,
-        );
-        let dpeak = dfield.peak().into_base();
+        let dfield = density_potential(spec, &comps, lib);
+        let dpeak = dfield.iter().map(|x| x.into_base()).fold(0.0_f64, f64::max);
         let density_per_column: Vec<f32> = if dpeak > 0.0 {
             dfield
-                .temp_rise
                 .iter()
                 .map(|d| (d.into_base() / dpeak) as f32)
                 .collect()

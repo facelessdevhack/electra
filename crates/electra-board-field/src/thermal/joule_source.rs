@@ -1,5 +1,6 @@
 //! Joule-heating volumetric source term from routed tracks.
 
+use crate::ampacity::CopperWeight;
 use aequitas::systems::si::quantities::{ElectricCurrent, Length, VolumetricPowerDensity};
 use electra_ac::conductor::Resistivity;
 use electra_board::board::{Board, NetId};
@@ -14,7 +15,7 @@ pub fn joule_source(
     spec: GridSpec,
     board: &Board<GridSpec>,
     current: impl Fn(NetId) -> ElectricCurrent,
-    copper_oz: f64,
+    copper: CopperWeight,
     resistivity: Resistivity,
     thickness: Length,
 ) -> Vec<VolumetricPowerDensity> {
@@ -37,7 +38,7 @@ pub fn joule_source(
         if len.into_base() <= 0.0 {
             continue;
         }
-        let r = track_resistance(len, t.width.length(), copper_oz, resistivity).into_base();
+        let r = track_resistance(len, t.width.length(), copper, resistivity).into_base();
         let power = i * i * r;
         if !(power.is_finite() && power > 0.0) {
             continue;

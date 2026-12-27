@@ -1,12 +1,14 @@
 //! Electro-thermal Poisson solver and source-field builders.
 
+use crate::ampacity::CopperWeight;
+use crate::planar::{deposit, relax};
 use aequitas::systems::si::quantities::{
     ElectricCurrent, Length, Power, TemperatureDifference, ThermalConductivity,
     VolumetricPowerDensity,
 };
 use electra_ac::conductor::Resistivity;
 use electra_board::board::{Board, NetId};
-use electra_board::geom::{GridSpec, Nm};
+use electra_board::geom::GridSpec;
 use electra_board::place::{Component, FootprintDef};
 
 use super::{HeatTransferCoefficient, ThermalField, joule_source};
@@ -24,16 +26,17 @@ pub fn solve_poisson(
     h_conv: HeatTransferCoefficient,
     iters: usize,
 ) -> ThermalField {
-    let (nx, ny) = (spec.nx, spec.ny);
     let h = spec.pitch.length().into_base();
     let h2 = h * h;
     let k = k_eff.into_base();
     let th = thickness.into_base();
     let hc = h_conv.into_base();
 
-    let mut temp_rise = vec![TemperatureDifference::from_base(0.0); nx * ny];
     if !(k.is_finite() && k > 0.0) {
-        return ThermalField { spec, temp_rise };
+        return ThermalField {
+            spec,
+            temp_rise: vec![TemperatureDifference::default(); spec.nx * spec.ny],
+        };
     }
 
     let beta = if th.is_finite() && th > 0.0 && hc.is_finite() && hc >= 0.0 {
@@ -42,23 +45,16 @@ pub fn solve_poisson(
         0.0
     };
     let denom = 4.0 + beta * h2;
-    if nx >= 3 && ny >= 3 && denom > 0.0 {
-        for _ in 0..iters {
-            for iy in 1..(ny - 1) {
-                for ix in 1..(nx - 1) {
-                    let i = iy * nx + ix;
-                    let f_i = volumetric_source.get(i).map_or(0.0, |q| q.into_base() / k);
-                    let sum = temp_rise[i - 1].into_base()
-                        + temp_rise[i + 1].into_base()
-                        + temp_rise[i - nx].into_base()
-                        + temp_rise[i + nx].into_base()
-                        + h2 * f_i;
-                    temp_rise[i] = TemperatureDifference::from_base(sum / denom);
-                }
-            }
-        }
+    let t = relax(spec, denom, iters, |i| {
+        h2 * volumetric_source.get(i).map_or(0.0, |q| q.into_base() / k)
+    });
+    ThermalField {
+        spec,
+        temp_rise: t
+            .into_iter()
+            .map(TemperatureDifference::from_base)
+            .collect(),
     }
-    ThermalField { spec, temp_rise }
 }
 
 /// Solve `-∇²T + βT = q / k_eff` using a Proteus-validated [`proteus::ThermalConductivity`].
@@ -91,41 +87,33 @@ pub fn power_source(
     watts: impl Fn(&FootprintDef) -> Power,
     thickness: Length,
 ) -> Vec<VolumetricPowerDensity> {
-    let mut q = vec![VolumetricPowerDensity::from_base(0.0); spec.nx * spec.ny];
-    let cell_area = spec.pitch.length().into_base().powi(2);
-    let vol = cell_area * thickness.into_base();
-    if !(vol.is_finite() && vol > 0.0) {
-        return q;
-    }
-
-    for c in comps {
-        if c.fp >= lib.len() {
-            continue;
-        }
-        let p = watts(&lib[c.fp]).into_base();
-        if !(p.is_finite() && p > 0.0) {
-            continue;
-        }
-        let rect = c.courtyard(lib);
-        let cells = spec.cells_in_rect(
-            c.placement.pos,
-            Nm((rect.max.x - rect.min.x).0 / 2),
-            Nm((rect.max.y - rect.min.y).0 / 2),
-        );
-        if cells.is_empty() {
-            continue;
-        }
-        let p_per_cell = p / cells.len() as f64;
-        let q_cell = VolumetricPowerDensity::from_base(p_per_cell / vol);
-        for (ix, iy) in cells {
-            q[iy * spec.nx + ix] += q_cell;
-        }
-    }
-
-    q
+    let pitch = spec.pitch.length();
+    let volume = pitch * pitch * thickness;
+    let q = deposit(
+        spec,
+        comps,
+        lib,
+        |fp| watts(fp).into_base(),
+        volume.into_base(),
+    );
+    q.into_iter()
+        .map(VolumetricPowerDensity::from_base)
+        .collect()
 }
 
-/// Convenience: solve the board's steady-state temperature-rise field from placed components.
+/// Solve temperature rise using actual dissipation. Area and normalized placement
+/// weights cannot be supplied to the power callback.
+///
+/// ```compile_fail,E0308
+/// use aequitas::systems::si::quantities::{Area,Length, ThermalConductivity};
+/// use electra_board::geom::GridSpec;
+/// use electra_board_field::thermal::{solve_board,HeatTransferCoefficient};
+/// fn invalid(spec:GridSpec) {
+///     let _ = solve_board(spec, &[], &[], |_| Area::from_base(16e-6),
+///         ThermalConductivity::from_base(20.),Length::from_base(0.0016),
+///         HeatTransferCoefficient::from_base(10.),150);
+/// }
+/// ```
 #[allow(clippy::too_many_arguments)]
 #[must_use]
 pub fn solve_board(
@@ -178,7 +166,7 @@ pub fn solve_electrothermal(
     board: &Board<GridSpec>,
     watts: impl Fn(&FootprintDef) -> Power,
     current: impl Fn(NetId) -> ElectricCurrent,
-    copper_oz: f64,
+    copper: CopperWeight,
     resistivity: Resistivity,
     k_eff: ThermalConductivity,
     thickness: Length,
@@ -186,7 +174,7 @@ pub fn solve_electrothermal(
     iters: usize,
 ) -> ThermalField {
     let mut q = power_source(spec, comps, lib, watts, thickness);
-    let j = joule_source(spec, board, current, copper_oz, resistivity, thickness);
+    let j = joule_source(spec, board, current, copper, resistivity, thickness);
     for (a, b) in q.iter_mut().zip(j.iter()) {
         *a += *b;
     }

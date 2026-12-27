@@ -10,7 +10,7 @@ PCB layout, DFM, and engineering-physics modules from `kwavers-driver 0.7.0`
 > `kwavers` (`351bd9525`, pinning `electra-*` including `electra-network 0.12.1`
 > to `54af6b28b92ffd1b2f629726708b4939037dffcf`). Zero external direct
 > dependencies (`scripts/check-dependencies.py`), `#![forbid(unsafe_code)]`,
-> `#![deny(missing_docs)]`, and full `aequitas 0.14.0` SI typing (`tyche-core`
+> `#![deny(missing_docs)]`, and `aequitas 0.14.0` SI quantities (`tyche-core`
 > for deterministic placement annealing).
 
 ## Phase Status Overview
@@ -27,17 +27,45 @@ PCB layout, DFM, and engineering-physics modules from `kwavers-driver 0.7.0`
 
 ## Phase 2A: Board Physics (`electra-board-field`)
 
-Every physical interface uses `aequitas 0.14.0` quantities (plus
-`electra_ac::conductor::Resistivity` and CODATA 2018 constants
-`SPEED_OF_LIGHT`, `VACUUM_PERMEABILITY`, `BOLTZMANN_CONSTANT`,
-`ELEMENTARY_CHARGE`).
+### Migration for the typed board interfaces
+
+The updated interfaces break source compatibility with the original driver
+cut-over. Keep pinned consumers on their existing revision until the caller
+changes and dependency update can be tested together.
+
+- Use `CopperWeight::from_oz_per_ft2(1.)` for nominal one-ounce foil throughout
+  ampacity, IR drop, heating and rise-time analysis. The nominal thickness
+  convention remains 34.8 µm per oz/ft². IPC width now returns a continuous
+  `Length`. Compare physical widths before rounding. A route up to half a
+  nanometre below the requirement could previously pass after nearest-nm rounding.
+- `current_density` returns A/m² in base units. Multiply by a typed square
+  millimetre to obtain current through that area. Pass `CurrentDensity` and
+  `Energy::from_unit::<ElectronVolt>(0.9)` to Black's equation.
+- Supply `pressure * gap` to Paschen breakdown. The returned minimum uses
+  Pa·m. The empirical constants use Torr·cm, with one Torr defined from
+  `STANDARD_ATMOSPHERIC_PRESSURE / 760.` in Aequitas 0.14.0.
+- Supply loop inductance divided by routed length to the PDN budget.
+  `AngularFrequency::from_frequency` and `.frequency()` handle phase rates.
+  Geometric factors of 2π remain in the trace integrals.
+- `channel_operating_margin`, `return_loss` and `radiated_emi` return
+  `AmplitudeLevel`. Use `level.square_law_power().in_unit::<Decibel>()`
+  for display. The field reference is 1 µV/m. Rise-time degradation is in
+  s/m. Multiply by a typed route length to get a time.
+- Build checks with paired operands, for example
+  `Check::Length(Bound::lower("clearance", measured, required))`.
+  Use `.passes()` for decisions and `.readout()` for display.
+- `pipeline::density_potential` uses a dimensionless courtyard weight
+  relative to 1 mm². The screened stencil has a 40 mm screening length
+  and gain 31.25. The original score uses the absolute peak even though
+  the feedback uses the normalized field. Only the dissipation callback
+  supplies heat to the component thermal solve.
 
 | Module | Exported API | Aequitas / Electra Types |
 | --- | --- | --- |
-| `ampacity` | `COPPER_OZ_THICKNESS`, `copper_thickness`, `ipc2221_min_width`, `current_density_a_per_mm2`, `AmpacityDeficit`, `ampacity_check<S>`, `skin_depth`, `copper_skin_depth`, `foil_ac_resistance_factor`, `black_mttf_relative`, `annular_ring`, `pth_aspect_ratio` | `ElectricCurrent`, `TemperatureDifference`, `Length`, `Frequency`, `ThermodynamicTemperature`, `Dimensionless`, `Resistivity`, `Board<S>`, `NetId`, `Nm` |
-| `dielectric` | `ipc2221_min_spacing`, `paschen_breakdown`, `paschen_min_air`, `air_breakdown_possible`, `caf_ttf_relative` | `ElectricPotential`, `Length`, `Dimensionless` |
-| `pdn_budget` | `target_impedance`, `holdup_capacitance`, `self_resonant_frequency`, `anti_resonance_frequency`, `max_decoupling_distance`, `plane_resonance` | `ElectricPotential`, `ElectricCurrent`, `ElectricalImpedance`, `Capacitance`, `Inductance`, `Time`, `Frequency`, `Length`, `Dimensionless` |
-| `si_emi` | `microstrip_effective_er`, `microstrip_impedance`, `stripline_impedance`, `crosstalk_coupling`, `differential_microstrip_impedance`, `branch_match_impedance`, `channel_operating_margin_db`, `microstrip_propagation_delay`, `within_skew`, `risetime_degradation_ps_per_m`, `capacitive_drive_current`, `inductive_overshoot`, `switching_loss`, `gate_drive_power`, `reverse_recovery_loss`, `radiated_emi_dbuv_m` | `Length`, `Dimensionless`, `ElectricalImpedance`, `ElectricPotential`, `Time`, `Frequency`, `Capacitance`, `Inductance`, `ElectricCurrent`, `Power`, `ElectricCharge`, `Area` |
+| `ampacity` | `COPPER_OZ_THICKNESS`, `copper_thickness`, `ipc2221_min_width`, `current_density`, `AmpacityDeficit`, `ampacity_check<S>`, `skin_depth`, `copper_skin_depth`, `foil_ac_resistance_factor`, `black_mttf_relative`, `annular_ring`, `pth_aspect_ratio` | `ElectricCurrent`, `TemperatureDifference`, `Length`, `Frequency`, `ThermodynamicTemperature`, `Dimensionless`, `Resistivity`, `Board<S>`, `NetId`, `CopperWeight`, `CurrentDensity`, `Energy` |
+| `dielectric` | `ipc2221_min_spacing`, `paschen_breakdown`, `paschen_min_air`, `air_breakdown_possible`, `caf_ttf_relative` | `PressureDistance`, `ElectricPotential`, `Length`, `Dimensionless` |
+| `pdn_budget` | `target_impedance`, `holdup_capacitance`, `self_resonant_frequency`, `anti_resonance_frequency`, `max_decoupling_distance`, `plane_resonance` | `InductancePerLength`, `ElectricPotential`, `ElectricCurrent`, `ElectricalImpedance`, `Capacitance`, `Inductance`, `Time`, `Frequency`, `Length`, `Dimensionless` |
+| `si_emi` | `microstrip_effective_er`, `microstrip_impedance`, `stripline_impedance`, `crosstalk_coupling`, `differential_microstrip_impedance`, `branch_match_impedance`, `channel_operating_margin`, `microstrip_propagation_delay`, `within_skew`, `risetime_degradation`, `capacitive_drive_current`, `inductive_overshoot`, `switching_loss`, `gate_drive_power`, `reverse_recovery_loss`, `radiated_emi` | `AmplitudeLevel`, `TimePerLength`, `Length`, `Dimensionless`, `ElectricalImpedance`, `ElectricPotential`, `Time`, `Frequency`, `Capacitance`, `Inductance`, `ElectricCurrent`, `Power`, `ElectricCharge`, `Area` |
 
 Differential parity tests live in
 [`crates/electra-board-field/tests/driver_physics_migration.rs`](../../crates/electra-board-field/tests/driver_physics_migration.rs).
@@ -91,7 +119,7 @@ solvers, and the placement-to-routing co-optimization loop:
 | `electra_board::render` | `render_board_svg`, `save_board_svg` | Self-contained SVG board renderer |
 | `electra_board::fabrication` | `readiness::{FabReadiness, is_exact_footprint, fabrication_readiness}`, `kicad_cli::{KiCadCli, DrcOptions, DrcReport, DrcDefectCount, FabBundle}` | Footprint exactness readiness and `kicad-cli` DRC/render/fabrication export wrappers |
 | `electra_board::pipeline` | `place_board::{RoutingInputs, place_to_board, pad_entry_stubs_for_components, block_component_bodies, block_mechanical, seed_symmetric_groups, apply_emi_pair_repulsion}` | Placement-to-routing board preparation and obstacle/symmetry seeding |
-| `electra_board_field::{ampacity, pdn_budget, si_emi}` | `ampacity::track_resistance`, `pdn_budget::pdn_impedance_at_freq`, `si_emi::{return_loss_db, trace_partial_inductance, loop_inductance, CommutationLoop, commutation_loops}` | Phase 2A physics parity fills in `aequitas 0.14.0` SI types |
+| `electra_board_field::{ampacity, pdn_budget, si_emi}` | `ampacity::track_resistance`, `pdn_budget::pdn_impedance_at_freq`, `si_emi::{return_loss, trace_partial_inductance, loop_inductance, CommutationLoop, commutation_loops}` | Phase 2A physics parity fills in `aequitas 0.14.0` SI types |
 | `electra_board_field::thermal` | `ThermalConductance`, `HeatTransferCoefficient`, `ThermalField`, `solve_poisson`, `power_source`, `solve_board`, `solve_electrothermal`, `joule_source`, `IrDrop`, `ir_drop`, `thermal_via_conductance`, `thermal_time_constant`, `transient_rise`, `junction_temperature`, `temperature_derated_resistance` | Steady-state 2D Poisson heat conduction, Joule heating, IR drop, thermal via conductance, and transient junction temperature |
 | `electra_board_field::pipeline` | `CoOpt`, `CoOptResult`, `role_footprint_dissipation`, `cooptimize`, `cooptimize_min_layers`, `cooptimize_min_area` | Physics-coupled placement, routing, DFM, thermal, and verification co-optimization loop |
 
@@ -113,7 +141,7 @@ detectors (`electra-board-field`), and feeds the unified result into
 | `electra_board::audit` | `FaultReport`, `AuditPolicy`, `FieldAudit`, `NoFieldAudit`, `audit`, `audit_with_policy`, `audit_with_field`, `weakness_field`, `rasterize_hotspots`, `rasterize_hotspots_radius`, `emi_hotspots`, `copper_area_per_layer`, `copper_imbalance`, `shorts`, `crosstalk`, `antenna`, `detect_track`, `detect_diff_pair`, `detect_high_speed`, `detect_power` | Adversarial DFM/physical-integrity board critic, hotspot congestion rasterization, and `FieldAudit` extension hook |
 | `electra_board::verify` | `AcCouplingPolicy`, `AcCouplingReport`, `AcCouplingViolation`, `IsolationPolicy`, `IsolationReport`, `IsolationViolation`, `AssemblyReport`, `BomReport`, `DecouplingReport`, `ErcReport`, `KeepinReport`, `LvsReport`, `PinList`, `BoardVerification`, `erc`, `lvs`, `assembly`, `bom`, `keepin`, `decoupling_proximity`, `parasitic_ac_coupling_check`, `parasitic_ac_coupling_check_with`, `schematic_isolation_bfs`, `schematic_isolation_bfs_with`, `verify_board`, `verify_board_with_policy` | Netlist ERC, LVS connectivity, assembly/3D envelopes, BOM, keep-in, decoupling proximity, galvanic isolation BFS, and coplanar AC coupling checks |
 | `electra_board_field::audit` | `ElectraFieldAudit`, `detect_antenna_impedance_mismatch`, `detect_decoupling_loop_area_violations`, `detect_charge_reservoir_violations`, `audit`, `audit_with_policy` | `FieldAudit` implementation backed by `si_emi::{microstrip_impedance, commutation_loops, capacitive_drive_current}` |
-| `electra_board_field::validate` | `Check`, `PhysicsReport`, `ViaCensus`, `TransmissionLineViolation`, `min_hv_spacing`, `worst_ampacity_margin`, `core_checks`, `via_census`, `microvia_aspect_check`, `net_length`, `group_skew`, `transmission_line_threshold`, `check_transmission_line_lengths` | Whole-design SI/HV/ampacity validation checks, via census, and transmission-line length checks |
+| `electra_board_field::validate` | `Bound`, `Check`, `Readout`, `PhysicsReport`, `ViaCensus`, `TransmissionLineViolation`, `min_hv_spacing`, `worst_ampacity_margin`, `core_checks`, `via_census`, `microvia_aspect_check`, `net_length`, `group_skew`, `transmission_line_threshold`, `check_transmission_line_lengths` | Whole-design SI/HV/ampacity validation checks, via census, and transmission-line length checks |
 | `electra_board_field::verify` | `Verification`, `verify_all` | Sign-off verification aggregator combining `BoardVerification`, `ElectraFieldAudit`, and `PhysicsReport` |
 | `electra_review::board` | `BoardReviewSubject`, `review_board` (plus `Report::{to_text, to_json, to_sarif}`) | Unified board + optional `ExtractedSchematic` review emitting `electra_review::Finding` and `Report` artifacts |
 
