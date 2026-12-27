@@ -1266,3 +1266,74 @@ fn a_coil_without_a_path_from_the_start_has_no_limit_either() {
     assert_eq!(list.len(), 1);
     assert_eq!(list[0].change().into_base(), f64::INFINITY);
 }
+
+#[test]
+fn a_dead_time_late_in_a_long_run_counts() {
+    let mut net = SwitchedNetlist::new();
+    let [bus, node] = std::array::from_fn(|_| net.node());
+    net.voltage(bus, GROUND, volt(48.)).unwrap();
+    let high = net.switch(bus, node, ohm(0.1)).unwrap();
+    let low = net.switch(node, GROUND, ohm(0.1)).unwrap();
+    net.capacitor(node, GROUND, farad(100e-12)).unwrap();
+    // 10 s, of which a billionth is longer than the dead time of 5 ns.
+    let end = 1e10;
+    let windows = [
+        window(high, end - 1e3, end),
+        window(low, end + 5., end + 1e3),
+    ];
+    let gates = Timeline::new(&windows).unwrap();
+    let drift = Drift {
+        edge: ns(1.),
+        ring: 0.05,
+    };
+    let circuit = net.prepare::<1>().unwrap();
+    let list = circuit.closings(&gates, circuit.rest(), drift).unwrap();
+    assert_eq!(list[1].switch, low);
+    let span = list[1].span.into_base() * 1e9;
+    assert!((span - 1.25).abs() < 1e-5, "{span}");
+    assert!((list[1].voltage.into_base() - 48.).abs() < 1e-6);
+    assert!(list[1].change().into_base() < 1e-6);
+}
+
+#[test]
+fn what_comes_just_before_an_edge_is_seen_after_a_long_step() {
+    let (net, switch, period) = ringing_node();
+    let circuit = net.prepare::<2>().unwrap();
+    // 10 s of ring in one step; the span of 4 ns is less than a billionth of it.
+    let on = (5e7 + 0.25) * period;
+    let part = 0.02;
+    let gates = Timeline::new(&[window(switch, on, on + 100.)]).unwrap();
+    let list = circuit
+        .closings(&gates, circuit.rest(), drift(part * period))
+        .unwrap();
+    // The node passes 12 V with its largest slope, up before and after the edge.
+    let swing = 12. * (std::f64::consts::TAU * part).sin();
+    let got = [list[0].range[0], list[0].voltage, list[0].range[1]].map(|v| v.into_base());
+    for (got, wanted) in got.into_iter().zip([36. - swing, 36., 36. + swing]) {
+        assert!((got - wanted).abs() < 2e-3, "{got} {wanted}");
+    }
+}
+
+#[test]
+fn the_number_of_periods_does_not_change_a_span() {
+    let mut net = SwitchedNetlist::new();
+    let [bus, node] = std::array::from_fn(|_| net.node());
+    net.voltage(bus, GROUND, volt(48.)).unwrap();
+    let high = net.switch(bus, node, ohm(0.1)).unwrap();
+    let low = net.switch(node, GROUND, ohm(0.1)).unwrap();
+    net.capacitor(node, GROUND, farad(100e-12)).unwrap();
+    let circuit = net.prepare::<1>().unwrap();
+    let windows = [window(high, 0., 245.), window(low, 250., 495.)];
+    let drift = Drift {
+        edge: ns(1.),
+        ring: 0.05,
+    };
+    // A billionth of 10 s is longer than the dead time of 5 ns.
+    for count in [1, 20_000_000] {
+        let gates = Timeline::periodic(&windows, ns(500.), count).unwrap();
+        for closing in circuit.closings(&gates, circuit.rest(), drift).unwrap() {
+            let span = closing.span.into_base() * 1e9;
+            assert!((span - 1.25).abs() < 1e-5, "{count}: {span}");
+        }
+    }
+}
