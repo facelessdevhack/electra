@@ -200,7 +200,9 @@ impl<const STATES: usize> SwitchedCircuit<STATES> {
             1 => share.min(8. * f64::EPSILON * time),
             _ => share,
         };
-        let near = 1e-9 * gates.end().into_base();
+        // One turn of the pattern: `end` counts every period.
+        let turn: f64 = steps.iter().map(|step| step.1.into_base()).sum();
+        let near = 1e-9 * turn;
         for (turn, n) in walk() {
             if n == 0 {
                 at = Time::default();

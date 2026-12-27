@@ -1313,3 +1313,27 @@ fn what_comes_just_before_an_edge_is_seen_after_a_long_step() {
         assert!((got - wanted).abs() < 2e-3, "{got} {wanted}");
     }
 }
+
+#[test]
+fn the_number_of_periods_does_not_change_a_span() {
+    let mut net = SwitchedNetlist::new();
+    let [bus, node] = std::array::from_fn(|_| net.node());
+    net.voltage(bus, GROUND, volt(48.)).unwrap();
+    let high = net.switch(bus, node, ohm(0.1)).unwrap();
+    let low = net.switch(node, GROUND, ohm(0.1)).unwrap();
+    net.capacitor(node, GROUND, farad(100e-12)).unwrap();
+    let circuit = net.prepare::<1>().unwrap();
+    let windows = [window(high, 0., 245.), window(low, 250., 495.)];
+    let drift = Drift {
+        edge: ns(1.),
+        ring: 0.05,
+    };
+    // A billionth of 10 s is longer than the dead time of 5 ns.
+    for count in [1, 20_000_000] {
+        let gates = Timeline::periodic(&windows, ns(500.), count).unwrap();
+        for closing in circuit.closings(&gates, circuit.rest(), drift).unwrap() {
+            let span = closing.span.into_base() * 1e9;
+            assert!((span - 1.25).abs() < 1e-5, "{count}: {span}");
+        }
+    }
+}
