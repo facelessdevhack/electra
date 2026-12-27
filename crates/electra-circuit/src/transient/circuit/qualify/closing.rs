@@ -193,6 +193,13 @@ impl<const STATES: usize> SwitchedCircuit<STATES> {
         // edge by itself, and edges within rounding are one instant.
         let nets = self.nets();
         let (mut last, mut since) = (vec![0.; count], vec![0.; count]);
+        // The time of a pattern that runs once counts from zero: two instants are the same only
+        // within its rounding error, however long the pattern is. In a periodic one an edge can
+        // lie on either side of the period, and a share of the period or step decides.
+        let same_instant = |time: f64, share: f64| match turns {
+            1 => share.min(8. * f64::EPSILON * time),
+            _ => share,
+        };
         let near = 1e-9 * gates.end().into_base();
         for (turn, n) in walk() {
             if n == 0 {
@@ -208,7 +215,7 @@ impl<const STATES: usize> SwitchedCircuit<STATES> {
                 .collect();
             for k in 0..count {
                 let beside = |j: &usize| *j == k || (nets[k].is_some() && nets[*j] == nets[k]);
-                if changed.iter().any(beside) && now - last[k] > near {
+                if changed.iter().any(beside) && now - last[k] > same_instant(now, near) {
                     since[k] = now - last[k];
                     last[k] = now;
                 }
@@ -243,7 +250,7 @@ impl<const STATES: usize> SwitchedCircuit<STATES> {
             while now < end {
                 // A piece begins where the span of an edge begins.
                 let begins = edges[next..].iter().map(|e| e.now - e.span);
-                let same = 1e-9 * (end - now);
+                let same = same_instant(end, 1e-9 * (end - now));
                 let to = begins.filter(|t| *t > now + same).fold(end, f64::min);
                 let to = if to > end - same { end } else { to };
                 let mut own = Vec::new();
