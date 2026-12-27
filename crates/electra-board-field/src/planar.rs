@@ -56,9 +56,13 @@ pub(crate) fn relax(
     if nx >= 3 && ny >= 3 && diagonal > 0. {
         for _ in 0..iters {
             for iy in 1..ny - 1 {
+                // The left neighbour is the last update in this sweep. Carry
+                // it across the row instead of reloading it after every store.
+                let mut left = 0.0;
                 for ix in 1..nx - 1 {
                     let i = iy * nx + ix;
-                    t[i] = (t[i - 1] + t[i + 1] + t[i - nx] + t[i + nx] + rhs(i)) / diagonal;
+                    left = (left + t[i + 1] + t[i - nx] + t[i + nx] + rhs(i)) / diagonal;
+                    t[i] = left;
                 }
             }
         }

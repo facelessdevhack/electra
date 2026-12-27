@@ -101,8 +101,14 @@ pub fn apply_density_equalization(
     let margin = coordinate(cfg.place.margin);
     let pitch = spec.pitch.length().max(Nm(1).length());
 
+    let mut unchanged = None;
     for step in 0..24 {
-        let dfield = density_potential(spec, comps, lib);
+        // A rejected sweep changes only the next step length. Reuse its
+        // potential, but try the shorter step even when no move was accepted.
+        let dfield = unchanged
+            .take()
+            .unwrap_or_else(|| density_potential(spec, comps, lib));
+        let mut moved = false;
         let dpeak = dfield.iter().map(|x| x.into_base()).fold(0.0_f64, f64::max);
         if !dpeak.is_finite() || dpeak <= 0.0 {
             break;
@@ -161,10 +167,14 @@ pub fn apply_density_equalization(
             if cand_obj < cur_obj
                 && placement_clearance_clean(comps, lib, cfg.place.courtyard_clearance)
             {
+                moved = true;
                 cur_obj = cand_obj;
             } else {
                 comps[idx].placement = prev;
             }
+        }
+        if !moved {
+            unchanged = Some(dfield);
         }
     }
 }
