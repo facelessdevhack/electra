@@ -80,6 +80,10 @@ The search is Newton's method with exact slopes. The end of an interval moves wi
 
 Several patterns can meet the same conditions, because a ring reaches a level more than once. The result depends on the start values; take them from the lossless ring and check the durations. At a boundary where `Stage::clearing` sets a state to zero, conditions and returned states see the value before it. `reach` limits the change of an unknown per step.
 
+## Checks beyond the nominal run
+
+`transient::circuit::qualify` finds the switches that must not close together, compares gate times with the errors of a driver, follows coil currents without a path, holds the largest voltage and current of each part against its rating, and runs single faults. [Guide](switching-review.md)
+
 ## Limits
 
 - `over` takes switching instants as inputs. For an instant that the state itself decides, such as a diode turning off or a comparator tripping, `crossing` returns the time and the caller ends the mode there.

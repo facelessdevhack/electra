@@ -71,6 +71,10 @@ impl Measure {
             unit: Unit::Share,
         }
     }
+    /// Another number with the same unit.
+    pub(crate) fn of(self, value: f64) -> Self {
+        Self { value, ..self }
+    }
     /// The number in the SI unit.
     #[must_use]
     pub fn value(self) -> f64 {

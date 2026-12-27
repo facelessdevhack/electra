@@ -1,0 +1,55 @@
+# Checks beyond the nominal run
+
+A simulation with the wanted gate times shows that a switched circuit works with these times. Two solvers that agree show that the equations are solved. Neither says that a driver can keep the times, that a value taken for granted is the one of a real part, or what a failure does. These questions have checks of their own. A check that nobody ran is reported as well.
+
+| Question | Check | Needs |
+| --- | --- | --- |
+| Which switches must never close together? | `SwitchedNetlist::shorts` | Connections |
+| Can the driver close them by its errors? | `Timeline::tight` | Gate times, mismatch from the data sheet |
+| Does every pulse pass the driver? | `Timeline::brief` | Gate times, shortest pulse |
+| Where does a coil current go when switches open? | `SwitchedNetlist::stranded` | Connections, largest current |
+| Is every switch and diode within its rating? | `Watch`, `SwitchedNetlist::unrated` | Ratings |
+| What does a single fault do? | `Campaign` | Gate times, start state |
+| Does the result hang on a value that somebody assumed? | `electra_review::review_inputs` | Range of each value |
+
+The first six are in `electra_circuit::transient::circuit::qualify`. `electra_review::review_switching` turns them into [findings](design-review.md) with the facts behind each, as text, JSON or SARIF.
+
+## Shorts
+
+`shorts` lists the smallest sets of switches that join two nodes held by voltage sources. A diode counts in its own direction, so the set tells which transistor of a pair that blocks both ways has to be off. Inductors up to 10 nH and resistors up to 10 Ω count as wires, since the inductance of a layout delays a short circuit and does not prevent it. `Wiring` changes both limits. A closed switch counts whatever its resistance is. A supply that nothing ties to the reference has its own levels, and a path that leads through another supply counts its voltage. Give a level that a large capacitor holds as a source.
+
+The sets of a T-type leg, a three-input matrix converter and an active neutral-point-clamped leg are the known commutation rules of these converters. In the last one the two inner transistors form no set of their own: they join two levels only together with an outer one.
+
+## Gate times
+
+A `Timeline` holds the windows of a pattern, once or periodic. `steps` gives them to `SwitchedCircuit::periodic`. The gap of a set is the least difference between the delays of two outputs that closes the whole set at some instant. For a pair with a dead time it is that dead time. Every edge can come early or late by half of the mismatch. Take the mismatch as the sum of output matching, rising against falling edge, part to part, jitter and the time that the transistor needs to turn off. `rounded` puts the edges on the grid of a digital timer first. A switch whose window is as long as the period is always on and has no edge.
+
+## Coils
+
+`stranded` follows the current out of each end of a coil through closed switches and diodes. An end that reaches neither the reference nor the other end is reported with the nodes that it still reaches and the capacitance that the current charges, and `rise` gives the voltage `I √(L/C)`. That is an estimate for the choice of the cases to simulate. The review asks for every gate state of the pattern and for the state with all switches open.
+
+## Ratings
+
+A `Device` is one physical part with its limits. `Watch` follows the exact solution of a run and halves its step until the curve between two instants agrees with it to 1e-4 of the largest value. It reports the largest voltage and current, the time above the current limit, and the heat. `Rating::spike` allows a short time above the current limit for the discharge of the own output capacitance at a hard turn-on. `Rating::share` applies a derating. A switch or diode without a rating is named by `unrated`.
+
+## Faults
+
+`Campaign::single_faults` lists each edge moved by the given times, each pulse lost, and each switch stuck or shorted since the start of each pulse. `Campaign::stops` adds a stop at even instants. `Fault::Delays` holds the fixed errors of one board. The protection consists of an interlock between sets of switches, permits that let a gate turn on only at the right voltage, checks at given instants with the delay from the comparator to the gates, and a plan of gate states after a trip. Compare the report with and without it. A check has to end within the run; one that cannot be decided is an error.
+
+A stuck gate is seen by the interlock. A shorted transistor is not, as in hardware. A run in which a coil current loses its path ends with `CircuitError::InterruptedCurrent`, which is a result of its own.
+
+## Assumed values
+
+`review_inputs` runs a simulation again with each assumed input at both ends of its range and reports those that move a result by more than a limit. An assumed input without a range is an open finding. Inputs with a source are not varied.
+
+## Limits
+
+- Switches change at once. Add half of the rise time to the edges, and the turn-off time to the mismatch.
+- `shorts` and `stranded` read connections. A switch in its current limit counts as closed.
+- A campaign has single faults. Run two at once by giving the second one as part of the pattern or the netlist.
+- `Fault::Shorted` puts the resistance of the channel in parallel without a current limit. A part that fails open is `Fault::Stuck` with `on: false`, with its reverse conduction still there.
+- Capacitors, coils and resistors have no automatic coverage check. Give them a `Device` where their rating matters.
+
+## Verification
+
+`crates/electra-circuit/tests/switching_qualify.rs` compares the sets of three known converter legs, the gaps of patterns that reach across the period, the voltage rise of an interrupted coil against the solved circuit, and the heat of each kind of fault against its pulse length. On a half bridge an overlap of 2 ns ends at the saturation current, an interlock prevents it, and a check ends a shorted transistor after its delay. The largest current and the time above a limit do not depend on the step of the watch. `crates/electra-review/tests/switching_review.rs` covers the findings.
