@@ -5,11 +5,12 @@ PCB layout, DFM, and engineering-physics modules from `kwavers-driver 0.7.0`
 (`repos/kwavers/crates/kwavers-driver`) into `electra`.
 
 > [!NOTE]
-> Phases 1–5 have landed directly inside `electra` with zero external direct
+> Phases 1–5 have landed on `origin/main` in `electra` with zero external direct
 > dependencies (`scripts/check-dependencies.py`), `#![forbid(unsafe_code)]`,
 > `#![deny(missing_docs)]`, and full `aequitas 0.14.0` SI typing (`tyche-core`
-> for deterministic placement annealing). Consumer delegation in
-> `repos/kwavers` (Phase 6) is queued and ready for cut-over.
+> for deterministic placement annealing). Phase 6 consumer delegation is
+> implemented and verified in the `repos/kwavers` working tree (pinned to
+> `54af6b28b92ffd1b2f629726708b4939037dffcf`), awaiting user commit and merge.
 
 ## Phase Status Overview
 
@@ -17,11 +18,11 @@ PCB layout, DFM, and engineering-physics modules from `kwavers-driver 0.7.0`
 | --- | --- | --- | --- | --- |
 | 1 | Geometry, board storage, rotation/role, length, UUIDs | `geom`, `board`, `place`, `route`, `kicad` | `electra-board::{geom, board, place, route, kicad}` | Merged (`kwavers #1177`) |
 | 2A | Board physics calculators | `physics::{ampacity, dielectric, pdn, si, emi}` | `electra-board-field::{ampacity, dielectric, pdn_budget, si_emi}` | Merged (`4000650`) |
-| 2B | Generic `Board<S>` DFM post-processing | `dfm/{tracks, vias, miter, copper}.rs` | `electra-board::dfm::{tracks, vias, miter, copper}` | Merged (`dfm`) |
-| 3 | Grid, rules, physics cost, PathFinder router & grid/diagonal DFM | `geom.rs`, `rules.rs`, `cost/`, `route/`, `dfm/{tracks, diagonal}.rs` | `electra-board::{geom, rules, cost, route, dfm}` | Complete |
-| 4 | Placement annealing, KiCad import/export, SVG render, KiCad CLI, thermal physics & co-optimization | `place/`, `io/`, `render/`, `kicad_cli/`, `fabrication.rs`, `physics/thermal/`, `pipeline/`, `physics/{ampacity, pdn, si, emi}` parity | `electra-board::{place, kicad, render, fabrication, pipeline}`, `electra-schematic::kicad::symbol`, `electra-board-field::{ampacity, pdn_budget, si_emi, thermal, pipeline}` | Complete |
-| 5 | Board audit, verification, physics validation & unified board review | `audit/`, `verify/`, `validate/{check, board_checks, transmission_line}.rs` | `electra-board::{audit, verify}`, `electra-board-field::{audit, verify, validate}`, `electra-review::board` | Complete |
-| 6 | Consumer cut-over in `repos/kwavers` | `crates/kwavers-driver` | Thin delegation layer pinning `electra` | Queued (ready for consumer cut-over) |
+| 2B | Generic `Board<S>` DFM post-processing | `dfm/{tracks, vias, miter, copper}.rs` | `electra-board::dfm::{tracks, vias, miter, copper}` | Merged (`5c3c97f`) |
+| 3 | Grid, rules, physics cost, PathFinder router & grid/diagonal DFM | `geom.rs`, `rules.rs`, `cost/`, `route/`, `dfm/{tracks, diagonal}.rs` | `electra-board::{geom, rules, cost, route, dfm}` | Merged (`1801c23`) |
+| 4 | Placement annealing, KiCad import/export, SVG render, KiCad CLI, thermal physics & co-optimization | `place/`, `io/`, `render/`, `kicad_cli/`, `fabrication.rs`, `physics/thermal/`, `pipeline/`, `physics/{ampacity, pdn, si, emi}` parity | `electra-board::{place, kicad, render, fabrication, pipeline}`, `electra-schematic::kicad::symbol`, `electra-board-field::{ampacity, pdn_budget, si_emi, thermal, pipeline}` | Merged (`1801c23`, `54af6b2`) |
+| 5 | Board audit, verification, physics validation & unified board review | `audit/`, `verify/`, `validate/{check, board_checks, transmission_line}.rs` | `electra-board::{audit, verify}`, `electra-board-field::{audit, verify, validate}`, `electra-review::board` | Merged (`1801c23`) |
+| 6 | Consumer cut-over in `repos/kwavers` | `crates/kwavers-driver` | Thin delegation layer pinning `electra` | Implemented & verified in `repos/kwavers` working tree (`539/539` `--all-features`; awaiting user commit/merge) |
 
 ## Phase 2A: Board Physics (`electra-board-field`)
 
