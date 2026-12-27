@@ -1005,3 +1005,122 @@ fn a_short_pause_late_in_a_long_run_counts() {
         assert!(Timeline::new(&meet).is_err(), "{start}");
     }
 }
+
+/// Supply of 48 V, a switch, and a coil to an output of 12 V. The diode has just stopped, so
+/// the node rings about the output: `12 V (1 - cos wt)`.
+fn ringing_node() -> (SwitchedNetlist, Switch, f64) {
+    let mut net = SwitchedNetlist::new();
+    let [bus, node, out] = std::array::from_fn(|_| net.node());
+    net.voltage(bus, GROUND, volt(48.)).unwrap();
+    net.voltage(out, GROUND, volt(12.)).unwrap();
+    let switch = net.switch(bus, node, ohm(0.1)).unwrap();
+    net.inductor(node, out, henry(10e-6)).unwrap();
+    net.capacitor(node, GROUND, farad(100e-12)).unwrap();
+    let period = std::f64::consts::TAU * (10e-6_f64 * 100e-12).sqrt() * 1e9;
+    (net, switch, period)
+}
+
+#[test]
+fn the_voltage_at_a_closing_follows_the_ring_of_the_node() {
+    let (net, switch, period) = ringing_node();
+    let circuit = net.prepare::<2>().unwrap();
+    for turn in [2., 2.1, 2.25, 2.4, 2.5, 2.75] {
+        for part in [0.02, 0.125, 0.3] {
+            let on = turn * period;
+            let gates = Timeline::new(&[window(switch, on, on + 2. * period)]).unwrap();
+            let span = ns(part * period);
+            let list = circuit.closings(&gates, circuit.rest(), span).unwrap();
+            let [only] = list[..] else { panic!("{list:?}") };
+            assert_eq!(only.switch, switch);
+            assert!((only.at.into_base() * 1e9 - on).abs() < 1e-6);
+            // 48 V less the node, sampled finely over the span.
+            let wanted = |t: f64| 36. + 12. * (std::f64::consts::TAU * t).cos();
+            let near = (0..=4000).map(|k| wanted(turn + part * (f64::from(k) / 2000. - 1.)));
+            let [low, high] = near.fold([f64::MAX, 0.], |[a, b], v| [v.min(a), v.max(b)]);
+            let got = [only.range[0], only.voltage, only.range[1]].map(|v| v.into_base());
+            for (got, wanted) in got.into_iter().zip([low, wanted(turn), high]) {
+                assert!((got - wanted).abs() < 2e-3, "{turn} {part}: {got} {wanted}");
+            }
+            let change = (wanted(turn) - low).max(high - wanted(turn));
+            assert!((only.change().into_base() - change).abs() < 4e-3);
+        }
+    }
+}
+
+#[test]
+fn a_node_that_rests_gives_the_same_voltage_at_any_time() {
+    let mut net = SwitchedNetlist::new();
+    let [bus, node] = std::array::from_fn(|_| net.node());
+    net.voltage(bus, GROUND, volt(48.)).unwrap();
+    let high = net.switch(bus, node, ohm(0.1)).unwrap();
+    let low = net.switch(node, GROUND, ohm(0.1)).unwrap();
+    net.capacitor(node, GROUND, farad(100e-12)).unwrap();
+    // The first window begins at zero, so its past lies in the period before.
+    let windows = [window(high, 0., 100.), window(low, 110., 390.)];
+    let gates = Timeline::periodic(&windows, ns(400.), 3).unwrap();
+    let circuit = net.prepare::<1>().unwrap();
+    let list = circuit.closings(&gates, circuit.rest(), ns(5.)).unwrap();
+    let pairs: Vec<_> = list.iter().map(|c| (c.switch, c.at)).collect();
+    assert_eq!(pairs, [(high, ns(0.)), (low, ns(110.))]);
+    for closing in &list {
+        assert!((closing.voltage.into_base() - 48.).abs() < 1e-9);
+        assert!(closing.change().into_base() < 1e-9);
+    }
+    // Within 15 ns before its edge the low side was still held by the other one.
+    let list = circuit.closings(&gates, circuit.rest(), ns(15.)).unwrap();
+    assert!(list[1].change().into_base() < 1e-6);
+}
+
+#[test]
+fn the_start_of_the_period_does_not_change_a_closing() {
+    let (net, switch, period) = ringing_node();
+    let mut damped = net.clone();
+    // Losses bring every start to the same steady state.
+    let [bus, node] = net.nodes_of(switch).unwrap();
+    damped.resistor(bus, node, ohm(2e3)).unwrap();
+    let circuit = damped.prepare::<2>().unwrap();
+    let length = 4.3 * period;
+    let run = |offset: f64| {
+        let windows = [window(switch, offset, offset + 30.)];
+        let gates = Timeline::periodic(&windows, ns(length), 1).unwrap();
+        let mut state = circuit.rest();
+        for _ in 0..60 {
+            for (closed, duration) in gates.steps() {
+                let pattern = circuit.gates(&closed);
+                state = circuit.advance(&pattern, state, duration).unwrap();
+            }
+        }
+        let list = circuit.closings(&gates, state, ns(8.)).unwrap();
+        assert_eq!(list.len(), 1);
+        [list[0].range[0], list[0].voltage, list[0].range[1]].map(|v| v.into_base())
+    };
+    let first = run(0.);
+    assert!(first[2] - first[0] > 1., "{first:?}");
+    for offset in [3., 200., length - 20., length - 4.] {
+        for (a, b) in run(offset).into_iter().zip(first) {
+            assert!((a - b).abs() < 1e-3, "{offset}: {a} {b}");
+        }
+    }
+}
+
+#[test]
+fn a_closing_that_a_coil_waits_for_has_no_limit() {
+    let mut net = SwitchedNetlist::new();
+    let [top, node] = std::array::from_fn(|_| net.node());
+    net.voltage(top, GROUND, volt(10.)).unwrap();
+    let coil = net.inductor(top, node, henry(1e-6)).unwrap();
+    let first = net.switch(node, GROUND, ohm(0.1)).unwrap();
+    let next = net.switch(node, GROUND, ohm(0.1)).unwrap();
+    let windows = [window(first, 0., 50.), window(next, 50., 100.)];
+    let gates = Timeline::new(&windows).unwrap();
+    let circuit = net.prepare::<1>().unwrap();
+    let mut start = circuit.rest();
+    circuit.set_current(&mut start, coil, amp(1.)).unwrap();
+    let list = circuit.closings(&gates, start, ns(5.)).unwrap();
+    // The other switch holds the voltage until the edge, and nothing does after it.
+    assert_eq!(list.len(), 1);
+    assert_eq!(list[0].switch, next);
+    assert!(list[0].voltage.into_base() < 0.2);
+    assert!(list[0].range[1].into_base().is_infinite());
+    assert!(circuit.closings(&gates, start, ns(0.)).is_err());
+}

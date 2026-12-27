@@ -106,11 +106,17 @@ fn what_nobody_checked_is_an_open_finding() {
         interlock: &[],
         coils: &[],
         devices: &e.devices[..2],
+        closings: None,
         faults: None,
     };
     let report = review_switching(&subject);
     let found = rules(&report);
-    for rule in ["edge-margin", "no-rating", "no-fault-run"] {
+    for rule in [
+        "edge-margin",
+        "no-rating",
+        "closing-voltage",
+        "no-fault-run",
+    ] {
         assert!(
             found.contains(&(rule, Level::Warning, Verdict::Open)),
             "{found:?}"
@@ -159,6 +165,7 @@ fn a_driver_error_a_missing_path_and_a_fault_are_errors() {
         interlock: &[],
         coils: &[(e.coil, "L1", ElectricCurrent::from_base(2.5))],
         devices: &e.devices,
+        closings: None,
         faults: Some(&result),
     };
     let report = review_switching(&subject);
@@ -234,6 +241,7 @@ fn a_lead_between_the_coil_and_the_switch_hides_nothing() {
             interlock: &[],
             coils: &[(coil, "L1", ElectricCurrent::from_base(2.))],
             devices,
+            closings: None,
             faults: None,
         };
         let report = review_switching(&subject);
@@ -294,6 +302,7 @@ fn a_coil_into_an_output_capacitor_is_no_finding() {
         interlock: &[],
         coils: &[(coil, "L1", ElectricCurrent::from_base(2.))],
         devices: &devices,
+        closings: None,
         faults: None,
     };
     let report = review_switching(&subject);
@@ -342,6 +351,7 @@ fn a_pulse_shorter_than_the_driver_passes_is_an_error() {
         interlock: &[],
         coils: &[],
         devices: &e.devices,
+        closings: None,
         faults: None,
     };
     let report = review_switching(&subject);
@@ -409,4 +419,115 @@ fn assumed_inputs_are_varied_and_the_others_are_not() {
     );
     let change = report.findings[0].evidence[2].value.unwrap().value();
     assert!((change - 300. / 1101.).abs() < 1e-12);
+}
+
+#[test]
+fn a_closing_on_a_ring_is_reported_and_one_at_rest_is_not() {
+    // The diode of a step-down converter has stopped, and the node rings about 12 V.
+    let mut net = SwitchedNetlist::new();
+    let [bus, node, out] = std::array::from_fn::<Node, 3, _>(|_| net.node());
+    net.voltage(bus, GROUND, volt(48.)).unwrap();
+    net.voltage(out, GROUND, volt(12.)).unwrap();
+    let on = ElectricalImpedance::from_base(0.1);
+    let switch = net.switch(bus, node, on).unwrap();
+    net.inductor(node, out, Inductance::from_base(10e-6))
+        .unwrap();
+    net.capacitor(node, GROUND, Capacitance::from_base(100e-12))
+        .unwrap();
+    let rating = Rating {
+        voltage: volt(50.),
+        current: ElectricCurrent::from_base(18.),
+        spike: ns(1.5),
+    };
+    let devices = [net.device("Q1", &[switch.into()], rating).unwrap()];
+    let circuit = net.clone().prepare::<2>().unwrap();
+    let report = |span: f64| {
+        // A quarter of the ring of 198.7 ns after its third peak.
+        let window = Window {
+            switch,
+            on: ns(447.),
+            off: ns(600.),
+        };
+        let gates = Timeline::new(&[window]).unwrap();
+        let closings = circuit.closings(&gates, circuit.rest(), ns(span)).unwrap();
+        let subject = SwitchingSubject {
+            net: &net,
+            gates: &gates,
+            name: &|_| "Q1".to_owned(),
+            wiring: Wiring::default(),
+            driver: None,
+            interlock: &[],
+            coils: &[],
+            devices: &devices,
+            closings: Some(&closings),
+            faults: None,
+        };
+        let mut report = review_switching(&subject);
+        report.findings.retain(|f| f.rule == "closing-voltage");
+        report
+    };
+    // The voltage is in the middle of its swing of 24 V. Its change is 3.7 V within 10 ns and
+    // 12 V within a quarter of the ring; the limit is a fifth of 50 V.
+    assert!(report(10.).findings.is_empty());
+    let found = report(50.);
+    let found = &found.findings[..];
+    assert_eq!(found.len(), 1);
+    assert_eq!(found[0].parts, ["Q1"]);
+    assert_eq!(
+        (found[0].level, found[0].verdict),
+        (Level::Warning, Verdict::Found)
+    );
+    let values = found[0].evidence.iter();
+    let values: Vec<f64> = values.map(|e| e.value.unwrap().value()).collect();
+    for (value, wanted) in values.into_iter().zip([36., 24., 48.]) {
+        assert!((value - wanted).abs() < 0.1, "{value} {wanted}");
+    }
+}
+
+#[test]
+fn a_late_closing_that_leaves_a_coil_without_a_path_is_an_error() {
+    let mut net = SwitchedNetlist::new();
+    let [bus, node] = std::array::from_fn::<Node, 2, _>(|_| net.node());
+    net.voltage(bus, GROUND, volt(10.)).unwrap();
+    let coil = net
+        .inductor(bus, node, Inductance::from_base(1e-6))
+        .unwrap();
+    let on = ElectricalImpedance::from_base(0.1);
+    let [first, next] = std::array::from_fn(|_| net.switch(node, GROUND, on).unwrap());
+    let window = |switch, on, off| Window {
+        switch,
+        on: ns(on),
+        off: ns(off),
+    };
+    let windows = [window(first, 0., 50.), window(next, 50., 100.)];
+    let gates = Timeline::new(&windows).unwrap();
+    let rating = Rating {
+        voltage: volt(80.),
+        current: ElectricCurrent::from_base(18.),
+        spike: ns(0.),
+    };
+    let device = |name: &str, switch: Switch| net.device(name, &[switch.into()], rating).unwrap();
+    let devices = [device("Q1", first), device("Q2", next)];
+    let circuit = net.clone().prepare::<1>().unwrap();
+    let mut start = circuit.rest();
+    let current = ElectricCurrent::from_base(1.);
+    circuit.set_current(&mut start, coil, current).unwrap();
+    let closings = circuit.closings(&gates, start, ns(5.)).unwrap();
+    let subject = SwitchingSubject {
+        net: &net,
+        gates: &gates,
+        name: &|s| if s == first { "Q1" } else { "Q2" }.to_owned(),
+        wiring: Wiring::default(),
+        driver: None,
+        interlock: &[],
+        coils: &[],
+        devices: &devices,
+        closings: Some(&closings),
+        faults: None,
+    };
+    let report = review_switching(&subject);
+    let found = report.findings.iter().find(|f| f.rule == "closing-voltage");
+    let found = found.unwrap();
+    assert_eq!((found.level, &found.parts[0][..]), (Level::Error, "Q2"));
+    assert!(found.message.contains("no path"));
 }

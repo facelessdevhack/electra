@@ -188,6 +188,12 @@ impl Timeline {
         edges
     }
 
+    /// Whether the pattern repeats.
+    #[must_use]
+    pub fn is_periodic(&self) -> bool {
+        self.cycle.is_some()
+    }
+
     /// Last edge of a pattern that runs once, or the end of the last period.
     #[must_use]
     pub fn end(&self) -> Time {
