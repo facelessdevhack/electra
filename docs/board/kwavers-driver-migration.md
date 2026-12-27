@@ -5,12 +5,13 @@ PCB layout, DFM, and engineering-physics modules from `kwavers-driver 0.7.0`
 (`repos/kwavers/crates/kwavers-driver`) into `electra`.
 
 > [!NOTE]
-> Phases 1–5 have landed on `origin/main` in `electra` with zero external direct
+> All Phases 1–6 are merged on `origin/main` across both repositories:
+> `electra` (`4000650`, `5c3c97f`, `1801c23`, `54af6b2`, `b2ab8d5`) and
+> `kwavers` (`351bd9525`, pinning `electra-*` including `electra-network 0.12.1`
+> to `54af6b28b92ffd1b2f629726708b4939037dffcf`). Zero external direct
 > dependencies (`scripts/check-dependencies.py`), `#![forbid(unsafe_code)]`,
 > `#![deny(missing_docs)]`, and full `aequitas 0.14.0` SI typing (`tyche-core`
-> for deterministic placement annealing). Phase 6 consumer delegation is
-> implemented and verified in the `repos/kwavers` working tree (pinned to
-> `54af6b28b92ffd1b2f629726708b4939037dffcf`), awaiting user commit and merge.
+> for deterministic placement annealing).
 
 ## Phase Status Overview
 
@@ -22,7 +23,7 @@ PCB layout, DFM, and engineering-physics modules from `kwavers-driver 0.7.0`
 | 3 | Grid, rules, physics cost, PathFinder router & grid/diagonal DFM | `geom.rs`, `rules.rs`, `cost/`, `route/`, `dfm/{tracks, diagonal}.rs` | `electra-board::{geom, rules, cost, route, dfm}` | Merged (`1801c23`) |
 | 4 | Placement annealing, KiCad import/export, SVG render, KiCad CLI, thermal physics & co-optimization | `place/`, `io/`, `render/`, `kicad_cli/`, `fabrication.rs`, `physics/thermal/`, `pipeline/`, `physics/{ampacity, pdn, si, emi}` parity | `electra-board::{place, kicad, render, fabrication, pipeline}`, `electra-schematic::kicad::symbol`, `electra-board-field::{ampacity, pdn_budget, si_emi, thermal, pipeline}` | Merged (`1801c23`, `54af6b2`) |
 | 5 | Board audit, verification, physics validation & unified board review | `audit/`, `verify/`, `validate/{check, board_checks, transmission_line}.rs` | `electra-board::{audit, verify}`, `electra-board-field::{audit, verify, validate}`, `electra-review::board` | Merged (`1801c23`) |
-| 6 | Consumer cut-over in `repos/kwavers` | `crates/kwavers-driver` | Thin delegation layer pinning `electra` | Implemented & verified in `repos/kwavers` working tree (`539/539` `--all-features`; awaiting user commit/merge) |
+| 6 | Consumer cut-over in `repos/kwavers` | `crates/kwavers-driver` | Thin delegation layer pinning `electra` | Merged (`kwavers` `351bd9525`) |
 
 ## Phase 2A: Board Physics (`electra-board-field`)
 
@@ -121,24 +122,28 @@ Integration tests live in
 [`crates/electra-board-field/tests/thermal_validate_coopt.rs`](../../crates/electra-board-field/tests/thermal_validate_coopt.rs), and
 [`crates/electra-review/tests/board_review.rs`](../../crates/electra-review/tests/board_review.rs).
 
-## Phase 6: Consumer Cut-Over Plan (`repos/kwavers`)
+## Phase 6: Consumer Cut-Over (`repos/kwavers` `351bd9525`)
 
-Once `repos/electra` commits and pushes Phases 1–5 to `origin/main` and
-`repos/kwavers` is verified clean:
+Completed and merged in `kwavers` `main` (`351bd9525`, `+2,110 / -15,381` lines
+across 116 files):
 
-1. Pin `electra-board`, `electra-board-field`, `electra-schematic`,
-   `electra-review`, and `electra-ac` in `repos/kwavers/crates/kwavers-driver/Cargo.toml`
-   to the published `origin/main` revision (keeping `electra-network = "0.9.7"`,
-   `aequitas = 0.5.0`, and `tyche-core = 0.6.0` for existing `kwavers-driver`
-   consumers).
-2. Replace `kwavers-driver/src/physics/{ampacity, dielectric, pdn, si, emi, thermal}`
+1. Pinned `electra-board`, `electra-board-field`, `electra-schematic`,
+   `electra-review`, `electra-ac`, and `electra-network` (`0.12.1`, eliminating
+   the earlier `0.9.7` duplicate) in `repos/kwavers/crates/kwavers-driver/Cargo.toml`
+   to `https://github.com/ryancinsight/electra` rev
+   `54af6b28b92ffd1b2f629726708b4939037dffcf` with `0` `[[patch.unused]]` entries
+   in `Cargo.lock`.
+2. Replaced `kwavers-driver/src/physics/{ampacity, dielectric, pdn, si, emi, thermal}`
    bodies with thin unit-converting wrappers delegating to `electra_board_field`.
-3. Replace `kwavers-driver/src/{geom.rs, rules.rs, fabrication.rs, cost/*, route/*, dfm/*, place/*, io/*, kicad_cli/*, render/*, pipeline/*, verify/*, validate/{check, board_checks, transmission_line}.rs}`
+3. Replaced `kwavers-driver/src/{geom.rs, rules.rs, fabrication.rs, cost/*, route/*, dfm/*, place/*, io/*, kicad_cli/*, render/*, pipeline/*, verify/*, validate/{check, board_checks, transmission_line}.rs}`
    and general `audit/*` bodies with thin adapters/re-exports delegating to
    `electra_board`, `electra_board_field`, `electra_schematic`, and `electra_review`
-   (folding the two permanent pulser-domain checks in `kwavers-driver::audit::audit`).
-4. Verify the full `kwavers-driver` test suite (`--all-features`) and clippy
-   checks pass against the pre-cut-over baseline.
+   (folding the permanent pulser-domain checks in `kwavers-driver::audit::audit`).
+4. Verified `cargo fmt --check`, `cargo clippy -D warnings` (`--all-features` and
+   `--no-default-features`), `RUSTDOCFLAGS="-D warnings" cargo doc --no-deps`, and
+   all 4 feature matrix cells (`--no-default-features`: `514/514`, default `io`:
+   `537/537`, `--no-default-features --features kwavers`: `516/516`,
+   `--all-features`: `539/539`).
 
 ## Permanent `kwavers-driver` Domain Boundary
 
