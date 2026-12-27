@@ -1,5 +1,5 @@
 //! Paths that the connections alone decide.
-use super::super::{GROUND, Inductor, Node, Switch, SwitchedNetlist, netlist::Link};
+use super::super::{GROUND, Inductor, Node, Switch, SwitchedNetlist, netlist::Groups};
 use crate::{
     ElectricCurrent, ElectricPotential, ElectricalImpedance,
     transient::{Capacitance, Inductance},
@@ -13,7 +13,8 @@ use crate::{
 pub struct Wiring {
     /// Largest inductance that counts as a wire.
     pub inductance: Inductance,
-    /// Largest resistance that counts as a wire.
+    /// Largest resistor that counts as a wire. A closed switch does so whatever its
+    /// resistance is.
     pub resistance: ElectricalImpedance,
 }
 impl Default for Wiring {
@@ -40,7 +41,7 @@ pub struct Short {
 }
 
 /// End of a coil that has no path for the current of the coil.
-#[derive(Clone, Copy, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq)]
 pub struct Stranded {
     /// The coil.
     pub coil: Inductor,
@@ -50,6 +51,9 @@ pub struct Stranded {
     pub into: bool,
     /// Inductance of the coil.
     pub inductance: Inductance,
+    /// Nodes that the current still reaches, the end itself included. A device between one of
+    /// them and any other node takes the voltage.
+    pub reached: Vec<Node>,
     /// Capacitance that the current charges instead. Curved capacitors count with
     /// their smallest value.
     pub capacitance: Capacitance,
@@ -77,33 +81,44 @@ struct Way {
     drop: f64,
 }
 
-/// A path found so far: the switches it needs, sorted, and the drops on it.
+/// A path found so far: the switches it needs and the supplies that it passed, both sorted,
+/// and the voltage lost on it.
 #[derive(Clone, PartialEq)]
 struct Label {
     needs: Vec<usize>,
+    passed: Vec<usize>,
     drop: f64,
 }
 impl Label {
     fn along(&self, way: &Way) -> Self {
-        let mut needs = self.needs.clone();
-        if let Some(switch) = way.switch
-            && let Err(at) = needs.binary_search(&switch)
-        {
-            needs.insert(at, switch);
+        let mut next = self.clone();
+        if let Some(switch) = way.switch {
+            insert(&mut next.needs, switch);
         }
-        let drop = self.drop + way.drop;
-        Self { needs, drop }
+        next.drop += way.drop;
+        next
     }
-    /// Needs nothing beyond the other and loses no more.
+    /// Can go wherever the other can, needs nothing beyond it and loses no more.
     fn covers(&self, other: &Self) -> bool {
-        self.drop <= other.drop && within(&self.needs, &other.needs)
+        self.drop <= other.drop
+            && within(&self.needs, &other.needs)
+            && within(&self.passed, &other.passed)
     }
 }
 
+/// Keep a sorted list of different members.
+fn insert(list: &mut Vec<usize>, member: usize) {
+    if let Err(at) = list.binary_search(&member) {
+        list.insert(at, member);
+    }
+}
 /// Whether every member of a sorted list is in another.
 fn within(few: &[usize], many: &[usize]) -> bool {
     few.iter().all(|x| many.binary_search(x).is_ok())
 }
+
+/// Part of the largest voltage that counts as rounding.
+const ROUNDING: f64 = 1e-9;
 
 impl SwitchedNetlist {
     /// Every way that a current can take without an inductor above the limit.
@@ -146,73 +161,96 @@ impl SwitchedNetlist {
         ways
     }
 
-    /// Voltage of every node that voltage sources tie to the reference.
-    fn held(&self) -> Vec<Option<f64>> {
-        let mut held = vec![None; self.nodes + 1];
-        held[GROUND.0] = Some(0.);
-        let mut open: Vec<&Link<ElectricPotential>> = self.voltages.iter().collect();
-        loop {
-            let before = open.len();
-            open.retain(|part| {
+    /// Supply of every node that voltage sources tie to others, as the smallest node of the
+    /// supply and the voltage above it. The reference is a supply of its own.
+    fn supplies(&self) -> Vec<Option<(usize, f64)>> {
+        let mut joined = Groups::new(self.nodes + 1);
+        for source in &self.voltages {
+            joined.join(source.ends);
+        }
+        let mut level = vec![None; self.nodes + 1];
+        for node in self.voltages.iter().flat_map(|v| v.ends).chain([GROUND.0]) {
+            let first = joined.of(node);
+            level[first] = Some((first, 0.));
+        }
+        // Each round reaches at least one more node of a chain of sources.
+        for _ in 0..self.voltages.len() {
+            for part in &self.voltages {
                 let ([a, b], v) = (part.ends, part.value.into_base());
-                match (held[a], held[b]) {
-                    (Some(x), None) => held[b] = Some(x - v),
-                    (None, Some(x)) => held[a] = Some(x + v),
-                    (Some(_), Some(_)) => {}
-                    (None, None) => return true,
+                match (level[a], level[b]) {
+                    (Some((supply, x)), None) => level[b] = Some((supply, x - v)),
+                    (None, Some((supply, x))) => level[a] = Some((supply, x + v)),
+                    _ => {}
                 }
-                false
-            });
-            if open.len() == before {
-                return held;
             }
         }
+        level
     }
 
     /// Smallest sets of switches that join two levels held by voltage sources without
     /// a coil between them. A diode counts in its own direction only, so the two
-    /// transistors of a pair that blocks both ways are told apart.
+    /// transistors of a pair that blocks both ways are told apart. A supply that nothing ties to
+    /// the reference has levels of its own, and a path can lead through another supply.
     ///
     /// These are the sets that an interlock must keep from closing together. Any other
     /// overlap is harmless in this respect. A level that a large capacitor holds has to
     /// be given as a source. The sets are sorted by their switches.
     #[must_use]
     pub fn shorts(&self, wiring: &Wiring) -> Vec<Short> {
-        let (ways, held) = (self.ways(wiring), self.held());
+        let (ways, supplies) = (self.ways(wiring), self.supplies());
+        let volts = self.voltages.iter().map(|v| v.value.into_base().abs());
+        let least = ROUNDING * volts.sum::<f64>();
         let mut found: Vec<(Label, Short)> = Vec::new();
-        for (from, start) in held.iter().enumerate() {
-            let Some(start) = *start else { continue };
-            let mut labels: Vec<Vec<Label>> = vec![Vec::new(); held.len()];
+        for (from, start) in supplies.iter().enumerate() {
+            let Some((own, start)) = *start else { continue };
+            let mut labels: Vec<Vec<Label>> = vec![Vec::new(); supplies.len()];
             let mut open = vec![(
                 from,
                 Label {
                     needs: Vec::new(),
+                    passed: vec![own],
                     drop: 0.,
                 },
             )];
             while let Some((node, label)) = open.pop() {
-                for way in ways.iter().filter(|w| w.from == node && w.to != from) {
+                for way in ways.iter().filter(|w| w.from == node) {
                     let next = label.along(way);
-                    if let Some(level) = held[way.to] {
-                        let voltage = start - level - next.drop;
-                        if voltage > 0. {
-                            let short = Short {
-                                closed: next.needs.iter().map(|&k| Switch(k)).collect(),
-                                from: Node(from),
-                                to: Node(way.to),
-                                voltage: ElectricPotential::from_base(voltage),
-                            };
-                            found.push((next, short));
+                    let mut add = |node: usize, next: Label| {
+                        let known = &mut labels[node];
+                        if !known.iter().any(|l| l.covers(&next)) {
+                            known.retain(|l| !next.covers(l));
+                            known.push(next.clone());
+                            open.push((node, next));
                         }
-                        continue;
+                    };
+                    match supplies[way.to] {
+                        None => add(way.to, next),
+                        Some((supply, level)) if supply == own => {
+                            let voltage = start - level - next.drop;
+                            if voltage > least {
+                                let short = Short {
+                                    closed: next.needs.iter().map(|&k| Switch(k)).collect(),
+                                    from: Node(from),
+                                    to: Node(way.to),
+                                    voltage: ElectricPotential::from_base(voltage),
+                                };
+                                found.push((next, short));
+                            }
+                        }
+                        // Through another supply, once, and on from any of its nodes.
+                        Some((supply, level)) if !next.passed.contains(&supply) => {
+                            let nodes = supplies.iter().enumerate();
+                            for (out, to) in nodes.filter_map(|(n, s)| Some((n, (*s)?))) {
+                                if to.0 == supply {
+                                    let mut next = next.clone();
+                                    insert(&mut next.passed, supply);
+                                    next.drop += level - to.1;
+                                    add(out, next);
+                                }
+                            }
+                        }
+                        Some(_) => {}
                     }
-                    let known = &mut labels[way.to];
-                    if known.iter().any(|l| l.covers(&next)) {
-                        continue;
-                    }
-                    known.retain(|l| !next.covers(l));
-                    known.push(next.clone());
-                    open.push((way.to, next));
                 }
             }
         }
@@ -233,9 +271,10 @@ impl SwitchedNetlist {
             .collect()
     }
 
-    /// Ends of a coil whose current has no path to a held level while only `closed` are
-    /// closed, for a current into the end and for one out of it. An end that a diode or
-    /// the reverse conduction of a transistor catches is not in the list.
+    /// Ends of a coil whose current has no path while only `closed` are closed, for a current
+    /// into the end and for one out of it. A path leads to a supply that is tied to the reference
+    /// or back to the other end. An end that a diode or the reverse conduction of a transistor
+    /// catches is not in the list.
     ///
     /// Call it for every gate state of a pattern, for the state in which all switches
     /// are open, and for the states of a stop.
@@ -244,12 +283,27 @@ impl SwitchedNetlist {
         let Some(part) = self.inductors.get(coil.0) else {
             return Vec::new();
         };
-        let (ways, held) = (self.ways(wiring), self.held());
-        let usable = |w: &&Way| w.switch.is_none_or(|k| closed.contains(&Switch(k)));
-        let ways: Vec<Way> = ways.iter().filter(usable).copied().collect();
+        let usable = |w: &Way| w.switch.is_none_or(|k| closed.contains(&Switch(k)));
+        let mut ways: Vec<Way> = self.ways(wiring).into_iter().filter(usable).collect();
+        // A source carries current both ways.
+        for [from, to] in self
+            .voltages
+            .iter()
+            .flat_map(|v| [v.ends, [v.ends[1], v.ends[0]]])
+        {
+            let (switch, drop) = (None, 0.);
+            ways.push(Way {
+                from,
+                to,
+                switch,
+                drop,
+            });
+        }
         let mut list = Vec::new();
-        for (node, into) in part.ends.iter().flat_map(|&n| [(n, true), (n, false)]) {
-            let mut reached = vec![false; held.len()];
+        let [first, second] = part.ends;
+        let cases = [(first, second), (second, first)];
+        for ((node, other), into) in cases.into_iter().flat_map(|n| [(n, true), (n, false)]) {
+            let mut reached = vec![false; self.nodes + 1];
             reached[node] = true;
             let mut open = vec![node];
             while let Some(at) = open.pop() {
@@ -265,7 +319,7 @@ impl SwitchedNetlist {
                     }
                 }
             }
-            if reached.iter().zip(&held).any(|(r, h)| *r && h.is_some()) {
+            if reached[GROUND.0] || reached[other] {
                 continue;
             }
             let crossing = |ends: [usize; 2]| reached[ends[0]] != reached[ends[1]];
@@ -280,6 +334,10 @@ impl SwitchedNetlist {
                 into,
                 inductance: part.value,
                 capacitance,
+                reached: (0..reached.len())
+                    .filter(|&n| reached[n])
+                    .map(Node)
+                    .collect(),
             });
         }
         list

@@ -199,6 +199,79 @@ fn a_driver_error_a_missing_path_and_a_fault_are_errors() {
 }
 
 #[test]
+fn a_lead_between_the_coil_and_the_switch_hides_nothing() {
+    let mut net = SwitchedNetlist::new();
+    let [bus, end, drain] = std::array::from_fn::<Node, 3, _>(|_| net.node());
+    net.voltage(bus, GROUND, volt(24.)).unwrap();
+    let coil = net
+        .inductor(bus, end, Inductance::from_base(10e-6))
+        .unwrap();
+    net.inductor(end, drain, Inductance::from_base(5e-9))
+        .unwrap();
+    net.capacitor(drain, GROUND, Capacitance::from_base(100e-12))
+        .unwrap();
+    let on = ElectricalImpedance::from_base(0.1);
+    let switch = net.switch(drain, GROUND, on).unwrap();
+    let rating = Rating {
+        voltage: volt(100.),
+        current: ElectricCurrent::from_base(5.),
+        spike: Time::default(),
+    };
+    let device = [net.device("Q1", &[switch.into()], rating).unwrap()];
+    let window = Window {
+        switch,
+        on: ns(0.),
+        off: ns(500.),
+    };
+    let gates = Timeline::periodic(&[window], ns(1000.), 1).unwrap();
+    let review = |devices: &[Device]| {
+        let subject = SwitchingSubject {
+            net: &net,
+            gates: &gates,
+            name: &|_| "Q1".to_owned(),
+            wiring: Wiring::default(),
+            driver: None,
+            interlock: &[],
+            coils: &[(coil, "L1", ElectricCurrent::from_base(2.))],
+            devices,
+            faults: None,
+        };
+        let report = review_switching(&subject);
+        let own = |f: &&electra_review::Finding| f.rule == "coil-without-path";
+        report.findings.iter().find(own).cloned().unwrap()
+    };
+    // 2 A in 10 uH against 100 pF: 632 V.
+    let found = review(&device);
+    assert_eq!((found.level, found.verdict), (Level::Error, Verdict::Found));
+    assert_eq!(found.evidence[1].value.unwrap().to_string(), "632.5 V");
+    // Without a rating at the end the question stays open.
+    let open = review(&[]);
+    assert_eq!(open.verdict, Verdict::Open);
+}
+
+#[test]
+fn a_result_that_is_no_number_is_no_result() {
+    let input = Input {
+        what: "value".into(),
+        value: Capacitance::from_base(2.).into(),
+        basis: Basis::Assumed("usual"),
+        range: Some([1., 3.]),
+    };
+    let inputs = [input];
+    let cases: [fn(f64) -> Vec<f64>; 4] = [
+        |x| vec![if x < 2. { f64::NAN } else { x }],
+        |x| vec![if x == 2. { f64::NAN } else { x }],
+        |x| vec![if x == 2. { f64::INFINITY } else { x }],
+        |x| if x < 2. { vec![1.] } else { vec![1., 1.] },
+    ];
+    for solve in cases {
+        let report = review_inputs(&inputs, &["y"], 0.1, |x| Some(solve(x[0])));
+        assert_eq!(report.findings.len(), 1);
+        assert!(report.findings[0].message.contains("has no solution"));
+    }
+}
+
+#[test]
 fn a_pulse_shorter_than_the_driver_passes_is_an_error() {
     let e = example(5., true);
     let name = |s: Switch| e.names.iter().find(|n| n.1 == s).unwrap().0.to_owned();

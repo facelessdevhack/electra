@@ -5,6 +5,8 @@ use super::{
 };
 use crate::transient::{ModeError, Time};
 
+/// Relative difference of two lengths that counts as rounding.
+const SAME: f64 = 1e-9;
 /// A window that is empty, too long or meets the next one.
 const INTERVAL: CircuitError = CircuitError::Mode(ModeError::Interval);
 
@@ -82,34 +84,40 @@ impl Timeline {
     }
 
     /// Pattern of one `period` that comes `count` times from time zero. A window can
-    /// begin before zero or end beyond the period; it then reaches into the next one.
+    /// begin before zero or end beyond the period; it then reaches into the next one. One
+    /// that is as long as the period keeps its switch on all the time, without an edge.
     pub fn periodic(windows: &[Window], period: Time, count: u32) -> Result<Self, CircuitError> {
-        let mut pattern = Self::new(windows)?;
         let t = period.into_base();
-        let long = |w: &Window| (w.off - w.on).into_base() > t;
-        // Windows of one switch must not meet across the end of a period either.
-        let meets = |w: &[Window]| {
-            let next = w.iter().skip(1).chain(std::iter::once(&w[0]));
-            let mut pairs = w.iter().zip(next).enumerate();
-            pairs.any(|(k, (a, b))| {
-                let turn = if k + 1 == w.len() { t } else { 0. };
-                a.off.into_base() >= b.on.into_base() + turn
-            })
+        if !(t > 0. && t.is_finite()) || count == 0 {
+            return Err(INTERVAL);
+        }
+        // Begin every window within the first period.
+        let moved = |w: &Window| {
+            let turns = (w.on.into_base() / t).floor();
+            let shift = Time::from_base(turns * t);
+            let on = w.on - shift;
+            let whole = ((w.off - w.on).into_base() - t).abs() <= SAME * t;
+            let off = if whole { on + period } else { w.off - shift };
+            Window { on, off, ..*w }
         };
+        let windows: Vec<Window> = windows.iter().map(moved).collect();
+        let mut pattern = Self::new(&windows)?;
+        // Windows of one switch must not meet across the end of a period either.
         let mut groups = pattern.windows.chunk_by(|a, b| a.switch == b.switch);
-        let whole = |w: &[Window]| w.len() == 1 && (w[0].off - w[0].on).into_base() == t;
-        if !(t > 0. && t.is_finite())
-            || count == 0
-            || pattern.windows.iter().any(long)
-            || groups.any(|w| !whole(w) && meets(w))
-        {
+        let meets = |w: &[Window]| match w {
+            [only] => only.off > only.on + period,
+            [first, .., last] => last.off >= first.on + period,
+            [] => false,
+        };
+        if groups.any(meets) {
             return Err(INTERVAL);
         }
         pattern.cycle = Some((period, count));
         Ok(pattern)
     }
 
-    /// The windows, sorted by switch and time.
+    /// The windows, sorted by switch and time. Those of a periodic pattern begin within the
+    /// first period.
     #[must_use]
     pub fn windows(&self) -> &[Window] {
         &self.windows
@@ -139,6 +147,8 @@ impl Timeline {
     #[must_use]
     pub fn edges(&self) -> Vec<Edge> {
         let mut edges = Vec::new();
+        // A switch that is always on has no edge.
+        let whole = |w: &Window| self.cycle.is_some_and(|c| w.off == w.on + c.0);
         let mut add = |w: &Window, shift: Time| {
             for (at, on) in [(w.on, true), (w.off, false)] {
                 let at = at + shift;
@@ -151,14 +161,14 @@ impl Timeline {
             Some((period, count)) => {
                 for k in -1..=i64::from(count) {
                     let shift = Time::from_base(k as f64 * period.into_base());
-                    self.windows.iter().for_each(|w| add(w, shift));
+                    let changing = self.windows.iter().filter(|w| !whole(w));
+                    changing.for_each(|w| add(w, shift));
                 }
                 let end = f64::from(count) * period.into_base();
                 edges.retain(|e| (0. ..end).contains(&e.at.into_base()));
             }
         }
-        // An edge that turns off comes first at one instant, and a window of a full
-        // period then has no gap.
+        // An edge that turns off comes first at one instant.
         edges.sort_by(|a, b| {
             let time = a.at.into_base().total_cmp(&b.at.into_base());
             time.then(a.on.cmp(&b.on))
@@ -181,11 +191,20 @@ impl Timeline {
     /// Switches that are on just before `at`.
     #[must_use]
     pub fn closed(&self, at: Time) -> Vec<Switch> {
-        let mut closed: Vec<Switch> = self
-            .images()
-            .filter(|w| w.on < at && at <= w.off)
-            .map(|w| w.switch)
-            .collect();
+        let count = self.cycle.map_or(0, |c| i64::from(c.1));
+        // The windows of one period that is always on meet at its ends within rounding.
+        let whole = |w: &Window| self.cycle.is_some_and(|c| w.off == w.on + c.0);
+        let on = |w: &&Window| {
+            let [first, last] = [self.image(w, -1).on, self.image(w, count).off];
+            if whole(w) {
+                return first < at && at <= last;
+            }
+            (-1..=count).any(|k| {
+                let w = self.image(w, k);
+                w.on < at && at <= w.off
+            })
+        };
+        let mut closed: Vec<Switch> = self.windows.iter().filter(on).map(|w| w.switch).collect();
         closed.dedup();
         closed
     }
@@ -207,25 +226,14 @@ impl Timeline {
             .collect()
     }
 
-    /// Windows with their copies one period before and after, or those of every period
-    /// that the pattern has.
-    fn images(&self) -> impl Iterator<Item = Window> + '_ {
-        let (period, count) = self.cycle.unwrap_or_default();
-        let turns = if self.cycle.is_some() {
-            -1..=i64::from(count)
-        } else {
-            0..=0
-        };
-        self.windows.iter().flat_map(move |w| {
-            turns.clone().map(move |k| {
-                let shift = Time::from_base(k as f64 * period.into_base());
-                Window {
-                    switch: w.switch,
-                    on: w.on + shift,
-                    off: w.off + shift,
-                }
-            })
-        })
+    /// A window `turns` periods later.
+    fn image(&self, w: &Window, turns: i64) -> Window {
+        let shift = Time::from_base(turns as f64 * self.cycle.unwrap_or_default().0.into_base());
+        Window {
+            on: w.on + shift,
+            off: w.off + shift,
+            ..*w
+        }
     }
 
     /// Sets of switches that a difference of delays up to `driver.mismatch` can close
@@ -255,8 +263,12 @@ impl Timeline {
         let sets: Vec<Vec<[f64; 2]>> = switches
             .iter()
             .map(|s| {
-                let own = self.images().filter(|w| w.switch == *s);
-                own.map(|w| [w.on.into_base(), w.off.into_base()]).collect()
+                // The periods before and after hold every window that reaches into this one.
+                let turns = if self.cycle.is_some() { -1..=1 } else { 0..=0 };
+                let own = self.windows.iter().filter(|w| w.switch == *s);
+                own.flat_map(|w| turns.clone().map(|k| self.image(w, k)))
+                    .map(|w| [w.on.into_base(), w.off.into_base()])
+                    .collect()
             })
             .collect();
         // Half of the mismatch that turns one switch on at `t`. Negative inside a window.

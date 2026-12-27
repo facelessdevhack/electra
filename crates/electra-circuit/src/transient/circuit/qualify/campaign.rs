@@ -2,23 +2,25 @@
 use super::{
     super::{
         CircuitError, Interval, Level, Phase, Switch, SwitchedCircuit, SwitchedNetlist,
-        phase::value,
+        phase::{Row, value},
     },
     Device, Edge, Stress, Timeline, Watch,
-    stress::{Row, follow},
+    stress::follow,
 };
-use crate::transient::Time;
+use crate::transient::{ModeError, Time};
 use std::sync::Arc;
 
 /// What goes wrong. An edge is given by its place in [`Timeline::edges`].
 #[derive(Clone, Debug, PartialEq)]
+#[non_exhaustive]
 pub enum Fault {
     /// Nothing: the reference case.
     None,
     /// Every edge of some switches comes later, or earlier for a negative time: the fixed
-    /// mismatch of one board.
+    /// mismatch of one board. The state at time zero is that of the pattern without it.
     Delays(Vec<(Switch, Time)>),
-    /// One edge comes later or earlier. A pulse that vanishes by it is lost.
+    /// One edge comes later or earlier. A pulse that vanishes by it is lost, and two pulses
+    /// whose pause vanishes become one.
     Shift {
         /// The edge.
         edge: usize,
@@ -55,7 +57,8 @@ pub enum Fault {
 }
 
 /// Comparator that the controller reads: the condition has to hold at some instant from
-/// `from` to `until`. With both equal, it has to hold then.
+/// `from` to `until`. With both equal, it has to hold then. The end lies after time zero and
+/// within the run.
 #[derive(Clone, Copy, Debug)]
 pub struct Check {
     /// Start of the look.
@@ -92,8 +95,8 @@ pub struct Trip<'a> {
     pub closed: &'a [Switch],
 }
 
-/// Gate states after a [`Trip`], each with its time after the trip.
-pub type Stop<'a> = dyn Fn(Trip<'_>) -> Vec<(Time, Vec<Switch>)> + 'a;
+/// Gate states after a [`Trip`], each with a time of its own after the trip.
+pub type Stop<'a> = dyn Fn(Trip<'_>) -> Vec<(Time, Vec<Switch>)> + Sync + 'a;
 
 /// What stands between a fault and the devices.
 #[derive(Clone, Copy, Default)]
@@ -136,8 +139,9 @@ pub struct Case {
     pub check: Option<usize>,
     /// Instant at which the gates left the pattern.
     pub stopped: Option<Time>,
-    /// The run ended early. [`CircuitError::InterruptedCurrent`] is a result of its own: a
-    /// coil was left without a path.
+    /// The run ended early, and the other values are those until then.
+    /// [`CircuitError::InterruptedCurrent`] is a result of its own: a coil was left without a
+    /// path.
     pub error: Option<CircuitError>,
 }
 
@@ -283,7 +287,7 @@ impl Gates<'_> {
 impl Campaign<'_> {
     /// Every single fault of the edges from `span[0]` to `span[1]`: each edge moved by each
     /// of `shifts`, each pulse lost, and each switch stuck off, stuck on and shorted since the
-    /// start of each of its pulses.
+    /// start of each of its pulses. A switch that is always on has no edge and is left out.
     #[must_use]
     pub fn single_faults(&self, span: [Time; 2], shifts: &[Time]) -> Vec<Fault> {
         let mut faults = Vec::new();
@@ -338,19 +342,29 @@ impl Campaign<'_> {
             }
             Fault::Shift { edge, by } if *edge < edges.len() => {
                 let other = partner(&edges, *edge);
-                edges[*edge].at += *by;
-                let moved = edges[*edge];
-                // The pulse vanishes if its edges pass each other.
-                let gone = other.is_some_and(|k| {
-                    let [on, off] = if moved.on {
-                        [moved.at, edges[k].at]
-                    } else {
-                        [edges[k].at, moved.at]
-                    };
-                    on >= off
-                });
-                if gone {
+                let (at, on) = (edges[*edge].at + *by, edges[*edge].on);
+                // The edge on the far side of the pause beside it.
+                let same = |k: &usize| edges[*k].switch == edges[*edge].switch;
+                let pause = if on {
+                    (0..*edge).rev().find(same)
+                } else {
+                    (*edge + 1..edges.len()).find(same)
+                };
+                let past = |other: Option<usize>, before: bool| {
+                    other.is_some_and(|k| {
+                        if before {
+                            at <= edges[k].at
+                        } else {
+                            at >= edges[k].at
+                        }
+                    })
+                };
+                if past(other, !on) {
                     drop(&mut edges, [Some(*edge), other]);
+                } else if past(pause, on) {
+                    drop(&mut edges, [Some(*edge), pause]);
+                } else {
+                    edges[*edge].at = at;
                 }
             }
             Fault::Lost { edge } if *edge < edges.len() => {
@@ -372,6 +386,7 @@ impl Campaign<'_> {
         faults: impl IntoIterator<Item = Fault>,
     ) -> Result<Report, CircuitError> {
         let circuit = self.net.clone().prepare::<STATES>()?;
+        self.validate()?;
         let mut cases = Vec::new();
         for fault in faults {
             let case = if let Fault::Shorted { switch, .. } = fault {
@@ -388,6 +403,26 @@ impl Campaign<'_> {
             cases.push(case);
         }
         Ok(Report { cases })
+    }
+
+    /// Refuse switches of another netlist and checks that a run does not decide.
+    fn validate(&self) -> Result<(), CircuitError> {
+        let windows = self.gates.windows().iter().map(|w| w.switch);
+        let sets = self.protection.interlock.iter().flatten().copied();
+        let permits = self.protection.permits.iter().map(|p| p.switch);
+        let mut switches = windows.chain(sets).chain(permits);
+        if !switches.all(|s| s.0 < self.net.switches.len()) {
+            return Err(CircuitError::Connection);
+        }
+        let zero = Time::default();
+        let decided = |c: &Check| {
+            zero <= c.from && c.from <= c.until && zero < c.until && c.until <= self.length
+        };
+        if self.protection.checks.iter().all(decided) {
+            Ok(())
+        } else {
+            Err(CircuitError::Mode(ModeError::Interval))
+        }
     }
 
     fn case<const STATES: usize>(
@@ -409,10 +444,7 @@ impl Campaign<'_> {
             },
         };
         for switch in self.gates.closed(zero) {
-            *gates
-                .command
-                .get_mut(switch.0)
-                .ok_or(CircuitError::Connection)? = true;
+            gates.command[switch.0] = true;
         }
         let onset = match fault {
             Fault::Stuck { from, .. } | Fault::Shorted { from, .. } => Some(from),
@@ -442,10 +474,7 @@ impl Campaign<'_> {
         loop {
             // What happens at this instant.
             while let Some(edge) = commands.next_if(|e| e.at <= now) {
-                *gates
-                    .command
-                    .get_mut(edge.switch.0)
-                    .ok_or(CircuitError::Connection)? = edge.on;
+                gates.command[edge.switch.0] = edge.on;
             }
             if let Some((check, at)) = trip
                 && at <= now
@@ -472,7 +501,7 @@ impl Campaign<'_> {
                     }
                 }
             }
-            let wake = gates.update(now, |k| {
+            let update = gates.update(now, |k| {
                 let own = |p: &&Permit| p.switch.0 == k;
                 let Some(phase) = &last else { return Ok(true) };
                 self.protection
@@ -483,7 +512,14 @@ impl Campaign<'_> {
                         let (weight, offset) = distance(permit.level, permit.above, phase)?;
                         Ok(all && value(&weight, offset, run.state()) >= 0.)
                     })
-            })?;
+            });
+            let wake = match update {
+                Ok(wake) => wake,
+                Err(error) => {
+                    done.error = Some(error);
+                    break;
+                }
+            };
             if now >= self.length {
                 break;
             }

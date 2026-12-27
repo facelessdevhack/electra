@@ -678,3 +678,251 @@ fn shifted_and_delayed_edges_keep_whole_pulses() {
         );
     }
 }
+
+#[test]
+fn a_supply_without_a_tie_to_the_reference_has_its_own_shorts() {
+    // Cell of a cascaded bridge: 400 V that only a bleed resistor ties to ground.
+    let mut net = SwitchedNetlist::new();
+    let [p, n, middle] = std::array::from_fn(|_| net.node());
+    net.voltage(p, n, volt(400.)).unwrap();
+    net.resistor(n, GROUND, ohm(1e6)).unwrap();
+    let high = net.switch(p, middle, ohm(0.1)).unwrap();
+    let low = net.switch(middle, n, ohm(0.1)).unwrap();
+    let shorts = net.shorts(&Wiring::default());
+    assert_eq!(shorts.len(), 1, "{shorts:?}");
+    assert_eq!(shorts[0].closed, [high, low]);
+    assert!((shorts[0].voltage.into_base() - 400.).abs() < 1e-9);
+
+    // A path through another supply counts its voltage: 48 V less 5 V.
+    let mut net = SwitchedNetlist::new();
+    let [bus, x, y] = std::array::from_fn(|_| net.node());
+    net.voltage(bus, GROUND, volt(48.)).unwrap();
+    net.voltage(x, y, volt(5.)).unwrap();
+    let first = net.switch(bus, x, ohm(0.1)).unwrap();
+    let second = net.switch(y, GROUND, ohm(0.1)).unwrap();
+    let coil = net.inductor(bus, x, henry(1e-6)).unwrap();
+    let shorts = net.shorts(&Wiring::default());
+    assert_eq!(shorts.len(), 1, "{shorts:?}");
+    assert_eq!(shorts[0].closed, [first, second]);
+    assert!((shorts[0].voltage.into_base() - 43.).abs() < 1e-9);
+    // A coil finds its path through it as well.
+    let wiring = Wiring::default();
+    assert!(net.stranded(coil, &[second], &wiring).is_empty());
+    assert_eq!(net.stranded(coil, &[], &wiring).len(), 2);
+
+    // Equal levels within rounding are no short.
+    let mut net = SwitchedNetlist::new();
+    let [a, b, c] = std::array::from_fn(|_| net.node());
+    net.voltage(a, GROUND, volt(1.1)).unwrap();
+    net.voltage(b, a, volt(2.2)).unwrap();
+    net.voltage(c, GROUND, volt(3.3)).unwrap();
+    net.switch(b, c, ohm(0.1)).unwrap();
+    assert!(net.shorts(&Wiring::default()).is_empty());
+}
+
+#[test]
+fn a_switch_that_is_always_on_has_no_edge() {
+    let mut net = SwitchedNetlist::new();
+    let [bus, load] = std::array::from_fn(|_| net.node());
+    net.voltage(bus, GROUND, volt(10.)).unwrap();
+    let switch = net.switch(bus, load, ohm(1.)).unwrap();
+    let resistor = net.resistor(load, GROUND, ohm(9.)).unwrap();
+    net.capacitor(bus, load, farad(1e-15)).unwrap();
+    let rating = Rating {
+        voltage: volt(20.),
+        current: amp(2.),
+        spike: Time::default(),
+    };
+    let devices = [net.device("R", &[resistor.into()], rating).unwrap()];
+    for (from, length) in [(0., 1000.), (-10., 370.), (250., 250.)] {
+        let whole = [window(switch, from, from + length)];
+        let gates = Timeline::periodic(&whole, ns(length), 10).unwrap();
+        assert!(gates.edges().is_empty());
+        let campaign = Campaign {
+            net: &net,
+            gates: &gates,
+            devices: &devices,
+            protection: Protection::default(),
+            step: ns(100.),
+            length: ns(10. * length),
+        };
+        let report = campaign.run([1.], [Fault::None]).unwrap();
+        let time = report.cases[0].stress[0].heat.into_base() / 9. * 1e9;
+        assert!((time / (10. * length) - 1.).abs() < 1e-6, "{time}");
+    }
+}
+
+#[test]
+fn windows_periods_away_count_as_those_of_the_first() {
+    let mut net = SwitchedNetlist::new();
+    let node = net.node();
+    let [a, b] = std::array::from_fn(|_| net.switch(node, GROUND, ohm(1.)).unwrap());
+    let gates = |shift: f64| {
+        let windows = [window(a, 50. + shift, 90. + shift), window(b, 80., 95.)];
+        Timeline::periodic(&windows, ns(100.), 3).unwrap()
+    };
+    let near = gates(0.);
+    for shift in [-300., 200.] {
+        let far = gates(shift);
+        let [x, y] = [&near, &far].map(|g| g.gap(&[a, b]).unwrap().0.into_base());
+        assert!((x + 10e-9).abs() < 1e-18 && (x - y).abs() < 1e-18);
+        assert_eq!(far.edges().len(), near.edges().len());
+        assert_eq!(far.closed(ns(60.)), [a]);
+    }
+}
+
+#[test]
+fn an_edge_past_its_neighbor_joins_two_pulses() {
+    let mut net = SwitchedNetlist::new();
+    let [bus, load] = std::array::from_fn(|_| net.node());
+    net.voltage(bus, GROUND, volt(10.)).unwrap();
+    let switch = net.switch(bus, load, ohm(1.)).unwrap();
+    let resistor = net.resistor(load, GROUND, ohm(9.)).unwrap();
+    net.capacitor(bus, load, farad(1e-15)).unwrap();
+    let rating = Rating {
+        voltage: volt(20.),
+        current: amp(2.),
+        spike: Time::default(),
+    };
+    let devices = [net.device("R", &[resistor.into()], rating).unwrap()];
+    let gates = Timeline::new(&[window(switch, 10., 20.), window(switch, 24., 80.)]).unwrap();
+    let campaign = Campaign {
+        net: &net,
+        gates: &gates,
+        devices: &devices,
+        protection: Protection::default(),
+        step: ns(10.),
+        length: ns(100.),
+    };
+    let shift = |edge, by: f64| Fault::Shift { edge, by: ns(by) };
+    let faults = [shift(2, -7.), shift(1, 7.), shift(2, -3.), shift(1, 3.)];
+    let report = campaign.run([10.], faults).unwrap();
+    for (case, on) in report.cases.iter().zip([70., 70., 69., 69.]) {
+        let time = case.stress[0].heat.into_base() / 9. * 1e9;
+        assert!((time / on - 1.).abs() < 1e-3, "{time} for {on} ns");
+    }
+}
+
+#[test]
+fn a_peak_that_decays_within_the_first_step_is_seen() {
+    let mut net = SwitchedNetlist::new();
+    let nodes: [Node; 4] = std::array::from_fn(|_| net.node());
+    net.voltage(nodes[0], GROUND, volt(400.)).unwrap();
+    let mut last = None;
+    for pair in nodes.windows(2) {
+        last = Some(net.switch(pair[0], pair[1], ohm(0.05)).unwrap());
+        net.capacitor(pair[1], GROUND, farad(100e-12)).unwrap();
+    }
+    let rating = Rating {
+        voltage: volt(500.),
+        current: amp(100.),
+        spike: Time::default(),
+    };
+    let device = [net.device("last", &[last.unwrap().into()], rating).unwrap()];
+    let closed: Vec<Switch> = (0..3)
+        .map(|k| match net.unrated(&[])[k] {
+            electra_circuit::transient::circuit::Element::Switch(s) => s,
+            _ => unreachable!(),
+        })
+        .collect();
+    let circuit = net.prepare::<3>().unwrap();
+    let peak = |step: f64| {
+        let mut watch = Watch::new(&device, ns(step));
+        let mut run = circuit.run([0.; 3]).unwrap();
+        let gates = circuit.gates(&closed);
+        run.advance(&gates, ns(20.), |i| watch.add(&i).unwrap())
+            .unwrap();
+        watch.stress()[0]
+    };
+    let fine = peak(0.001);
+    for step in [1., 5., 20.] {
+        let coarse = peak(step);
+        assert!((coarse.current / fine.current).into_base() - 1. < 1e-3);
+        assert!((fine.current / coarse.current).into_base() - 1. < 1e-3);
+        assert!((coarse.over / fine.over).into_base() - 1. < 1e-3, "{step}");
+        assert!((fine.over / coarse.over).into_base() - 1. < 1e-3, "{step}");
+    }
+}
+
+#[test]
+fn the_time_above_a_limit_does_not_depend_on_the_step() {
+    // 1 uH and 100 pF from 100 V: 1 A at 15.9 MHz.
+    let mut net = SwitchedNetlist::new();
+    let [node, end] = std::array::from_fn(|_| net.node());
+    let coil = net.inductor(node, GROUND, henry(1e-6)).unwrap();
+    net.capacitor(node, GROUND, farad(100e-12)).unwrap();
+    net.capacitor(end, GROUND, farad(1e-12)).unwrap();
+    for (limit, share) in [(0.5, 2. / 3.), (0.9995, 0.020_132)] {
+        let rating = |spike| Rating {
+            voltage: volt(200.),
+            current: amp(limit),
+            spike,
+        };
+        let part = [net
+            .device("L", &[coil.into()], rating(Time::default()))
+            .unwrap()];
+        let circuit = net.clone().prepare::<3>().unwrap();
+        for step in [3., 11., 30.] {
+            let mut watch = Watch::new(&part, ns(step));
+            let mut run = circuit.run([100., 0., 0.]).unwrap();
+            let period = std::f64::consts::TAU * 10.;
+            run.advance(&circuit.gates(&[]), ns(period), |i| watch.add(&i).unwrap())
+                .unwrap();
+            let stress = watch.stress()[0];
+            let time = stress.over.into_base() * 1e9 / period;
+            assert!((time / share - 1.).abs() < 0.02, "{limit} {step}: {time}");
+            assert!(!stress.within(&rating(Time::default())));
+            assert!(stress.within(&rating(ns(60.))));
+        }
+    }
+}
+
+#[test]
+fn a_campaign_refuses_what_it_cannot_decide() {
+    fn shared<T: Sync>(_: &T) {}
+    let buck = Buck::new();
+    let gates = buck.gates();
+    let start = buck.start(&gates);
+    let campaign = Campaign {
+        net: &buck.net,
+        gates: &gates,
+        devices: &buck.devices,
+        protection: Protection::default(),
+        step: ns(1.),
+        length: ns(500.),
+    };
+    shared(&campaign);
+    let check = |from: f64, until: f64| Check {
+        from: ns(from),
+        until: ns(until),
+        level: Level::Voltage(buck.swing, GROUND, volt(1.)),
+        above: true,
+    };
+    for bad in [check(0., 0.), check(400., 600.), check(20., 10.)] {
+        let checks = [bad];
+        let protection = Protection {
+            checks: &checks,
+            ..Protection::default()
+        };
+        let campaign = Campaign {
+            protection,
+            ..campaign
+        };
+        let report = campaign.run(start, [Fault::None]);
+        assert!(report.is_err(), "{bad:?}");
+    }
+    // A switch of a larger netlist.
+    let mut other = buck.net.clone();
+    let far = other.switch(buck.swing, GROUND, ohm(1.)).unwrap();
+    let locks = [vec![buck.high.channel, far]];
+    let protection = Protection {
+        interlock: &locks,
+        ..Protection::default()
+    };
+    let campaign = Campaign {
+        protection,
+        ..campaign
+    };
+    let report = campaign.run(start, [Fault::None]);
+    assert_eq!(report, Err(CircuitError::Connection));
+}

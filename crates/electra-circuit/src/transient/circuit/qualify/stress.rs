@@ -2,6 +2,7 @@
 use super::super::{
     CapacitanceCurve, Capacitor, CircuitError, Diode, Element, Interval, Node, Switch,
     SwitchedNetlist,
+    phase::{Row, value},
 };
 use crate::{ElectricCurrent, ElectricPotential, ElectricalImpedance, transient::Time};
 use aequitas::systems::si::quantities::Energy;
@@ -95,7 +96,8 @@ impl Stress {
     #[must_use]
     pub fn within(&self, rating: &Rating) -> bool {
         self.voltage <= rating.voltage
-            && (self.current <= rating.current || self.over <= rating.spike)
+            && (self.current <= rating.current
+                || (rating.spike.into_base() > 0. && self.over <= rating.spike))
     }
 }
 
@@ -212,9 +214,6 @@ pub struct Watch<'a> {
     stress: Vec<Stress>,
 }
 
-/// Weights and offset of a voltage or current of the state.
-pub(super) type Row<const N: usize> = ([f64; N], f64);
-
 /// Part of the curve of one output between two instants.
 #[derive(Clone, Copy)]
 pub(super) struct Piece {
@@ -226,29 +225,66 @@ pub(super) struct Piece {
     slopes: [f64; 2],
 }
 impl Piece {
-    /// Value of the cubic with these ends and slopes, midway.
-    fn middle(&self) -> f64 {
-        0.5 * (self.ends[0] + self.ends[1]) + 0.125 * (self.slopes[0] - self.slopes[1])
+    /// Value of the cubic at a share `t` of the length.
+    fn at(&self, t: f64) -> f64 {
+        let ([y, _], [a, b, c]) = (self.ends, self.slope());
+        y + t * (c + t * (0.5 * b + t * a / 3.))
+    }
+
+    /// Slope of the cubic, `a t^2 + b t + c`.
+    fn slope(&self) -> [f64; 3] {
+        let (y, d) = (self.ends, self.slopes);
+        let rise = y[1] - y[0];
+        [
+            3. * (d[0] + d[1] - 2. * rise),
+            2. * (3. * rise - 2. * d[0] - d[1]),
+            d[0],
+        ]
+    }
+
+    /// Shares of the length at which the cubic turns, in order, with both ends.
+    fn turns(&self) -> [f64; 4] {
+        let [a, b, c] = self.slope();
+        let root = (b * b - 4. * a * c).max(0.).sqrt();
+        let q = -0.5 * (b + root.copysign(b));
+        // One outside, or not a number, counts as an end.
+        let [s, t] = [q / a, c / q].map(|t| if t > 0. && t < 1. { t } else { 0. });
+        [0., s.min(t), s.max(t), 1.]
     }
 
     /// Least and largest value of the cubic.
     pub(super) fn extremes(&self) -> [f64; 2] {
-        let (y, d) = (self.ends, self.slopes);
-        let ends = [y[0].min(y[1]), y[0].max(y[1])];
-        // Slope of the cubic: `a t^2 + b t + c`.
-        let rise = y[1] - y[0];
-        let (a, b, c) = (
-            3. * (d[0] + d[1] - 2. * rise),
-            2. * (3. * rise - 2. * d[0] - d[1]),
-            d[0],
-        );
-        let root = (b * b - 4. * a * c).max(0.).sqrt();
-        let q = -0.5 * (b + root.copysign(b));
-        [q / a, c / q]
-            .into_iter()
-            .filter(|t| *t > 0. && *t < 1.)
-            .map(|t| y[0] + t * (c + t * (0.5 * b + t * a / 3.)))
-            .fold(ends, |[low, high], y| [low.min(y), high.max(y)])
+        let values = self.turns().map(|t| self.at(t));
+        let ends = [f64::INFINITY, f64::NEG_INFINITY];
+        let values = values.into_iter().chain(self.ends);
+        values.fold(ends, |[low, high], y| [low.min(y), high.max(y)])
+    }
+
+    /// Time for which the magnitude of the cubic is above a limit.
+    fn above(&self, limit: f64) -> f64 {
+        // The cubic crosses a level at most once between two turns.
+        let time = |sign: f64| -> f64 {
+            let over = |t: f64| sign * self.at(t) - limit > 0.;
+            let turns = self.turns();
+            let parts = turns.windows(2).map(|w| match [over(w[0]), over(w[1])] {
+                [false, false] => 0.,
+                [true, true] => w[1] - w[0],
+                [first, _] => {
+                    let [mut inside, mut outside] = if first { [w[0], w[1]] } else { [w[1], w[0]] };
+                    for _ in 0..40 {
+                        let middle = 0.5 * (inside + outside);
+                        *(if over(middle) {
+                            &mut inside
+                        } else {
+                            &mut outside
+                        }) = middle;
+                    }
+                    (inside - if first { w[0] } else { w[1] }).abs()
+                }
+            });
+            parts.sum()
+        };
+        self.length * (time(1.) + time(-1.))
     }
 }
 
@@ -272,53 +308,67 @@ pub(super) fn follow<const N: usize>(
     if parts.is_nan() || parts > 1e7 {
         return Err(CircuitError::Events);
     }
-    let dot = |w: &[f64; N], x: &[f64; N]| -> f64 { w.iter().zip(x).map(|(w, x)| w * x).sum() };
-    // Values and slopes at an instant.
-    let sample = |at: f64| -> Result<Vec<[f64; 2]>, CircuitError> {
+    if outputs.is_empty() {
+        return Ok(());
+    }
+    // Values and slopes at an instant, in a buffer that comes back.
+    let mut spare: Vec<Vec<[f64; 2]>> = Vec::new();
+    let sample = |at: f64, spare: &mut Vec<Vec<[f64; 2]>>| -> Result<_, CircuitError> {
         let state = interval.state(Time::from_base(at))?;
         let rate = interval.phase.mode().rate(&state);
-        let both = |(w, offset): &Row<N>| [dot(w, &state) + offset, dot(w, &rate)];
-        Ok(outputs.iter().map(both).collect())
+        let both = |(w, offset): &Row<N>| [value(w, *offset, &state), value(w, 0., &rate)];
+        let mut values = spare.pop().unwrap_or_default();
+        values.clear();
+        values.extend(outputs.iter().map(both));
+        Ok(values)
     };
     let piece = |a: [f64; 2], b: [f64; 2], length: f64| Piece {
         length,
         ends: [a[0], b[0]],
         slopes: [a[1] * length, b[1] * length],
     };
-    let mut before = sample(0.)?;
+    let mut before = sample(0., &mut spare)?;
     // Largest value of each output. One that is the small rest of large terms counts as at
     // least `REST` of them, so that its rounding is not followed.
     let terms = |(w, offset): &Row<N>| -> f64 {
-        let sum: f64 = w
-            .iter()
-            .zip(&interval.start)
-            .map(|(w, x)| (w * x).abs())
-            .sum();
-        sum + offset.abs()
+        let terms = w.iter().zip(&interval.start).map(|(w, x)| (w * x).abs());
+        terms.sum::<f64>() + offset.abs()
     };
     let mut size: Vec<f64> = outputs.iter().map(|o| REST * terms(o)).collect();
+    // A fast part of the solution can decay before the first step ends, so that neither its end
+    // nor its middle shows it. The first steps grow from the shortest time constant.
+    let rows = interval.phase.equations.0.iter();
+    let fastest = rows
+        .map(|row| row.iter().map(|a| a.abs()).sum())
+        .fold(0., f64::max);
+    let first = duration / parts;
+    let growing = (first * fastest)
+        .log2()
+        .ceil()
+        .clamp(0., f64::from(HALVINGS)) as i32;
+    let ends = (1..=growing).rev().map(|k| first * 0.5_f64.powi(k));
+    let ends = ends.chain((1..=parts as u64).map(|k| k as f64 * duration / parts));
+    let mut from = 0.;
     let mut open = Vec::new();
-    for k in 0..parts as u64 {
-        let from = k as f64 * duration / parts;
-        let to = (k + 1) as f64 * duration / parts;
-        let after = sample(to)?;
-        open.push((from, to, after.clone(), 0));
-        // Pieces from left to right. `left` is the sample at the start of the next one.
-        let mut left = std::mem::replace(&mut before, after);
+    for to in ends {
+        open.push((from, to, sample(to, &mut spare)?, 0));
+        from = to;
+        // Pieces from left to right. `before` is the sample at the start of the next one.
         while let Some((from, to, right, depth)) = open.pop() {
-            let middle = sample(0.5 * (from + to))?;
+            let middle = sample(0.5 * (from + to), &mut spare)?;
             let mut good = true;
             for (n, size) in size.iter_mut().enumerate() {
                 *size = size.max(right[n][0].abs()).max(middle[n][0].abs());
-                let whole = piece(left[n], right[n], to - from);
-                good &= (whole.middle() - middle[n][0]).abs() <= CLOSE * *size;
+                let whole = piece(before[n], right[n], to - from);
+                good &= (whole.at(0.5) - middle[n][0]).abs() <= CLOSE * *size;
             }
             if good || depth == HALVINGS {
                 for n in 0..outputs.len() {
-                    each(n, piece(left[n], middle[n], 0.5 * (to - from)));
+                    each(n, piece(before[n], middle[n], 0.5 * (to - from)));
                     each(n, piece(middle[n], right[n], 0.5 * (to - from)));
                 }
-                left = right;
+                spare.push(middle);
+                spare.push(std::mem::replace(&mut before, right));
             } else {
                 let half = 0.5 * (from + to);
                 open.push((half, to, right, depth + 1));
@@ -378,15 +428,10 @@ impl<'a> Watch<'a> {
                 return;
             }
             stress.current = stress.current.max(ElectricCurrent::from_base(most));
-            // Share of the piece above the limit, along the line between its ends.
             let limit = devices[n / 2].rating.current.into_base();
-            let [a, b] = piece.ends.map(|i| i.abs() - limit);
-            let share = match (a > 0., b > 0.) {
-                (true, true) => 1.,
-                (false, false) => 0.,
-                (above, _) => (if above { a } else { b }) / (a - b).abs(),
-            };
-            stress.over += Time::from_base(share * piece.length);
+            if most > limit {
+                stress.over += Time::from_base(piece.above(limit));
+            }
         })
     }
 }

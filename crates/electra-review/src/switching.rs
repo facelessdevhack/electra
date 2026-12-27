@@ -81,16 +81,23 @@ fn shorts(subject: &SwitchingSubject<'_>, out: &mut Vec<Finding>) {
     let names = |set: &[Switch]| set.iter().map(|s| (subject.name)(*s)).collect::<Vec<_>>();
     for short in shorts.iter().filter(|s| !locked(&s.closed)) {
         let parts = names(&short.closed);
-        let text = if parts.is_empty() {
-            "Diodes alone join two supply levels.".to_owned()
+        let (level, text, advice) = if parts.is_empty() {
+            let text = "Diodes alone join two supply levels.".to_owned();
+            (
+                Level::Error,
+                text,
+                "Turn a diode around or separate the levels.",
+            )
         } else {
-            format!("{} together join two supply levels.", parts.join(", "))
+            let text = format!("{} together join two supply levels.", parts.join(", "));
+            let advice = "Keep the set apart in logic beside the driver, not only in the pattern.";
+            (Level::Warning, text, advice)
         };
         out.push(
             say(
-                finding("switch-short", Level::Warning, Verdict::Found, parts),
+                finding("switch-short", level, Verdict::Found, parts),
                 text,
-                "Keep the set apart in logic beside the driver, not only in the pattern.",
+                advice,
             )
             .because(
                 "voltage between the levels",
@@ -175,57 +182,69 @@ fn coils(subject: &SwitchingSubject<'_>, out: &mut Vec<Finding>) {
         }
     }
     for &(coil, name, current) in subject.coils {
-        let mut most: Option<(f64, usize, usize)> = None;
+        // The highest voltage beyond a rating, and the first end that no device bounds.
+        let mut most: Option<(f64, usize)> = None;
+        let mut open: Option<usize> = None;
         for (state, closed) in states.iter().enumerate() {
-            let ends = subject.net.stranded(coil, closed, &subject.wiring);
-            for end in &ends {
+            for end in subject.net.stranded(coil, closed, &subject.wiring) {
                 let rise = end.rise(current).into_base();
-                // A device at the end has to stand it.
-                let at_end = |d: &&Device| d.ends().contains(&end.node);
-                let limits = subject.devices.iter().filter(at_end);
-                let limit = limits
-                    .map(|d| d.rating.voltage.into_base())
-                    .fold(f64::INFINITY, f64::min);
-                if rise > limit {
-                    let count = most.map_or(0, |m| m.1) + 1;
-                    let (worst, at) = most.map_or((0., 0), |m| (m.0, m.2));
-                    most = Some(if rise > worst {
-                        (rise, count, state)
-                    } else {
-                        (worst, count, at)
-                    });
+                // A device that leads away from the part that the current still reaches.
+                let bounds = |d: &&Device| {
+                    let [a, b] = d.ends().map(|node| end.reached.contains(&node));
+                    a != b
+                };
+                let limits = subject.devices.iter().filter(bounds);
+                let limits = limits.map(|d| d.rating.voltage.into_base());
+                match limits.min_by(f64::total_cmp) {
+                    None if rise > 0. => open = open.or(Some(state)),
+                    Some(limit) if rise > limit && most.is_none_or(|m| rise > m.0) => {
+                        most = Some((rise, state));
+                    }
+                    _ => {}
                 }
             }
         }
-        let Some((rise, _, state)) = most else {
-            continue;
-        };
-        let closed = &states[state];
-        let when = if closed.is_empty() {
-            "when every switch opens".to_owned()
-        } else {
+        let when = |state: usize| {
+            let closed = &states[state];
+            if closed.is_empty() {
+                return "when every switch opens".to_owned();
+            }
             let names: Vec<_> = closed.iter().map(|s| (subject.name)(*s)).collect();
             format!("with only {} closed", names.join(", "))
         };
-        out.push(
-            say(
-                finding(
-                    "coil-without-path",
-                    Level::Error,
-                    Verdict::Found,
-                    vec![name.to_owned()],
-                ),
-                format!("The current of {name} has no path {when}."),
+        let new = |level, verdict| {
+            let parts = vec![name.to_owned()];
+            finding("coil-without-path", level, verdict, parts)
+        };
+        if let Some((rise, state)) = most {
+            let found = say(
+                new(Level::Error, Verdict::Found),
+                format!("The current of {name} has no path {}.", when(state)),
                 "Add a clamp at its end, or let the last switch open only after the current has \
                  ended. If the current is zero then, show it with a run of that fault.",
             )
-            .because("largest current of the coil", current, Basis::Conditions)
-            .because(
-                "voltage that it makes on the capacitance there",
-                electra_circuit::ElectricPotential::from_base(rise),
-                Basis::Calculated,
-            ),
-        );
+            .because("largest current of the coil", current, Basis::Conditions);
+            // Without any capacitance there is no number.
+            out.push(if rise.is_finite() {
+                let rise = electra_circuit::ElectricPotential::from_base(rise);
+                let what = "voltage that it makes on the capacitance there";
+                found.because(what, rise, Basis::Calculated)
+            } else {
+                found
+            });
+        } else if let Some(state) = open {
+            out.push(
+                say(
+                    new(Level::Warning, Verdict::Open),
+                    format!(
+                        "The current of {name} has no path {}, and no part there has a rating.",
+                        when(state)
+                    ),
+                    "Give the voltage limit of the parts at its end, or add a clamp.",
+                )
+                .because("largest current of the coil", current, Basis::Conditions),
+            );
+        }
     }
 }
 
@@ -276,6 +295,7 @@ fn describe(fault: &Fault, subject: &SwitchingSubject<'_>) -> String {
         }
         Fault::Shorted { switch, .. } => format!("with {} shorted", (subject.name)(*switch)),
         Fault::Stop { at } => format!("with a stop at {}", time(*at)),
+        _ => format!("with {fault:?}"),
     }
 }
 
@@ -298,6 +318,7 @@ fn faults(subject: &SwitchingSubject<'_>, out: &mut Vec<Finding>) {
             "with an edge early or late",
         ),
         (|f| matches!(f, Fault::Lost { .. }), "without a pulse"),
+        (|f| matches!(f, Fault::Stuck { .. }), "with a gate stuck"),
         (
             |f| matches!(f, Fault::Shorted { .. }),
             "with a shorted transistor",
@@ -334,11 +355,11 @@ fn faults(subject: &SwitchingSubject<'_>, out: &mut Vec<Finding>) {
         let stress = &worst.stress[k];
         let normal = own.iter().any(|&c| campaign.cases[c].fault == Fault::None);
         let text = if normal {
-            format!("{} passes a rating without any fault.", device.name)
+            format!("{} exceeds a rating without any fault.", device.name)
         } else {
             let text = describe(&worst.fault, subject);
             format!(
-                "{} passes a rating in {} cases, most {text}.",
+                "{} exceeds a rating in {} cases, most {text}.",
                 device.name,
                 own.len()
             )

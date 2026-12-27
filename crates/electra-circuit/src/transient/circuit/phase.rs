@@ -54,7 +54,7 @@ pub(super) fn value<const N: usize>(weight: &[f64; N], offset: f64, state: &[f64
 }
 
 /// Weights and offset of one linear output of the state.
-type Row<const N: usize> = ([f64; N], f64);
+pub(super) type Row<const N: usize> = ([f64; N], f64);
 
 /// Solved unknowns as functions of the state: `weight . x + offset`.
 struct Rows<const N: usize> {

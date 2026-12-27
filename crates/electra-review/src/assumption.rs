@@ -8,7 +8,7 @@ use crate::{Basis, Finding, Level, Measure, Report, Verdict};
 /// One input of a simulation.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Input {
-    /// What the value is, such as `output capacitance of a tap switch`.
+    /// What the value is, such as `output capacitance of a transistor`.
     pub what: String,
     /// The value that the simulation uses.
     pub value: Measure,
@@ -60,7 +60,8 @@ pub fn review_inputs(
         ..Report::default()
     };
     let values: Vec<f64> = inputs.iter().map(|i| i.value.value()).collect();
-    let nominal = solve(&values);
+    let mut solve = |x: &[f64]| solve(x).filter(|y| y.iter().all(|v| !v.is_nan()));
+    let nominal = solve(&values).filter(|y| y.iter().all(|v| v.is_finite()));
     for (k, input) in inputs.iter().enumerate() {
         let Basis::Assumed(why) = input.basis else {
             continue;
@@ -93,10 +94,12 @@ pub fn review_inputs(
         for end in range {
             let mut other = values.clone();
             other[k] = end;
-            let (Some(nominal), Some(moved)) = (&nominal, solve(&other)) else {
+            let moved = solve(&other);
+            let (Some(nominal), Some(moved)) = (&nominal, moved) else {
                 fails = true;
                 continue;
             };
+            fails |= nominal.len() != moved.len();
             for (n, (a, b)) in nominal.iter().zip(&moved).enumerate() {
                 let change = if a == b { 0. } else { (b - a) / a.abs() };
                 if most.is_none_or(|m| change.abs() > m.0.abs()) {
