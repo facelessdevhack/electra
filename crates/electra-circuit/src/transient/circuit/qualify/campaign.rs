@@ -20,7 +20,8 @@ pub enum Fault {
     /// mismatch of one board. The state at time zero is that of the pattern without it.
     Delays(Vec<(Switch, Time)>),
     /// One edge comes later or earlier. A pulse that vanishes by it is lost, and two pulses
-    /// whose pause vanishes become one.
+    /// whose pause vanishes become one. Keep the time below the shortest pause and pulse
+    /// together: an edge does not pass a whole pulse beside it.
     Shift {
         /// The edge.
         edge: usize,

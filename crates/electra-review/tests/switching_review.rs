@@ -250,6 +250,61 @@ fn a_lead_between_the_coil_and_the_switch_hides_nothing() {
 }
 
 #[test]
+fn a_coil_into_an_output_capacitor_is_no_finding() {
+    let mut net = SwitchedNetlist::new();
+    let [bus, swing, out] = std::array::from_fn::<Node, 3, _>(|_| net.node());
+    net.voltage(bus, GROUND, volt(48.)).unwrap();
+    let spec = TransistorSpec {
+        on: ElectricalImpedance::from_base(0.05),
+        saturation: ElectricCurrent::from_base(30.),
+        reverse: volt(1.8),
+        capacitance: CapacitanceCurve::steps(Capacitance::from_base(100e-12), &[]).unwrap(),
+    };
+    let rating = Rating {
+        voltage: volt(100.),
+        current: ElectricCurrent::from_base(18.),
+        spike: ns(1.),
+    };
+    let high = net.transistor(bus, swing, &spec).unwrap();
+    let low = net.transistor(swing, GROUND, &spec).unwrap();
+    let coil = net
+        .inductor(swing, out, Inductance::from_base(2e-6))
+        .unwrap();
+    net.capacitor(out, GROUND, Capacitance::from_base(2e-6))
+        .unwrap();
+    // A load that is too light to count as a wire.
+    net.resistor(out, GROUND, ElectricalImpedance::from_base(50.))
+        .unwrap();
+    let devices = [("Q1", high), ("Q2", low)].map(|(name, part)| {
+        let parts = [part.channel.into(), part.reverse.into()];
+        net.device(name, &parts, rating).unwrap()
+    });
+    let window = Window {
+        switch: high.channel,
+        on: ns(0.),
+        off: ns(500.),
+    };
+    let gates = Timeline::periodic(&[window], ns(1000.), 1).unwrap();
+    let subject = SwitchingSubject {
+        net: &net,
+        gates: &gates,
+        name: &|_| "Q".to_owned(),
+        wiring: Wiring::default(),
+        driver: None,
+        interlock: &[],
+        coils: &[(coil, "L1", ElectricCurrent::from_base(2.))],
+        devices: &devices,
+        faults: None,
+    };
+    let report = review_switching(&subject);
+    let found = rules(&report);
+    assert!(
+        found.iter().all(|f| f.0 != "coil-without-path"),
+        "{found:?}"
+    );
+}
+
+#[test]
 fn a_result_that_is_no_number_is_no_result() {
     let input = Input {
         what: "value".into(),

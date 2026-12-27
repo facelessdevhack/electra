@@ -74,7 +74,11 @@ impl Timeline {
             let on = a.on.into_base().total_cmp(&b.on.into_base());
             a.switch.0.cmp(&b.switch.0).then(on)
         });
-        let apart = |w: &[Window]| w[0].switch != w[1].switch || w[0].off < w[1].on;
+        // Windows of one switch that meet within rounding leave no pause.
+        let apart = |w: &[Window]| {
+            let [off, on] = [w[0].off, w[1].on].map(Time::into_base);
+            w[0].switch != w[1].switch || on - off > SAME * on.abs().max(off.abs())
+        };
         if windows.iter().all(valid) && windows.windows(2).all(apart) {
             let cycle = None;
             Ok(Self { windows, cycle })
@@ -106,7 +110,7 @@ impl Timeline {
         let mut groups = pattern.windows.chunk_by(|a, b| a.switch == b.switch);
         let meets = |w: &[Window]| match w {
             [only] => only.off > only.on + period,
-            [first, .., last] => last.off >= first.on + period,
+            [first, .., last] => (first.on + period - last.off).into_base() <= SAME * t,
             [] => false,
         };
         if groups.any(meets) {
@@ -130,10 +134,12 @@ impl Timeline {
             let count: f64 = (t.into_base() / step.into_base()).round();
             Time::from_base(count * step.into_base())
         };
-        let round = |w: &Window| Window {
-            on: near(w.on),
-            off: near(w.off),
-            ..*w
+        let round = |w: &Window| {
+            let on = near(w.on);
+            // A switch that is always on stays so.
+            let whole = self.cycle.filter(|c| w.off == w.on + c.0);
+            let off = whole.map_or_else(|| near(w.off), |c| on + near(c.0));
+            Window { on, off, ..*w }
         };
         let windows: Vec<Window> = self.windows.iter().map(round).collect();
         match self.cycle {

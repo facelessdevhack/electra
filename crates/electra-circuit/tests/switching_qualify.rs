@@ -926,3 +926,53 @@ fn a_campaign_refuses_what_it_cannot_decide() {
     let report = campaign.run(start, [Fault::None]);
     assert_eq!(report, Err(CircuitError::Connection));
 }
+
+#[test]
+fn many_isolated_cells_in_series_take_no_time() {
+    // Full bridges with a supply of their own each, one after the other from ground.
+    let mut net = SwitchedNetlist::new();
+    let mut last = GROUND;
+    let cells = 24;
+    let part = spec(0.05, 60., 50e-12);
+    for _ in 0..cells {
+        let [p, n, next] = std::array::from_fn(|_| net.node());
+        net.voltage(p, n, volt(48.)).unwrap();
+        for node in [last, next] {
+            net.transistor(p, node, &part).unwrap();
+            net.transistor(node, n, &part).unwrap();
+        }
+        last = next;
+    }
+    let load = net.node();
+    net.inductor(last, load, henry(100e-6)).unwrap();
+    net.resistor(load, GROUND, ohm(10.)).unwrap();
+    let start = std::time::Instant::now();
+    let shorts = net.shorts(&Wiring::default());
+    assert!(start.elapsed().as_secs_f64() < 5.);
+    // The two half bridges of each cell.
+    assert_eq!(shorts.len(), 2 * cells);
+    assert!(shorts.iter().all(|s| s.closed.len() == 2));
+    assert!(
+        shorts
+            .iter()
+            .all(|s| (s.voltage.into_base() - 48.).abs() < 1e-9)
+    );
+}
+
+#[test]
+fn windows_that_touch_within_rounding_are_refused() {
+    let mut net = SwitchedNetlist::new();
+    let node = net.node();
+    let switch = net.switch(node, GROUND, ohm(1.)).unwrap();
+    for b in 1..99 {
+        let b = f64::from(b);
+        let touching = [window(switch, 0., b), window(switch, b - 100., -0.5)];
+        assert!(Timeline::periodic(&touching, ns(100.), 3).is_err(), "{b}");
+    }
+    // A switch that is always on stays so on the grid of a timer.
+    for (on, period) in [(0.6, 1000.6), (0.3, 1000.3)] {
+        let whole = [window(switch, on, on + period)];
+        let gates = Timeline::periodic(&whole, ns(period), 3).unwrap();
+        assert!(gates.rounded(ns(1.)).unwrap().edges().is_empty());
+    }
+}

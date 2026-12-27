@@ -143,7 +143,12 @@ impl SwitchedNetlist {
         })
     }
 
-    /// Nodes of a part.
+    /// Nodes of a part, the first one first. `None` for a part of another netlist.
+    #[must_use]
+    pub fn nodes_of(&self, part: impl Into<Element>) -> Option<[Node; 2]> {
+        self.joins(part.into()).map(|ends| ends.map(Node))
+    }
+
     fn joins(&self, part: Element) -> Option<[usize; 2]> {
         match part {
             Element::Resistor(k) => self.resistors.get(k.0).map(|p| p.ends),

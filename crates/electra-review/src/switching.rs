@@ -7,7 +7,7 @@
 use crate::{Basis, Evidence, Finding, Level, Measure, Report, Verdict};
 use electra_circuit::ElectricCurrent;
 use electra_circuit::transient::circuit::{
-    Element, Inductor, Switch, SwitchedNetlist,
+    Element, Inductor, Node, Switch, SwitchedNetlist,
     qualify::{Device, Fault, GateDriver, Report as Campaign, Timeline, Wiring},
 };
 
@@ -181,26 +181,30 @@ fn coils(subject: &SwitchingSubject<'_>, out: &mut Vec<Finding>) {
             states.push(closed);
         }
     }
+    let unrated = subject.net.unrated(subject.devices);
+    let unrated: Vec<[Node; 2]> = unrated
+        .iter()
+        .filter_map(|p| subject.net.nodes_of(*p))
+        .collect();
     for &(coil, name, current) in subject.coils {
-        // The highest voltage beyond a rating, and the first end that no device bounds.
+        // The highest voltage beyond a rating, and the first end with a part that has none.
         let mut most: Option<(f64, usize)> = None;
         let mut open: Option<usize> = None;
         for (state, closed) in states.iter().enumerate() {
             for end in subject.net.stranded(coil, closed, &subject.wiring) {
                 let rise = end.rise(current).into_base();
                 // A device that leads away from the part that the current still reaches.
-                let bounds = |d: &&Device| {
-                    let [a, b] = d.ends().map(|node| end.reached.contains(&node));
+                let bounds = |ends: [Node; 2]| {
+                    let [a, b] = ends.map(|node| end.reached.contains(&node));
                     a != b
                 };
-                let limits = subject.devices.iter().filter(bounds);
+                let limits = subject.devices.iter().filter(|d| bounds(d.ends()));
                 let limits = limits.map(|d| d.rating.voltage.into_base());
-                match limits.min_by(f64::total_cmp) {
-                    None if rise > 0. => open = open.or(Some(state)),
-                    Some(limit) if rise > limit && most.is_none_or(|m| rise > m.0) => {
-                        most = Some((rise, state));
-                    }
-                    _ => {}
+                let limit = limits.fold(f64::INFINITY, f64::min);
+                if rise > limit && most.is_none_or(|m| rise > m.0) {
+                    most = Some((rise, state));
+                } else if unrated.iter().any(|ends| bounds(*ends)) {
+                    open = open.or(Some(state));
                 }
             }
         }
@@ -237,7 +241,7 @@ fn coils(subject: &SwitchingSubject<'_>, out: &mut Vec<Finding>) {
                 say(
                     new(Level::Warning, Verdict::Open),
                     format!(
-                        "The current of {name} has no path {}, and no part there has a rating.",
+                        "The current of {name} has no path {}, and a part there has no rating.",
                         when(state)
                     ),
                     "Give the voltage limit of the parts at its end, or add a clamp.",

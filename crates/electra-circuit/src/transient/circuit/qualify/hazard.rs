@@ -117,6 +117,64 @@ fn within(few: &[usize], many: &[usize]) -> bool {
     few.iter().all(|x| many.binary_search(x).is_ok())
 }
 
+/// Block of every way: the largest parts of the network that no single node or supply separates.
+/// A loop without a repeated node lies within one of them.
+fn blocks(ways: &[Way], place: &[usize]) -> Vec<usize> {
+    let mut beside: Vec<Vec<(usize, usize)>> = vec![Vec::new(); place.len()];
+    for (k, way) in ways.iter().enumerate() {
+        let [a, b] = [place[way.from], place[way.to]];
+        beside[a].push((k, b));
+        beside[b].push((k, a));
+    }
+    let mut block: Vec<usize> = (0..ways.len()).collect();
+    let mut order = vec![0; place.len()];
+    let mut low = vec![0; place.len()];
+    let mut count = 0;
+    let mut stack = Vec::new();
+    for root in 0..place.len() {
+        if order[root] != 0 {
+            continue;
+        }
+        count += 1;
+        (order[root], low[root]) = (count, count);
+        // Node, way that led to it, next neighbor to look at.
+        let mut open = vec![(root, usize::MAX, 0)];
+        while let Some((node, came, next)) = open.last_mut() {
+            let (at, came) = (*node, *came);
+            if let Some(&(way, to)) = beside[at].get(*next) {
+                *next += 1;
+                if way == came || to == at {
+                    continue;
+                }
+                if order[to] == 0 {
+                    count += 1;
+                    (order[to], low[to]) = (count, count);
+                    stack.push(way);
+                    open.push((to, way, 0));
+                } else if order[to] < order[at] {
+                    stack.push(way);
+                    low[at] = low[at].min(order[to]);
+                }
+            } else {
+                open.pop();
+                let Some(&(before, ..)) = open.last() else {
+                    break;
+                };
+                low[before] = low[before].min(low[at]);
+                if low[at] >= order[before] {
+                    while let Some(way) = stack.pop() {
+                        block[way] = came;
+                        if way == came {
+                            break;
+                        }
+                    }
+                }
+            }
+        }
+    }
+    block
+}
+
 /// Part of the largest voltage that counts as rounding.
 const ROUNDING: f64 = 1e-9;
 
@@ -198,6 +256,12 @@ impl SwitchedNetlist {
     #[must_use]
     pub fn shorts(&self, wiring: &Wiring) -> Vec<Short> {
         let (ways, supplies) = (self.ways(wiring), self.supplies());
+        let place: Vec<usize> = supplies
+            .iter()
+            .enumerate()
+            .map(|(n, s)| s.map_or(n, |s| s.0))
+            .collect();
+        let block = blocks(&ways, &place);
         let volts = self.voltages.iter().map(|v| v.value.into_base().abs());
         let least = ROUNDING * volts.sum::<f64>();
         let mut found: Vec<(Label, Short)> = Vec::new();
@@ -206,21 +270,26 @@ impl SwitchedNetlist {
             let mut labels: Vec<Vec<Label>> = vec![Vec::new(); supplies.len()];
             let mut open = vec![(
                 from,
+                None,
                 Label {
                     needs: Vec::new(),
                     passed: vec![own],
                     drop: 0.,
                 },
             )];
-            while let Some((node, label)) = open.pop() {
-                for way in ways.iter().filter(|w| w.from == node) {
+            while let Some((node, within, label)) = open.pop() {
+                let ways = ways.iter().zip(&block);
+                for (way, &part) in ways.filter(|(w, _)| w.from == node) {
+                    if within.is_some_and(|w| w != part) {
+                        continue;
+                    }
                     let next = label.along(way);
                     let mut add = |node: usize, next: Label| {
                         let known = &mut labels[node];
                         if !known.iter().any(|l| l.covers(&next)) {
                             known.retain(|l| !next.covers(l));
                             known.push(next.clone());
-                            open.push((node, next));
+                            open.push((node, Some(part), next));
                         }
                     };
                     match supplies[way.to] {
