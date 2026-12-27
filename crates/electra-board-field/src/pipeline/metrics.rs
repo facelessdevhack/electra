@@ -2,22 +2,20 @@
 
 use std::collections::{BTreeSet, HashMap};
 
-use aequitas::systems::si::quantities::{Length, Power, ThermalConductivity};
+use aequitas::systems::si::{
+    quantities::{Dimensionless, Length},
+    units::Millimeter,
+};
 use electra_board::{
     board::{Board, NetId},
     geom::{GridSpec, Nm, Point},
     place::{Component, FootprintDef, component_clearance_violations, energy},
 };
 
-use crate::thermal::{HeatTransferCoefficient, solve_board};
+use super::density_potential;
 
 use super::config::CoOpt;
 use super::result::CoOptResult;
-
-pub(super) fn footprint_area_mm2(fp: &FootprintDef) -> f64 {
-    let (w, h) = fp.courtyard;
-    w.to_mm() * h.to_mm()
-}
 
 /// Distinct copper layers carrying tracks or vias on a board.
 #[must_use]
@@ -95,37 +93,28 @@ pub fn apply_density_equalization(
     if spec.is_empty() {
         return;
     }
-    let w_mm = cfg.place.board.0.to_mm();
-    let h_mm = cfg.place.board.1.to_mm();
-    let m_mm = cfg.place.margin.to_mm();
-    let pitch_mm = spec.pitch.to_mm().max(1e-6);
-    let k_eff = ThermalConductivity::from_base(20.0);
-    let thickness = Length::from_base(1.6e-3);
-    let h_conv = HeatTransferCoefficient::from_base(10.0);
+    // Normalize board coordinates by 1 mm through Nm's single-scale bridge.
+    // An SI round trip here shifts some half-nm edge ties by one database unit.
+    let coordinate = |x: Nm| Dimensionless::from_base(x.to_mm());
+    let width = coordinate(cfg.place.board.0);
+    let height = coordinate(cfg.place.board.1);
+    let margin = coordinate(cfg.place.margin);
+    let pitch = spec.pitch.length().max(Nm(1).length());
 
     for step in 0..24 {
-        let dfield = solve_board(
-            spec,
-            comps,
-            lib,
-            |fp| Power::from_base(footprint_area_mm2(fp)),
-            k_eff,
-            thickness,
-            h_conv,
-            150,
-        );
-        let dpeak = dfield.peak().into_base();
+        let dfield = density_potential(spec, comps, lib);
+        let dpeak = dfield.iter().map(|x| x.into_base()).fold(0.0_f64, f64::max);
         if !dpeak.is_finite() || dpeak <= 0.0 {
             break;
         }
-        let step_mm = 3.0 / (1.0 + 0.12 * step as f64);
+        let step_length = Length::from_unit::<Millimeter>(3.0 / (1.0 + 0.12 * step as f64));
         let obj = |cs: &[Component]| -> f64 {
             let e = energy(cs, lib, &cfg.place, None).total;
             let psi: f64 = cs
                 .iter()
                 .map(|c| {
                     let (ix, iy) = spec.cell_of(c.placement.pos);
-                    dfield.temp_rise[iy * spec.nx + ix].into_base() / dpeak
+                    dfield[iy * spec.nx + ix].into_base() / dpeak
                 })
                 .sum();
             e + cfg.density_weight * psi * 3.0
@@ -144,28 +133,30 @@ pub fn apply_density_equalization(
             let ix1 = (ix + 1).min(spec.nx - 1);
             let iy0 = iy.saturating_sub(1);
             let iy1 = (iy + 1).min(spec.ny - 1);
-            let gx = (dfield.temp_rise[iy * spec.nx + ix1].into_base()
-                - dfield.temp_rise[iy * spec.nx + ix0].into_base())
-                / ((ix1.saturating_sub(ix0)).max(1) as f64 * pitch_mm);
-            let gy = (dfield.temp_rise[iy1 * spec.nx + ix].into_base()
-                - dfield.temp_rise[iy0 * spec.nx + ix].into_base())
-                / ((iy1.saturating_sub(iy0)).max(1) as f64 * pitch_mm);
+            let gx = (dfield[iy * spec.nx + ix1].into_base()
+                - dfield[iy * spec.nx + ix0].into_base())
+                / ((ix1.saturating_sub(ix0)).max(1) as f64 * pitch.in_unit::<Millimeter>());
+            let gy = (dfield[iy1 * spec.nx + ix].into_base()
+                - dfield[iy0 * spec.nx + ix].into_base())
+                / ((iy1.saturating_sub(iy0)).max(1) as f64 * pitch.in_unit::<Millimeter>());
             let gmag = (gx * gx + gy * gy).sqrt();
             if gmag <= 1e-9 {
                 continue;
             }
             let (cw, ch) = prev.rot.apply_size(fp.courtyard);
-            let hw = cw.to_mm() * 0.5;
-            let hh = ch.to_mm() * 0.5;
-            let lo_x = m_mm + hw;
-            let hi_x = w_mm - m_mm - hw;
-            let lo_y = m_mm + hh;
-            let hi_y = h_mm - m_mm - hh;
-            let nx =
-                (prev.pos.x.to_mm() - (gx / gmag) * step_mm).clamp(lo_x.min(hi_x), hi_x.max(lo_x));
-            let ny =
-                (prev.pos.y.to_mm() - (gy / gmag) * step_mm).clamp(lo_y.min(hi_y), hi_y.max(lo_y));
-            comps[idx].placement.pos = Point::new(Nm::from_mm(nx), Nm::from_mm(ny));
+            let axis = |pos: Nm, size: Nm, edge: Dimensionless, gradient: f64| {
+                let half = coordinate(size) * 0.5;
+                let lo = margin + half;
+                let hi = edge - margin - half;
+                let displacement = step_length * (gradient / gmag);
+                let candidate = coordinate(pos)
+                    - Dimensionless::from_base(displacement.in_unit::<Millimeter>());
+                Nm::from_mm(candidate.clamp(lo.min(hi), hi.max(lo)).into_base())
+            };
+            comps[idx].placement.pos = Point::new(
+                axis(prev.pos.x, cw, width, gx),
+                axis(prev.pos.y, ch, height, gy),
+            );
             let cand_obj = obj(comps);
             if cand_obj < cur_obj
                 && placement_clearance_clean(comps, lib, cfg.place.courtyard_clearance)

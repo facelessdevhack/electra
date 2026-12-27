@@ -1076,18 +1076,10 @@ fn density_equalization_and_cooptimize_with_hooks() {
         ..Default::default()
     };
     let area_peak = |cs: &[Component]| -> f64 {
-        solve_board(
-            spec,
-            cs,
-            &lib,
-            |fp| Power::from_base(fp.courtyard.0.to_mm() * fp.courtyard.1.to_mm()),
-            ThermalConductivity::from_base(20.0),
-            Length::from_base(1.6e-3),
-            HeatTransferCoefficient::from_base(10.0),
-            150,
-        )
-        .peak()
-        .into_base()
+        electra_board_field::pipeline::density_potential(spec, cs, &lib)
+            .iter()
+            .map(|d| d.into_base())
+            .fold(0.0, f64::max)
     };
     let peak_before = area_peak(&clustered);
     // Include an out-of-bounds movable index to verify bounds-safe handling.
