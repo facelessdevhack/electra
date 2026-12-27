@@ -1,7 +1,7 @@
 //! Checks beyond the nominal run: shorts, stranded coils, driver margins, ratings and faults.
 use electra_circuit::transient::circuit::qualify::{
-    Campaign, Check, Device, Drift, Fault, GateDriver, Permit, Protection, Rating, Timeline,
-    Transistor, TransistorSpec, Trip, Watch, Window, Wiring,
+    Campaign, Check, Closing, Device, Drift, Fault, GateDriver, Permit, Protection, Rating,
+    Timeline, Transistor, TransistorSpec, Trip, Watch, Window, Wiring,
 };
 use electra_circuit::transient::circuit::{
     CapacitanceCurve, CircuitError, GROUND, Inductor, Level, Node, Switch, SwitchedNetlist,
@@ -1135,56 +1135,75 @@ fn a_closing_that_a_coil_waits_for_has_no_limit() {
     assert!(circuit.closings(&gates, start, drift(0.)).is_err());
 }
 
-/// Synchronous step-down leg of 48 V with a light load: the low side stops the coil at zero
-/// current, and the node then rings until the next period.
+/// Synchronous step-down legs of 48 V with a light load, each with its high side on from its
+/// own instant. The low side stops the coil at zero current, and the node then rings until the
+/// next period of 4 us.
 struct LightLoad {
     net: SwitchedNetlist,
     gates: Timeline,
-    pair: [Switch; 2],
+    legs: Vec<[Switch; 2]>,
 }
-fn light_load(dead: f64) -> LightLoad {
+fn light_load(starts: &[f64]) -> LightLoad {
     let mut net = SwitchedNetlist::new();
-    let [bus, node, out] = std::array::from_fn(|_| net.node());
+    let [bus, out] = std::array::from_fn(|_| net.node());
     net.voltage(bus, GROUND, volt(48.)).unwrap();
     net.voltage(out, GROUND, volt(12.)).unwrap();
     let part = spec(0.02, 60., 100e-12);
-    let high = net.transistor(bus, node, &part).unwrap().channel;
-    let low = net.transistor(node, GROUND, &part).unwrap().channel;
-    net.inductor(node, out, henry(2.2e-6)).unwrap();
-    let windows = [
-        window(high, 0., 150.),
-        window(low, 150. + dead, 150. + dead + 430.),
-    ];
+    let mut windows = Vec::new();
+    let mut legs = Vec::new();
+    for &start in starts {
+        let node = net.node();
+        let high = net.transistor(bus, node, &part).unwrap().channel;
+        let low = net.transistor(node, GROUND, &part).unwrap().channel;
+        net.inductor(node, out, henry(2.2e-6)).unwrap();
+        windows.push(window(high, start, start + 150.));
+        windows.push(window(low, start + 162., start + 592.));
+        legs.push([high, low]);
+    }
     let gates = Timeline::periodic(&windows, ns(4000.), 1).unwrap();
-    let pair = [high, low];
-    LightLoad { net, gates, pair }
+    LightLoad { net, gates, legs }
 }
-
-#[test]
-fn a_ring_drifts_with_its_age_and_a_dead_time_does_not() {
-    let leg = light_load(12.);
-    let circuit = leg.net.prepare::<2>().unwrap();
+/// Closings of the high and the low side of each leg in the steady state, for an error of 3 ns of
+/// the driver and of a tenth of the inductance.
+fn light_load_closings<const STATES: usize>(starts: &[f64]) -> Vec<[Closing; 2]> {
+    let LightLoad { net, gates, legs } = light_load(starts);
+    let circuit = net.prepare::<STATES>().unwrap();
     let mut state = circuit.rest();
     for _ in 0..40 {
-        for (closed, duration) in leg.gates.steps() {
+        for (closed, duration) in gates.steps() {
             let pattern = circuit.gates(&closed);
             state = circuit.advance(&pattern, state, duration).unwrap();
         }
     }
-    // An error of 3 ns of the driver, and of a tenth of the inductance.
     let drift = Drift {
         edge: ns(3.),
         ring: 0.05,
     };
-    let list = circuit.closings(&leg.gates, state, drift).unwrap();
-    let of = |switch| list.iter().find(|c| c.switch == switch).unwrap();
-    let [high, low] = leg.pair.map(of);
-    // The low side has waited for 12 ns and closes on its own body diode.
-    assert!((low.span.into_base() - 3.6e-9).abs() < 1e-15);
-    assert!(low.range[1].into_base() < 2.);
-    // The high side meets a ring of 3.4 us that can be anywhere in its period.
-    assert!((high.span.into_base() - (3. + 0.05 * 3408.) * 1e-9).abs() < 1e-15);
-    assert!(high.change().into_base() > 5., "{high:?}");
+    let list = circuit.closings(&gates, state, drift).unwrap();
+    let of = |switch| *list.iter().find(|c| c.switch == switch).unwrap();
+    legs.iter().map(|pair| pair.map(of)).collect()
+}
+
+#[test]
+fn a_ring_drifts_with_its_age_and_a_dead_time_does_not() {
+    // Neither the place of the leg within the period nor the edges of another leg change the age
+    // of a ring.
+    let mut legs = Vec::new();
+    for start in [0., 1., 5., 100., 1000., 3900.] {
+        legs.extend(light_load_closings::<2>(&[start]));
+    }
+    for second in [15., 2000., 3985.] {
+        legs.extend(light_load_closings::<4>(&[0., second]));
+    }
+    for [high, low] in legs {
+        // The low side has waited for 12 ns and closes on its own body diode.
+        assert!((low.span.into_base() - 3.6e-9).abs() < 1e-14, "{low:?}");
+        assert!(low.range[1].into_base() < 2.);
+        // The high side meets a ring of 3.4 us that can be anywhere in its period.
+        let span = (3. + 0.05 * 3408.) * 1e-9;
+        assert!((high.span.into_base() - span).abs() < 1e-14, "{high:?}");
+        assert!(high.change().into_base() > 5., "{high:?}");
+    }
 }
 
 #[test]
@@ -1230,4 +1249,20 @@ fn a_closing_at_the_start_of_a_run_and_a_foreign_switch() {
         circuit.closings(&gates, start, drift(5.)),
         Err(CircuitError::Connection)
     );
+}
+
+#[test]
+fn a_coil_without_a_path_from_the_start_has_no_limit_either() {
+    let mut net = SwitchedNetlist::new();
+    let [top, node] = std::array::from_fn(|_| net.node());
+    net.voltage(top, GROUND, volt(10.)).unwrap();
+    let coil = net.inductor(top, node, henry(1e-6)).unwrap();
+    let switch = net.switch(node, GROUND, ohm(0.1)).unwrap();
+    let gates = Timeline::new(&[window(switch, 0., 50.)]).unwrap();
+    let circuit = net.prepare::<1>().unwrap();
+    let mut start = circuit.rest();
+    circuit.set_current(&mut start, coil, amp(1.)).unwrap();
+    let list = circuit.closings(&gates, start, drift(5.)).unwrap();
+    assert_eq!(list.len(), 1);
+    assert_eq!(list[0].change().into_base(), f64::INFINITY);
 }

@@ -1,7 +1,10 @@
 //! Voltage against which each switch closes, and how much it moves around that instant.
 use super::{
-    super::{CircuitError, Conduction, Node, Run, Switch, SwitchedCircuit, phase::Row},
-    Timeline,
+    super::{
+        CircuitError, Conduction, GROUND, Node, Run, Switch, SwitchedCircuit, netlist::Groups,
+        phase::Row,
+    },
+    Timeline, Wiring,
     stress::{Piece, follow},
 };
 use crate::{
@@ -18,7 +21,7 @@ pub struct Drift {
     /// Error of the driver.
     pub edge: Time,
     /// Relative error of the period of a ring, which is half of that of its inductance or
-    /// capacitance. It counts from the last edge of the pattern before the closing.
+    /// capacitance. It counts from the last edge of a switch at the same node before the closing.
     pub ring: f64,
 }
 
@@ -47,6 +50,9 @@ impl Closing {
     #[must_use]
     pub fn change(&self) -> ElectricPotential {
         let [low, high] = self.range;
+        if high.into_base().is_infinite() {
+            return high;
+        }
         (self.voltage - low).max(high - self.voltage)
     }
 }
@@ -182,16 +188,31 @@ impl<const STATES: usize> SwitchedCircuit<STATES> {
         let mut edges: Vec<Edge> = Vec::new();
         let (mut now, mut at) = (0., Time::default());
         // What is on before time zero does not close there.
-        let first = (gates.closed(at), at);
+        let first = gates.closed(at);
+        // Instant of the last edge and the time from the one before. The start of a period is no
+        // edge by itself, and edges within rounding are one instant.
+        let nets = self.nets();
+        let (mut last, mut since) = (vec![0.; count], vec![0.; count]);
+        let near = 1e-9 * gates.end().into_base();
         for (turn, n) in walk() {
             if n == 0 {
                 at = Time::default();
             }
-            let (before, since) = match n {
+            let before = match n {
                 0 if turn == 0 => &first,
-                0 => &steps[steps.len() - 1],
-                _ => &steps[n - 1],
+                0 => &steps[steps.len() - 1].0,
+                _ => &steps[n - 1].0,
             };
+            let changed: Vec<usize> = (0..count)
+                .filter(|&k| before.contains(&Switch(k)) != steps[n].0.contains(&Switch(k)))
+                .collect();
+            for k in 0..count {
+                let beside = |j: &usize| *j == k || (nets[k].is_some() && nets[*j] == nets[k]);
+                if changed.iter().any(beside) && now - last[k] > near {
+                    since[k] = now - last[k];
+                    last[k] = now;
+                }
+            }
             let new = |s: &&Switch| !before.contains(s);
             // Of a periodic pattern the last period counts.
             for &switch in steps[n].0.iter().filter(new).filter(|_| turn + 1 == turns) {
@@ -199,7 +220,7 @@ impl<const STATES: usize> SwitchedCircuit<STATES> {
                     switch,
                     at,
                     now,
-                    span: fixed + share * since.into_base(),
+                    span: fixed + share * since[switch.0],
                     seen: None,
                 });
             }
@@ -251,6 +272,41 @@ impl<const STATES: usize> SwitchedCircuit<STATES> {
             }
         }
         Ok(closings)
+    }
+
+    /// Net of each switch: the nodes that switches, diodes and wires join without a coil and
+    /// without passing a supply. `None` between two supplies.
+    fn nets(&self) -> Vec<Option<usize>> {
+        let (net, wiring) = (&self.parts, Wiring::default());
+        let least = wiring.resistance.into_base().recip();
+        let mut wires = Groups::new(net.nodes + 1);
+        for part in net
+            .resistors
+            .iter()
+            .filter(|r| r.value.into_base() >= least)
+        {
+            wires.join(part.ends);
+        }
+        for part in net
+            .inductors
+            .iter()
+            .filter(|l| l.value <= wiring.inductance)
+        {
+            wires.join(part.ends);
+        }
+        let sources = net.voltages.iter().flat_map(|v| v.ends);
+        let held: Vec<usize> = sources.chain([GROUND.0]).map(|n| wires.of(n)).collect();
+        let mut free = |n: usize| Some(wires.of(n)).filter(|n| !held.contains(n));
+        let switches: Vec<_> = net.switches.iter().map(|s| s.ends.map(&mut free)).collect();
+        let diodes: Vec<_> = net.diodes.iter().map(|d| d.ends.map(&mut free)).collect();
+        let mut joined = Groups::new(net.nodes + 1);
+        for ends in switches.iter().chain(&diodes) {
+            if let [Some(a), Some(b)] = *ends {
+                joined.join([a, b]);
+            }
+        }
+        let of = |[a, b]: &[Option<usize>; 2]| a.or(*b).map(|n| joined.of(n));
+        switches.iter().map(of).collect()
     }
 
     /// The closing of an edge at the start of step `first`, from what was seen before it and a
