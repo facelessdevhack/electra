@@ -31,15 +31,9 @@ pub fn solve_poisson(
     let th = thickness.into_base();
     let hc = h_conv.into_base();
 
-    let mut t = vec![0.0_f64; nx * ny];
+    let mut temp_rise = vec![TemperatureDifference::from_base(0.0); nx * ny];
     if !(k.is_finite() && k > 0.0) {
-        return ThermalField {
-            spec,
-            temp_rise: t
-                .into_iter()
-                .map(TemperatureDifference::from_base)
-                .collect(),
-        };
+        return ThermalField { spec, temp_rise };
     }
 
     let beta = if th.is_finite() && th > 0.0 && hc.is_finite() && hc >= 0.0 {
@@ -54,18 +48,37 @@ pub fn solve_poisson(
                 for ix in 1..(nx - 1) {
                     let i = iy * nx + ix;
                     let f_i = volumetric_source.get(i).map_or(0.0, |q| q.into_base() / k);
-                    t[i] = (t[i - 1] + t[i + 1] + t[i - nx] + t[i + nx] + h2 * f_i) / denom;
+                    let sum = temp_rise[i - 1].into_base()
+                        + temp_rise[i + 1].into_base()
+                        + temp_rise[i - nx].into_base()
+                        + temp_rise[i + nx].into_base()
+                        + h2 * f_i;
+                    temp_rise[i] = TemperatureDifference::from_base(sum / denom);
                 }
             }
         }
     }
-    ThermalField {
+    ThermalField { spec, temp_rise }
+}
+
+/// Solve `-∇²T + βT = q / k_eff` using a Proteus-validated [`proteus::ThermalConductivity`].
+#[must_use]
+pub fn solve_poisson_with_material(
+    spec: GridSpec,
+    volumetric_source: &[VolumetricPowerDensity],
+    k_eff: proteus::ThermalConductivity<f64>,
+    thickness: Length,
+    h_conv: HeatTransferCoefficient,
+    iters: usize,
+) -> ThermalField {
+    solve_poisson(
         spec,
-        temp_rise: t
-            .into_iter()
-            .map(TemperatureDifference::from_base)
-            .collect(),
-    }
+        volumetric_source,
+        k_eff.into_quantity(),
+        thickness,
+        h_conv,
+        iters,
+    )
 }
 
 /// Build the volumetric heat-generation field `q` (`W/m³`) from placed components, spreading each
@@ -78,14 +91,11 @@ pub fn power_source(
     watts: impl Fn(&FootprintDef) -> Power,
     thickness: Length,
 ) -> Vec<VolumetricPowerDensity> {
-    let mut q = vec![0.0_f64; spec.nx * spec.ny];
+    let mut q = vec![VolumetricPowerDensity::from_base(0.0); spec.nx * spec.ny];
     let cell_area = spec.pitch.length().into_base().powi(2);
     let vol = cell_area * thickness.into_base();
     if !(vol.is_finite() && vol > 0.0) {
-        return q
-            .into_iter()
-            .map(VolumetricPowerDensity::from_base)
-            .collect();
+        return q;
     }
 
     for c in comps {
@@ -106,15 +116,13 @@ pub fn power_source(
             continue;
         }
         let p_per_cell = p / cells.len() as f64;
-        let q_cell = p_per_cell / vol;
+        let q_cell = VolumetricPowerDensity::from_base(p_per_cell / vol);
         for (ix, iy) in cells {
             q[iy * spec.nx + ix] += q_cell;
         }
     }
 
-    q.into_iter()
-        .map(VolumetricPowerDensity::from_base)
-        .collect()
+    q
 }
 
 /// Convenience: solve the board's steady-state temperature-rise field from placed components.
@@ -132,6 +140,32 @@ pub fn solve_board(
 ) -> ThermalField {
     let q = power_source(spec, comps, lib, watts, thickness);
     solve_poisson(spec, &q, k_eff, thickness, h_conv, iters)
+}
+
+/// Convenience: solve the board's steady-state temperature-rise field using a Proteus-validated
+/// [`proteus::ThermalConductivity`].
+#[allow(clippy::too_many_arguments)]
+#[must_use]
+pub fn solve_board_with_material(
+    spec: GridSpec,
+    comps: &[Component],
+    lib: &[FootprintDef],
+    watts: impl Fn(&FootprintDef) -> Power,
+    k_eff: proteus::ThermalConductivity<f64>,
+    thickness: Length,
+    h_conv: HeatTransferCoefficient,
+    iters: usize,
+) -> ThermalField {
+    solve_board(
+        spec,
+        comps,
+        lib,
+        watts,
+        k_eff.into_quantity(),
+        thickness,
+        h_conv,
+        iters,
+    )
 }
 
 /// Electro-thermal solve: device dissipation plus track Joule heating in one temperature field.

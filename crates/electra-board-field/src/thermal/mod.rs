@@ -62,10 +62,22 @@ impl ThermalField {
     }
 }
 
-pub use electrothermal::{power_source, solve_board, solve_electrothermal, solve_poisson};
+/// Compute thermal diffusivity `α = k / (ρ c_p)` via Proteus's validated
+/// [`proteus::ThermophysicalProperties`].
+#[must_use]
+pub fn board_thermal_diffusivity(
+    props: &proteus::ThermophysicalProperties<f64>,
+) -> aequitas::systems::si::quantities::ThermalDiffusivity {
+    props.thermal_diffusivity()
+}
+
+pub use electrothermal::{
+    power_source, solve_board, solve_board_with_material, solve_electrothermal, solve_poisson,
+    solve_poisson_with_material,
+};
 pub use ir_drop::{IrDrop, ir_drop};
 pub use joule_source::joule_source;
 pub use transient::{
     junction_temperature, temperature_derated_resistance, thermal_time_constant, transient_rise,
 };
-pub use via_conductance::thermal_via_conductance;
+pub use via_conductance::{thermal_via_conductance, thermal_via_conductance_with_material};

@@ -114,7 +114,8 @@ pub fn plane_resonance(a: Length, b: Length, er: Dimensionless, m: u32, n: u32) 
 /// PDN impedance magnitude `|Z(f)|` of a parallel capacitor bank at frequency `freq`.
 ///
 /// Each entry in `caps` is `(capacitance, esr, esl)` and is modelled as series
-/// `ESR + j(ω·ESL − 1/(ω·C))`. Returns `+∞` for an empty bank or non-positive frequency.
+/// `ESR + j(ω·ESL − 1/(ω·C))`, delegated to [`electra_ac::pdn::parallel_impedance_of`].
+/// Returns `+∞` for an empty bank, non-positive frequency, or open/out-of-range result.
 #[must_use]
 pub fn pdn_impedance_at_freq(
     caps: &[(Capacitance, ElectricalImpedance, Inductance)],
@@ -124,28 +125,21 @@ pub fn pdn_impedance_at_freq(
     if caps.is_empty() || !(f_hz.is_finite() && f_hz > 0.) {
         return ElectricalImpedance::from_base(f64::INFINITY);
     }
-    let omega = TAU * f_hz;
-    let mut y_re = 0.0f64;
-    let mut y_im = 0.0f64;
-    for &(cap, esr_q, esl_q) in caps {
-        let c = cap.into_base();
-        let esr = esr_q.into_base();
-        let esl = esl_q.into_base();
-        if !(c.is_finite() && c > 0. && esr.is_finite() && esl.is_finite()) {
-            continue;
+    let branches = caps
+        .iter()
+        .filter_map(|&(c, esr, esl)| electra_ac::pdn::SeriesCapacitor::new(c, esr, esl).ok());
+    match electra_ac::pdn::parallel_impedance_of(branches, freq) {
+        Ok(electra_ac::PortImpedance::Finite(z)) => {
+            let v = z.into_base();
+            let mag = v.re.hypot(v.im);
+            if mag.is_finite() {
+                ElectricalImpedance::from_base(mag)
+            } else {
+                ElectricalImpedance::from_base(f64::INFINITY)
+            }
         }
-        let x = omega * esl - 1.0 / (omega * c);
-        let z_mag2 = esr * esr + x * x;
-        if !(z_mag2.is_finite() && z_mag2 > 0.) {
-            continue;
+        Ok(electra_ac::PortImpedance::Open) | Err(_) => {
+            ElectricalImpedance::from_base(f64::INFINITY)
         }
-        y_re += esr / z_mag2;
-        y_im += -x / z_mag2;
-    }
-    let y_mag = y_re.hypot(y_im);
-    if !(y_mag.is_finite() && y_mag > 0.) {
-        ElectricalImpedance::from_base(f64::INFINITY)
-    } else {
-        ElectricalImpedance::from_base(1.0 / y_mag)
     }
 }

@@ -36,15 +36,16 @@ use electra_board_field::{
     pipeline::{
         CoOpt, CoOptHooks, CoOptResult, apply_density_equalization, cooptimize,
         cooptimize_min_area, cooptimize_min_area_with, cooptimize_min_layers,
-        cooptimize_min_layers_with, cooptimize_with, grid_occupancy_shorts, layers_used,
-        role_footprint_dissipation,
+        cooptimize_min_layers_with, cooptimize_with, cooptimize_with_audit, grid_occupancy_shorts,
+        layers_used, role_footprint_dissipation,
     },
     rail::ThermalResistance,
     si_emi,
     thermal::{
-        HeatTransferCoefficient, ir_drop, junction_temperature, solve_board, solve_electrothermal,
-        solve_poisson, temperature_derated_resistance, thermal_time_constant,
-        thermal_via_conductance, transient_rise,
+        HeatTransferCoefficient, board_thermal_diffusivity, ir_drop, junction_temperature,
+        solve_board, solve_board_with_material, solve_electrothermal, solve_poisson,
+        solve_poisson_with_material, temperature_derated_resistance, thermal_time_constant,
+        thermal_via_conductance, thermal_via_conductance_with_material, transient_rise,
     },
     validate::{
         Check, PhysicsReport, check_transmission_line_lengths, core_checks, group_skew,
@@ -1203,4 +1204,146 @@ fn density_equalization_and_cooptimize_with_hooks() {
     .expect("size options non-empty");
     assert!(min_a.report.reference_plane_absence_violations > 0);
     assert!(min_a.report.risk_score >= 42.5);
+}
+
+#[test]
+fn proteus_material_thermal_wrappers_and_stateful_domain_audit() {
+    use std::cell::Cell;
+
+    let spec = GridSpec::cover(Nm::from_mm(20.0), Nm::from_mm(20.0), Nm::from_mm(1.0), 2).unwrap();
+    let k_cu_mat =
+        proteus::ThermalConductivity::new(ThermalConductivity::from_base(400.0)).unwrap();
+    let k_eff_mat =
+        proteus::ThermalConductivity::new(ThermalConductivity::from_base(20.0)).unwrap();
+
+    // 1. thermal_via_conductance_with_material matches raw ThermalConductivity
+    let g_raw = thermal_via_conductance(
+        4,
+        Length::from_base(0.3e-3),
+        Length::from_base(25e-6),
+        Length::from_base(1.6e-3),
+        ThermalConductivity::from_base(400.0),
+    );
+    let g_mat = thermal_via_conductance_with_material(
+        4,
+        Length::from_base(0.3e-3),
+        Length::from_base(25e-6),
+        Length::from_base(1.6e-3),
+        k_cu_mat,
+    );
+    assert_eq!(g_raw, g_mat);
+
+    // 2. board_thermal_diffusivity delegates to proteus ThermophysicalProperties
+    let props = proteus::ThermophysicalProperties::try_from_quantities(
+        aequitas::systems::si::quantities::MassDensity::from_base(8960.0),
+        aequitas::systems::si::quantities::SpecificHeatCapacity::from_base(385.0),
+        ThermalConductivity::from_base(400.0),
+    )
+    .unwrap();
+    let alpha = board_thermal_diffusivity(&props);
+    assert!((alpha.into_base() - 400.0 / (8960.0 * 385.0)).abs() < 1e-12);
+
+    // 3. solve_poisson_with_material and solve_board_with_material match raw solvers
+    let mut q_src = vec![VolumetricPowerDensity::default(); spec.nx * spec.ny];
+    q_src[(spec.ny / 2) * spec.nx + (spec.nx / 2)] = VolumetricPowerDensity::from_base(1.0e6);
+    let p_raw = solve_poisson(
+        spec,
+        &q_src,
+        ThermalConductivity::from_base(20.0),
+        Length::from_base(1.6e-3),
+        HeatTransferCoefficient::from_base(10.0),
+        200,
+    );
+    let p_mat = solve_poisson_with_material(
+        spec,
+        &q_src,
+        k_eff_mat,
+        Length::from_base(1.6e-3),
+        HeatTransferCoefficient::from_base(10.0),
+        200,
+    );
+    assert_eq!(p_raw, p_mat);
+
+    let lib = vec![FootprintDef::new(
+        "U",
+        (Nm::from_mm(2.0), Nm::from_mm(2.0)),
+        Role::ActiveIc,
+        vec![PadDef {
+            offset: Point::new(Nm(0), Nm(0)),
+            size: (Nm::from_mm(0.6), Nm::from_mm(0.6)),
+            layers: vec![LayerId(0)],
+            power_pin: false,
+        }],
+    )];
+    let mut tmpl = Board::new(spec);
+    let n0 = tmpl.add_net("SIG", NetClassKind::Signal);
+    let comps = vec![Component {
+        fp: 0,
+        nets: vec![Some(n0)],
+        refdes: "U1".into(),
+        placement: Placement {
+            pos: Point::new(Nm::from_mm(10.0), Nm::from_mm(10.0)),
+            rot: Rot::R0,
+        },
+        ..Default::default()
+    }];
+    let b_raw = solve_board(
+        spec,
+        &comps,
+        &lib,
+        role_footprint_dissipation,
+        ThermalConductivity::from_base(20.0),
+        Length::from_base(1.6e-3),
+        HeatTransferCoefficient::from_base(10.0),
+        100,
+    );
+    let b_mat = solve_board_with_material(
+        spec,
+        &comps,
+        &lib,
+        role_footprint_dissipation,
+        k_eff_mat,
+        Length::from_base(1.6e-3),
+        HeatTransferCoefficient::from_base(10.0),
+        100,
+    );
+    assert_eq!(b_raw, b_mat);
+
+    // 4. Stateful closure DomainAudit via cooptimize_with_audit
+    let calls = Cell::new(0usize);
+    let bonus = 17.25_f64;
+    let cfg = CoOpt {
+        rounds: 1,
+        patience: 1,
+        place: PlaceConfig {
+            board: (Nm::from_mm(20.0), Nm::from_mm(20.0)),
+            margin: Nm::from_mm(1.0),
+            courtyard_clearance: Nm::from_mm(0.5),
+            ..Default::default()
+        },
+        anneal: AnnealParams {
+            steps: 100,
+            ..Default::default()
+        },
+        ..Default::default()
+    };
+    let audit = |_board: &Board<GridSpec>,
+                 _comps: &[Component],
+                 _lib: &[FootprintDef],
+                 _rules: &DesignRules,
+                 report: &mut FaultReport| {
+        calls.set(calls.get() + 1);
+        report.risk_score += bonus;
+    };
+    let result = cooptimize_with_audit(
+        &tmpl,
+        comps,
+        &lib,
+        &DesignRules::holohv(),
+        &cfg,
+        &AuditPolicy::default(),
+        &audit,
+    );
+    assert!(calls.get() >= 1);
+    assert!(result.report.risk_score >= bonus - 1e-6);
 }

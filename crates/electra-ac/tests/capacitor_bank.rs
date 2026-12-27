@@ -128,3 +128,28 @@ fn validation_and_dynamic_range_preserve_ideal_short_precedence() {
         assert_eq!(finite(CapacitorBank::new(&parts), f), Complex64::default());
     }
 }
+
+#[test]
+fn parallel_impedance_of_matches_capacitor_bank_at() {
+    let f = Frequency::from_base(10.0e6);
+    let parts = [
+        branch(100e-9, 0.05, 0.5e-9).unwrap(),
+        branch(10e-6, 0.02, 1.2e-9).unwrap(),
+        branch(10e-9, 0.1, 0.3e-9).unwrap(),
+    ];
+    let expected = CapacitorBank::new(&parts).at(f).unwrap();
+    let got = electra_ac::pdn::parallel_impedance_of(parts, f).unwrap();
+    match (got, expected) {
+        (PortImpedance::Finite(a), PortImpedance::Finite(b)) => assert_eq!(a, b),
+        (PortImpedance::Open, PortImpedance::Open) => {}
+        _ => panic!("mismatched PortImpedance variants"),
+    }
+    assert!(matches!(
+        electra_ac::pdn::parallel_impedance_of(core::iter::empty::<SeriesCapacitor>(), f).unwrap(),
+        PortImpedance::Open
+    ));
+    assert_eq!(
+        electra_ac::pdn::parallel_impedance_of(parts, Frequency::from_base(-1.0)).unwrap_err(),
+        BankError::Frequency
+    );
+}

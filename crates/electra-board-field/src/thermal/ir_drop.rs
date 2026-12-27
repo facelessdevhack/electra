@@ -2,10 +2,11 @@
 
 use std::collections::HashMap;
 
-use aequitas::systems::si::quantities::{ElectricCurrent, ElectricPotential};
+use aequitas::systems::si::quantities::{ElectricConductance, ElectricCurrent, ElectricPotential};
 use electra_ac::conductor::Resistivity;
 use electra_board::board::{Board, NetId};
 use electra_board::geom::{GridSpec, Point};
+use electra_network::{RelaxationRow, sweep};
 
 use crate::ampacity::track_resistance;
 
@@ -42,7 +43,7 @@ pub fn ir_drop(
         *n.entry(k).or_insert(len)
     };
 
-    let mut edges: Vec<(usize, usize, f64)> = Vec::new();
+    let mut edges: Vec<(usize, usize, ElectricConductance)> = Vec::new();
     let mut degree: HashMap<usize, u32> = HashMap::new();
     for t in &board.tracks {
         if t.net != net {
@@ -56,7 +57,7 @@ pub fn ir_drop(
         if !(r.is_finite() && r > 0.0) {
             continue;
         }
-        let g = r.recip();
+        let g = ElectricConductance::from_base(r.recip());
         let a = idx(key(t.start), &mut nodes);
         let b = idx(key(t.end), &mut nodes);
         edges.push((a, b, g));
@@ -73,16 +74,16 @@ pub fn ir_drop(
         .filter(|&i| i != supply_node && degree.get(&i).copied().unwrap_or(0) <= 1)
         .collect();
     let per_leaf = if leaves.is_empty() {
-        0.0
+        ElectricCurrent::default()
     } else {
-        load_current.into_base() / leaves.len() as f64
+        ElectricCurrent::from_base(load_current.into_base() / leaves.len() as f64)
     };
-    let mut inj = vec![0.0_f64; n];
+    let mut inj = vec![ElectricCurrent::default(); n];
     for &l in &leaves {
         inj[l] = -per_leaf;
     }
 
-    let mut gsum = vec![0.0_f64; n];
+    let mut gsum = vec![ElectricConductance::default(); n];
     for &(a, b, g) in &edges {
         gsum[a] += g;
         gsum[b] += g;
@@ -97,7 +98,7 @@ pub fn ir_drop(
     }
     let adjacency_len = adj_offsets[n];
     let mut adj_neighbours = vec![0usize; adjacency_len];
-    let mut adj_weights = vec![0.0_f64; adjacency_len];
+    let mut adj_weights = vec![ElectricConductance::default(); adjacency_len];
     let mut cursor = adj_offsets[..n].to_vec();
     for &(a, b, g) in &edges {
         adj_neighbours[cursor[a]] = b;
@@ -108,21 +109,29 @@ pub fn ir_drop(
         cursor[b] += 1;
     }
 
-    let mut v = vec![0.0_f64; n];
+    let mut v = vec![ElectricPotential::default(); n];
     for _ in 0..iters {
-        for i in 0..n {
-            if i == supply_node || gsum[i] <= 0.0 {
-                continue;
-            }
-            let mut sum = inj[i];
-            for edge in adj_offsets[i]..adj_offsets[i + 1] {
-                sum += adj_weights[edge] * v[adj_neighbours[edge]];
-            }
-            v[i] = sum / gsum[i];
-        }
+        let rows = (0..n)
+            .filter(|&i| i != supply_node && gsum[i].into_base() > 0.0)
+            .map(|i| {
+                let range = adj_offsets[i]..adj_offsets[i + 1];
+                RelaxationRow {
+                    node: i,
+                    diagonal: gsum[i],
+                    source: inj[i],
+                    neighbours: adj_neighbours[range.clone()]
+                        .iter()
+                        .copied()
+                        .zip(adj_weights[range].iter().copied()),
+                }
+            });
+        sweep(&mut v, rows);
     }
 
-    let max_drop_v = v.iter().copied().fold(0.0_f64, |m, x| m.max(-x));
+    let max_drop_v = v
+        .iter()
+        .map(|potential| -potential.into_base())
+        .fold(0.0_f64, f64::max);
     Some(IrDrop {
         net,
         max_drop: ElectricPotential::from_base(max_drop_v),

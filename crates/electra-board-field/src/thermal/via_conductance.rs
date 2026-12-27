@@ -38,3 +38,16 @@ pub fn thermal_via_conductance(
     let g_one = k * area / t;
     ThermalConductance::from_base(g_one * n as f64)
 }
+
+/// Thermal conductance of `n` parallel copper-plated thermal vias using a Proteus-validated
+/// [`proteus::ThermalConductivity`].
+#[must_use]
+pub fn thermal_via_conductance_with_material(
+    n: usize,
+    drill: Length,
+    plating: Length,
+    board_thickness: Length,
+    k_cu: proteus::ThermalConductivity<f64>,
+) -> ThermalConductance {
+    thermal_via_conductance(n, drill, plating, board_thickness, k_cu.into_quantity())
+}

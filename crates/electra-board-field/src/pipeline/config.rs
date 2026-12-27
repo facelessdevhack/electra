@@ -49,6 +49,70 @@ pub struct CoOpt {
 pub type DomainAuditHook =
     fn(&Board<GridSpec>, &[Component], &[FootprintDef], &DesignRules, &mut FaultReport);
 
+/// Static-dispatch domain audit overlay injected into
+/// [`crate::pipeline::cooptimize_with_audit`] and its layer/area search wrappers.
+pub trait DomainAudit {
+    /// Overlay domain-specific violation hotspots and `risk_score` terms onto `report`.
+    fn overlay(
+        &self,
+        board: &Board<GridSpec>,
+        comps: &[Component],
+        lib: &[FootprintDef],
+        rules: &DesignRules,
+        report: &mut FaultReport,
+    );
+}
+
+/// Zero-sized no-op [`DomainAudit`] implementation.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct NoDomainAudit;
+
+impl DomainAudit for NoDomainAudit {
+    #[inline]
+    fn overlay(
+        &self,
+        _board: &Board<GridSpec>,
+        _comps: &[Component],
+        _lib: &[FootprintDef],
+        _rules: &DesignRules,
+        _report: &mut FaultReport,
+    ) {
+    }
+}
+
+impl<F> DomainAudit for F
+where
+    F: Fn(&Board<GridSpec>, &[Component], &[FootprintDef], &DesignRules, &mut FaultReport),
+{
+    #[inline]
+    fn overlay(
+        &self,
+        board: &Board<GridSpec>,
+        comps: &[Component],
+        lib: &[FootprintDef],
+        rules: &DesignRules,
+        report: &mut FaultReport,
+    ) {
+        self(board, comps, lib, rules, report);
+    }
+}
+
+impl DomainAudit for Option<DomainAuditHook> {
+    #[inline]
+    fn overlay(
+        &self,
+        board: &Board<GridSpec>,
+        comps: &[Component],
+        lib: &[FootprintDef],
+        rules: &DesignRules,
+        report: &mut FaultReport,
+    ) {
+        if let Some(hook) = self {
+            hook(board, comps, lib, rules, report);
+        }
+    }
+}
+
 /// Caller-supplied policy and domain-audit overlay hooks for
 /// [`crate::pipeline::cooptimize_with`] and its layer/area search wrappers.
 #[derive(Debug, Clone, Default)]

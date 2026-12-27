@@ -64,6 +64,15 @@ fn check(frequency: Frequency) -> Result<(), BankError> {
     Ok(())
 }
 
+/// Impedance of parallel prevalidated branches supplied by any iterator, in constant auxiliary
+/// storage.
+pub fn parallel_impedance_of<B: CapacitorBranch>(
+    branches: impl IntoIterator<Item = B>,
+    frequency: Frequency,
+) -> Result<PortImpedance, BankError> {
+    parallel_impedance(branches.into_iter().map(Ok), frequency)
+}
+
 /// Impedance of parallel series branches in constant auxiliary storage.
 pub(crate) fn parallel_impedance(
     branches: impl Iterator<Item = Result<impl CapacitorBranch, BankError>>,
