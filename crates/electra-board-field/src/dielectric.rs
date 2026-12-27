@@ -67,6 +67,12 @@ pub fn ipc2221_min_spacing(voltage: ElectricPotential) -> Length {
 
 /// Air breakdown for the product of absolute pressure and gap length.
 /// Returns positive infinity below the discharge-sustaining limit.
+///
+/// ```compile_fail,E0308
+/// use aequitas::systems::si::quantities::Pressure;
+/// use electra_board_field::dielectric::paschen_breakdown;
+/// let _ = paschen_breakdown(Pressure::from_base(101325.));
+/// ```
 #[must_use]
 pub fn paschen_breakdown(pd: PressureDistance) -> ElectricPotential {
     let pd_torr_cm = (pd / torr_cm()).into_base();

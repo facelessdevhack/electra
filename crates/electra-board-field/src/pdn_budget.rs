@@ -70,6 +70,13 @@ pub fn anti_resonance_frequency(l_bulk: Inductance, c_local: Capacitance) -> Fre
 /// and fixed mounting inductance `fixed_esl`.
 ///
 /// Returns zero if `fixed_esl` alone exceeds the inductance budget, and `+∞` for degenerate inputs.
+///
+/// ```compile_fail,E0308
+/// use aequitas::systems::si::quantities::{Inductance, Frequency, Capacitance};
+/// use electra_board_field::pdn_budget::max_decoupling_distance;
+/// let l = Inductance::from_base(1e-9);
+/// let _ = max_decoupling_distance(Capacitance::from_base(1e-7), Frequency::from_base(1e7), l, l);
+/// ```
 #[must_use]
 pub fn max_decoupling_distance(
     capacitance: Capacitance,

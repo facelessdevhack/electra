@@ -101,7 +101,19 @@ pub fn power_source(
         .collect()
 }
 
-/// Convenience: solve the board's steady-state temperature-rise field from placed components.
+/// Solve temperature rise using actual dissipation. Area and normalized placement
+/// weights cannot be supplied to the power callback.
+///
+/// ```compile_fail,E0308
+/// use aequitas::systems::si::quantities::{Area,Length, ThermalConductivity};
+/// use electra_board::geom::GridSpec;
+/// use electra_board_field::thermal::{solve_board,HeatTransferCoefficient};
+/// fn invalid(spec:GridSpec) {
+///     let _ = solve_board(spec, &[], &[], |_| Area::from_base(16e-6),
+///         ThermalConductivity::from_base(20.),Length::from_base(0.0016),
+///         HeatTransferCoefficient::from_base(10.),150);
+/// }
+/// ```
 #[allow(clippy::too_many_arguments)]
 #[must_use]
 pub fn solve_board(

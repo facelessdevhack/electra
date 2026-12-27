@@ -385,3 +385,18 @@ pub fn commutation_loops(comps: &[Component], lib: &[FootprintDef]) -> Vec<Commu
     }
     loops
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn shoelace_keeps_translated_half_square_nanometre() {
+        let p = |x: i64, y: i64| Point::new(Nm(1_000_000_000 + x), Nm(2_000_000_000 + y));
+        let mut triangle = [p(0, 0), p(1, 0), p(0, 1)];
+        let area: Area = polygon_area(&triangle);
+        assert_eq!(area.into_base(), 5e-19);
+        triangle.reverse();
+        assert_eq!(polygon_area(&triangle), area);
+        assert_eq!(polygon_area(&triangle[..2]), Area::default());
+    }
+}

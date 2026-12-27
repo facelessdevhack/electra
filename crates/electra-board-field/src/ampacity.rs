@@ -176,6 +176,13 @@ pub fn foil_ac_resistance_factor(
 ///
 /// Supply activation energy with e.g. `Energy::from_unit::<ElectronVolt>(0.9)`.
 /// Returns positive infinity for non-positive current densities or temperatures.
+///
+/// ```compile_fail,E0308
+/// use aequitas::systems::si::quantities::{ElectricCurrent, CurrentDensity, ThermodynamicTemperature, Energy};
+/// use electra_board_field::ampacity::black_mttf_relative;
+/// let t = ThermodynamicTemperature::from_base(300.);
+/// let _ = black_mttf_relative(ElectricCurrent::from_base(1.), t, CurrentDensity::from_base(1.), t, 2., Energy::from_base(1e-19));
+/// ```
 #[must_use]
 pub fn black_mttf_relative(
     j_ref: CurrentDensity,

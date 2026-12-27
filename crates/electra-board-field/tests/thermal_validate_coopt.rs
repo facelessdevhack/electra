@@ -1091,11 +1091,35 @@ fn density_equalization_and_cooptimize_with_hooks() {
             .map(|d| d.into_base())
             .fold(0.0, f64::max)
     };
+    // A rotated odd-nanometre courtyard hits a half-nm upper bound.
+    // Freeze the integer result of the pre-migration board projection.
+    let mut odd = clustered.clone();
+    let mut odd_lib = lib.clone();
+    odd_lib[0].courtyard = (Nm(3_166_673), Nm(2_500_081));
+    odd[1].placement.rot = Rot::R90;
+    odd[4].placement.pos.x = Nm(29_046_246);
+    let odd_spec = GridSpec::cover(Nm(60_000_000), Nm(40_000_000), Nm(815_433), 4).unwrap();
+    apply_density_equalization(odd_spec, &mut odd, &odd_lib, &[0, 1, 2, 3, 4, 99], &cfg);
+    assert_eq!(odd[4].placement.pos.y, Nm(36_749_960));
     let peak_before = area_peak(&clustered);
     // Include an out-of-bounds movable index to verify bounds-safe handling.
     let movable = vec![0, 1, 2, 3, 4, 99];
     apply_density_equalization(spec, &mut clustered, &lib, &movable, &cfg);
     let peak_after = area_peak(&clustered);
+    let coords: Vec<_> = clustered
+        .iter()
+        .map(|part| (part.placement.pos.x.0, part.placement.pos.y.0))
+        .collect();
+    assert_eq!(
+        coords,
+        [
+            (18_194_987, 18_577_481),
+            (27_999_215, 19_062_234),
+            (40_128_968, 16_100_434),
+            (33_275_453, 4_000_000),
+            (38_016_344, 27_645_015)
+        ]
+    );
     assert!(
         peak_after < peak_before,
         "density equalization must strictly lower density peak: before={peak_before} after={peak_after}"
