@@ -1,0 +1,590 @@
+//! Runs of a gate pattern with one thing that goes wrong.
+use super::{
+    super::{
+        CircuitError, Interval, Level, Phase, Switch, SwitchedCircuit, SwitchedNetlist,
+        phase::value,
+    },
+    Device, Edge, Stress, Timeline, Watch,
+    stress::{Row, follow},
+};
+use crate::transient::Time;
+use std::sync::Arc;
+
+/// What goes wrong. An edge is given by its place in [`Timeline::edges`].
+#[derive(Clone, Debug, PartialEq)]
+pub enum Fault {
+    /// Nothing: the reference case.
+    None,
+    /// Every edge of some switches comes later, or earlier for a negative time: the fixed
+    /// mismatch of one board.
+    Delays(Vec<(Switch, Time)>),
+    /// One edge comes later or earlier. A pulse that vanishes by it is lost.
+    Shift {
+        /// The edge.
+        edge: usize,
+        /// Later by this.
+        by: Time,
+    },
+    /// One pulse does not come.
+    Lost {
+        /// The edge that would turn the switch on.
+        edge: usize,
+    },
+    /// A gate stays on or off. The interlock sees it.
+    Stuck {
+        /// The switch.
+        switch: Switch,
+        /// It stays on.
+        on: bool,
+        /// Since this instant.
+        from: Time,
+    },
+    /// A transistor has failed as a short circuit with the resistance of its channel. Its
+    /// gate shows nothing, and the current of its own device no longer counts.
+    Shorted {
+        /// The switch.
+        switch: Switch,
+        /// Since this instant.
+        from: Time,
+    },
+    /// The controller stops at an arbitrary instant.
+    Stop {
+        /// The instant.
+        at: Time,
+    },
+}
+
+/// Comparator that the controller reads: the condition has to hold at some instant from
+/// `from` to `until`. With both equal, it has to hold then.
+#[derive(Clone, Copy, Debug)]
+pub struct Check {
+    /// Start of the look.
+    pub from: Time,
+    /// End of the look, at which the controller decides.
+    pub until: Time,
+    /// Threshold.
+    pub level: Level,
+    /// The voltage or current has to be above the threshold, else below it.
+    pub above: bool,
+}
+
+/// Condition for a gate to turn on, read at the driver itself: a half bridge that closes
+/// only when the node has come close to its level.
+#[derive(Clone, Copy, Debug)]
+pub struct Permit {
+    /// The switch.
+    pub switch: Switch,
+    /// Threshold.
+    pub level: Level,
+    /// The voltage or current has to be above the threshold, else below it. If it is not when
+    /// the gate would turn on, the whole pulse is left out.
+    pub above: bool,
+}
+
+/// Why and when the controller leaves the pattern.
+#[derive(Clone, Copy, Debug)]
+pub struct Trip<'a> {
+    /// The check that failed. `None` for [`Fault::Stop`].
+    pub check: Option<usize>,
+    /// Instant at which the gates can change.
+    pub at: Time,
+    /// Switches whose gates are on then.
+    pub closed: &'a [Switch],
+}
+
+/// Gate states after a [`Trip`], each with its time after the trip.
+pub type Stop<'a> = dyn Fn(Trip<'_>) -> Vec<(Time, Vec<Switch>)> + 'a;
+
+/// What stands between a fault and the devices.
+#[derive(Clone, Copy, Default)]
+pub struct Protection<'a> {
+    /// Sets of switches that the logic at the driver keeps from closing together, usually
+    /// from [`SwitchedNetlist::shorts`]. The last one of a set waits.
+    pub interlock: &'a [Vec<Switch>],
+    /// Time for which another switch of the set has to be off before the last one closes.
+    pub dead: Time,
+    /// Conditions for single gates.
+    pub permits: &'a [Permit],
+    /// Comparators, for the instants of the pattern without a fault.
+    pub checks: &'a [Check],
+    /// Time from a failed check to the gates.
+    pub delay: Time,
+    /// Gate states after a trip. Without it every switch opens.
+    pub stop: Option<&'a Stop<'a>>,
+}
+impl std::fmt::Debug for Protection<'_> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Protection")
+            .field("interlock", &self.interlock)
+            .field("dead", &self.dead)
+            .field("permits", &self.permits)
+            .field("checks", &self.checks)
+            .field("delay", &self.delay)
+            .field("stop", &self.stop.is_some())
+            .finish()
+    }
+}
+
+/// Result of one fault.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Case {
+    /// What went wrong.
+    pub fault: Fault,
+    /// Largest values on the devices of the campaign, in their order.
+    pub stress: Vec<Stress>,
+    /// First check that failed.
+    pub check: Option<usize>,
+    /// Instant at which the gates left the pattern.
+    pub stopped: Option<Time>,
+    /// The run ended early. [`CircuitError::InterruptedCurrent`] is a result of its own: a
+    /// coil was left without a path.
+    pub error: Option<CircuitError>,
+}
+
+/// The device and the case with its largest voltage and its largest current.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Worst {
+    /// Place of the device in the campaign.
+    pub device: usize,
+    /// Case with the largest voltage.
+    pub voltage: usize,
+    /// Case with the largest current.
+    pub current: usize,
+}
+
+/// Results of a campaign.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Report {
+    /// One entry for each fault, in the given order.
+    pub cases: Vec<Case>,
+}
+impl Report {
+    /// Worst cases of each device. Empty without a case.
+    #[must_use]
+    pub fn worst(&self) -> Vec<Worst> {
+        let devices = self.cases.first().map_or(0, |c| c.stress.len());
+        let most = |device: usize, of: fn(&Stress) -> f64| {
+            let size = |case: &usize| of(&self.cases[*case].stress[device]);
+            let cases = 0..self.cases.len();
+            // The first of equal ones.
+            cases.rev().max_by(|a, b| size(a).total_cmp(&size(b)))
+        };
+        (0..devices)
+            .filter_map(|device| {
+                Some(Worst {
+                    device,
+                    voltage: most(device, |s| s.voltage.into_base())?,
+                    current: most(device, |s| s.current.into_base())?,
+                })
+            })
+            .collect()
+    }
+
+    /// Case and device of every value above a rating.
+    #[must_use]
+    pub fn beyond(&self, devices: &[Device]) -> Vec<(usize, usize)> {
+        let over = |case: usize| {
+            let pairs = self.cases[case].stress.iter().zip(devices).enumerate();
+            pairs.filter_map(move |(k, (s, d))| (!s.within(&d.rating)).then_some((case, k)))
+        };
+        (0..self.cases.len()).flat_map(over).collect()
+    }
+}
+
+/// Everything that stays the same from fault to fault.
+#[derive(Clone, Copy, Debug)]
+pub struct Campaign<'a> {
+    /// The circuit.
+    pub net: &'a SwitchedNetlist,
+    /// Its gate pattern. It starts at time zero.
+    pub gates: &'a Timeline,
+    /// Devices to watch.
+    pub devices: &'a [Device],
+    /// Checks and what follows from them.
+    pub protection: Protection<'a>,
+    /// Step of the [`Watch`].
+    pub step: Time,
+    /// Length of each run. The gates of the pattern stay as they are after its end.
+    pub length: Time,
+}
+
+/// Logic of the gates in one case.
+struct Gates<'a> {
+    protection: Protection<'a>,
+    /// What the pattern asks for.
+    command: Vec<bool>,
+    /// What the gates do.
+    on: Vec<bool>,
+    /// Instant at which each gate turned off.
+    off: Vec<Time>,
+    stuck: Option<(usize, bool, Time)>,
+}
+impl Gates<'_> {
+    /// Bring the gates up to date. Returns the next instant at which a waiting one can turn on.
+    /// `permitted` tells whether the condition of a gate holds.
+    fn update(
+        &mut self,
+        now: Time,
+        permitted: impl Fn(usize) -> Result<bool, CircuitError>,
+    ) -> Result<Option<Time>, CircuitError> {
+        let want: Vec<bool> = (0..self.command.len())
+            .map(|k| match self.stuck {
+                Some((switch, on, from)) if switch == k && from <= now => on,
+                _ => self.command[k],
+            })
+            .collect();
+        for (k, want) in want.iter().enumerate() {
+            if self.on[k] && !want {
+                self.on[k] = false;
+                self.off[k] = now;
+            }
+        }
+        let mut wake: Option<Time> = None;
+        for (k, want) in want.iter().enumerate() {
+            if self.on[k] || !want {
+                continue;
+            }
+            // The set is free once one of its other gates has been off for the dead time.
+            let free = |set: &Vec<Switch>| {
+                let others = set.iter().filter(|s| s.0 != k);
+                others
+                    .filter(|s| !self.on[s.0])
+                    .map(|s| self.off[s.0] + self.protection.dead)
+                    .min_by(|a, b| a.into_base().total_cmp(&b.into_base()))
+            };
+            let sets = self.protection.interlock.iter();
+            let sets = sets.filter(|set| set.iter().any(|s| s.0 == k));
+            let mut ready = Some(now);
+            for set in sets {
+                ready = match (ready, free(set)) {
+                    (Some(a), Some(b)) => Some(a.max(b)),
+                    _ => None,
+                };
+            }
+            match ready {
+                Some(at) if at <= now => {
+                    self.on[k] = permitted(k)?;
+                    // A refused pulse does not come later.
+                    self.command[k] &= self.on[k];
+                }
+                Some(at) => wake = Some(wake.map_or(at, |w| w.min(at))),
+                None => {}
+            }
+        }
+        Ok(wake)
+    }
+
+    fn closed(&self) -> Vec<Switch> {
+        let all = self.on.iter().enumerate();
+        all.filter(|(_, on)| **on).map(|(k, _)| Switch(k)).collect()
+    }
+}
+
+impl Campaign<'_> {
+    /// Every single fault of the edges from `span[0]` to `span[1]`: each edge moved by each
+    /// of `shifts`, each pulse lost, and each switch stuck off, stuck on and shorted since the
+    /// start of each of its pulses.
+    #[must_use]
+    pub fn single_faults(&self, span: [Time; 2], shifts: &[Time]) -> Vec<Fault> {
+        let mut faults = Vec::new();
+        for (edge, e) in self.gates.edges().iter().enumerate() {
+            if !(span[0] <= e.at && e.at < span[1]) {
+                continue;
+            }
+            faults.extend(shifts.iter().map(|&by| Fault::Shift { edge, by }));
+            if e.on {
+                let (switch, from) = (e.switch, e.at);
+                faults.push(Fault::Lost { edge });
+                faults.extend([false, true].map(|on| Fault::Stuck { switch, on, from }));
+                faults.push(Fault::Shorted { switch, from });
+            }
+        }
+        faults
+    }
+
+    /// Stops at `count` even instants of a span.
+    #[must_use]
+    pub fn stops(&self, span: [Time; 2], count: u32) -> Vec<Fault> {
+        let width = (span[1] - span[0]).into_base() / f64::from(count.max(1));
+        let at = |k: u32| span[0] + Time::from_base(f64::from(k) * width);
+        (0..count).map(|k| Fault::Stop { at: at(k) }).collect()
+    }
+
+    /// Edges that reach the logic under a fault.
+    fn commands(&self, fault: &Fault) -> Vec<Edge> {
+        let mut edges = self.gates.edges();
+        // The other edge of a pulse.
+        let partner = |edges: &[Edge], edge: usize| {
+            let same = |k: &usize| edges[*k].switch == edges[edge].switch;
+            if edges[edge].on {
+                (edge + 1..edges.len()).find(same)
+            } else {
+                (0..edge).rev().find(same)
+            }
+        };
+        let drop = |edges: &mut Vec<Edge>, pair: [Option<usize>; 2]| {
+            let mut index = 0;
+            edges.retain(|_| {
+                index += 1;
+                !pair.contains(&Some(index - 1))
+            });
+        };
+        match fault {
+            Fault::Delays(delays) => {
+                for edge in &mut edges {
+                    let own = delays.iter().filter(|d| d.0 == edge.switch);
+                    edge.at = own.fold(edge.at, |at, d| at + d.1);
+                }
+            }
+            Fault::Shift { edge, by } if *edge < edges.len() => {
+                let other = partner(&edges, *edge);
+                edges[*edge].at += *by;
+                let moved = edges[*edge];
+                // The pulse vanishes if its edges pass each other.
+                let gone = other.is_some_and(|k| {
+                    let [on, off] = if moved.on {
+                        [moved.at, edges[k].at]
+                    } else {
+                        [edges[k].at, moved.at]
+                    };
+                    on >= off
+                });
+                if gone {
+                    drop(&mut edges, [Some(*edge), other]);
+                }
+            }
+            Fault::Lost { edge } if *edge < edges.len() => {
+                let other = partner(&edges, *edge);
+                drop(&mut edges, [Some(*edge), other]);
+            }
+            _ => {}
+        }
+        edges.sort_by(|a, b| a.at.into_base().total_cmp(&b.at.into_base()));
+        edges
+    }
+
+    /// Run every fault from the same state at time zero, usually that of
+    /// [`SwitchedCircuit::periodic`] with [`Timeline::steps`]. Give parts of a long list to
+    /// several threads and join the reports.
+    pub fn run<const STATES: usize>(
+        &self,
+        start: [f64; STATES],
+        faults: impl IntoIterator<Item = Fault>,
+    ) -> Result<Report, CircuitError> {
+        let circuit = self.net.clone().prepare::<STATES>()?;
+        let mut cases = Vec::new();
+        for fault in faults {
+            let case = if let Fault::Shorted { switch, .. } = fault {
+                // The failed transistor gets a plain switch beside it.
+                let mut net = self.net.clone();
+                let own = *net.switches.get(switch.0).ok_or(CircuitError::Connection)?;
+                net.switches.push(own);
+                let last = net.switches.len() - 1;
+                net.switches[last].value.limit = None;
+                self.case(&net.prepare::<STATES>()?, start, fault)?
+            } else {
+                self.case(&circuit, start, fault)?
+            };
+            cases.push(case);
+        }
+        Ok(Report { cases })
+    }
+
+    fn case<const STATES: usize>(
+        &self,
+        circuit: &SwitchedCircuit<STATES>,
+        start: [f64; STATES],
+        fault: Fault,
+    ) -> Result<Case, CircuitError> {
+        let count = self.net.switches.len();
+        let zero = Time::default();
+        let mut gates = Gates {
+            protection: self.protection,
+            command: vec![false; count],
+            on: vec![false; count],
+            off: vec![Time::from_base(f64::NEG_INFINITY); count],
+            stuck: match fault {
+                Fault::Stuck { switch, on, from } => Some((switch.0, on, from)),
+                _ => None,
+            },
+        };
+        for switch in self.gates.closed(zero) {
+            *gates
+                .command
+                .get_mut(switch.0)
+                .ok_or(CircuitError::Connection)? = true;
+        }
+        let onset = match fault {
+            Fault::Stuck { from, .. } | Fault::Shorted { from, .. } => Some(from),
+            _ => None,
+        };
+        let shorted = matches!(fault, Fault::Shorted { .. });
+        let mut commands = self.commands(&fault).into_iter().peekable();
+        let mut plan: Vec<(Time, Vec<Switch>)> = Vec::new();
+        let mut trip: Option<(Option<usize>, Time)> = match fault {
+            Fault::Stop { at } => Some((None, at)),
+            _ => None,
+        };
+        let mut done = Case {
+            fault: fault.clone(),
+            stress: Vec::new(),
+            check: None,
+            stopped: None,
+            error: None,
+        };
+        // Whether the condition of each check has held.
+        let mut held = vec![false; self.protection.checks.len()];
+        let mut watch = Watch::new(self.devices, self.step);
+        let mut run = circuit.run(start)?;
+        // Phase before the present instant.
+        let mut last: Option<Arc<Phase<'_, STATES>>> = None;
+        let mut now = zero;
+        loop {
+            // What happens at this instant.
+            while let Some(edge) = commands.next_if(|e| e.at <= now) {
+                *gates
+                    .command
+                    .get_mut(edge.switch.0)
+                    .ok_or(CircuitError::Connection)? = edge.on;
+            }
+            if let Some((check, at)) = trip
+                && at <= now
+                && done.stopped.is_none()
+            {
+                let closed = gates.closed();
+                let trip = Trip {
+                    check,
+                    at,
+                    closed: &closed,
+                };
+                let stop = self.protection.stop;
+                plan = stop.map_or_else(|| vec![(zero, Vec::new())], |stop| stop(trip));
+                plan.sort_by(|a, b| b.0.into_base().total_cmp(&a.0.into_base()));
+                done.stopped = Some(at);
+                commands = Vec::new().into_iter().peekable();
+            }
+            if let Some(stopped) = done.stopped {
+                while plan.last().is_some_and(|step| stopped + step.0 <= now) {
+                    if let Some((_, closed)) = plan.pop() {
+                        for (k, on) in gates.command.iter_mut().enumerate() {
+                            *on = closed.contains(&Switch(k));
+                        }
+                    }
+                }
+            }
+            let wake = gates.update(now, |k| {
+                let own = |p: &&Permit| p.switch.0 == k;
+                let Some(phase) = &last else { return Ok(true) };
+                self.protection
+                    .permits
+                    .iter()
+                    .filter(own)
+                    .try_fold(true, |all, permit| {
+                        let (weight, offset) = distance(permit.level, permit.above, phase)?;
+                        Ok(all && value(&weight, offset, run.state()) >= 0.)
+                    })
+            })?;
+            if now >= self.length {
+                break;
+            }
+            // The next instant at which something happens.
+            let checks = self.protection.checks.iter();
+            let marks = checks.flat_map(|c| [c.from, c.until]);
+            let next = commands
+                .peek()
+                .map(|e| e.at)
+                .into_iter()
+                .chain(trip.map(|t| t.1))
+                .chain(plan.last().and_then(|p| Some(done.stopped? + p.0)))
+                .chain(wake)
+                .chain(onset)
+                .chain(marks)
+                .filter(|t| *t > now)
+                .fold(self.length, Time::min);
+            let mut closed = gates.closed();
+            if shorted && onset.is_some_and(|from| from <= now) {
+                closed.push(Switch(count));
+            }
+            let conduction = circuit.gates(&closed);
+            let mut result = Ok(());
+            let checks = self.protection.checks;
+            let ended = run.advance(&conduction, next - now, |interval| {
+                last = Some(interval.phase.clone());
+                let mut both = || {
+                    watch.add(&interval)?;
+                    for (check, held) in checks.iter().zip(&mut held) {
+                        let looks = check.from <= now && next <= check.until;
+                        let decides = check.from == check.until && next == check.until;
+                        if looks && !*held {
+                            *held = met(check, &interval, self.step)?;
+                        } else if decides {
+                            *held = met_at_end(check, &interval)?;
+                        }
+                    }
+                    Ok(())
+                };
+                if result.is_ok() {
+                    result = both();
+                }
+            });
+            if let Err(error) = result.and(ended) {
+                done.error = Some(error);
+                break;
+            }
+            now = next;
+            let failed = checks
+                .iter()
+                .zip(&held)
+                .position(|(c, held)| c.until == now && !held);
+            if let (Some(k), None) = (failed, trip) {
+                trip = Some((Some(k), now + self.protection.delay));
+                done.check = Some(k);
+            }
+        }
+        done.stress = watch.stress().to_vec();
+        Ok(done)
+    }
+}
+
+/// Distance of a voltage or current on the wanted side of a threshold.
+fn distance<const STATES: usize>(
+    level: Level,
+    above: bool,
+    phase: &Phase<'_, STATES>,
+) -> Result<Row<STATES>, CircuitError> {
+    let sign = if above { 1. } else { -1. };
+    let (weight, offset) = match level {
+        Level::Voltage(from, to, level) => {
+            let output = phase.voltage(from, to)?;
+            (*output.weight(), output.offset() - level.into_base())
+        }
+        Level::Current(part, level) => {
+            let output = phase.current(part)?;
+            (*output.weight(), output.offset() - level.into_base())
+        }
+    };
+    Ok((weight.map(|w| sign * w), sign * offset))
+}
+
+/// Whether the condition of a check holds at the end of an interval.
+fn met_at_end<const STATES: usize>(
+    check: &Check,
+    interval: &Interval<'_, STATES>,
+) -> Result<bool, CircuitError> {
+    let (weight, offset) = distance(check.level, check.above, &interval.phase)?;
+    Ok(value(&weight, offset, &interval.state(interval.duration)?) >= 0.)
+}
+
+/// Whether the condition of a check holds at some instant of an interval.
+fn met<const STATES: usize>(
+    check: &Check,
+    interval: &Interval<'_, STATES>,
+    step: Time,
+) -> Result<bool, CircuitError> {
+    let mut met = false;
+    let output = distance(check.level, check.above, &interval.phase)?;
+    follow(interval, &[output], step, |_, piece| {
+        met |= piece.extremes()[1] >= 0.;
+    })?;
+    Ok(met)
+}

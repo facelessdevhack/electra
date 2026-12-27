@@ -1,0 +1,368 @@
+//! Review of a switched circuit beyond its nominal run.
+//!
+//! A simulation with the wanted gate times agrees with itself whatever the parts, the driver
+//! and a failure do. [`review_switching`] takes the results of
+//! [`qualify`](electra_circuit::transient::circuit::qualify) and states what does not hold. A
+//! check that nobody has run is a finding as well, with the verdict [`Verdict::Open`].
+use crate::{Basis, Evidence, Finding, Level, Measure, Report, Verdict};
+use electra_circuit::ElectricCurrent;
+use electra_circuit::transient::circuit::{
+    Element, Inductor, Switch, SwitchedNetlist,
+    qualify::{Device, Fault, GateDriver, Report as Campaign, Timeline, Wiring},
+};
+
+/// A switched circuit with what is known about it.
+#[derive(Clone, Copy)]
+pub struct SwitchingSubject<'a> {
+    /// The circuit.
+    pub net: &'a SwitchedNetlist,
+    /// Its gate pattern.
+    pub gates: &'a Timeline,
+    /// Name of each switch.
+    pub name: &'a dyn Fn(Switch) -> String,
+    /// What counts as a plain connection.
+    pub wiring: Wiring,
+    /// Limits of the gate driver.
+    pub driver: Option<GateDriver>,
+    /// Sets of switches that logic at the driver keeps apart.
+    pub interlock: &'a [Vec<Switch>],
+    /// Coils that switches can interrupt, with their name and largest current. Leave out those
+    /// of the layout.
+    pub coils: &'a [(Inductor, &'a str, ElectricCurrent)],
+    /// Parts with their ratings.
+    pub devices: &'a [Device],
+    /// Results of the runs with faults, for the same devices.
+    pub faults: Option<&'a Campaign>,
+}
+
+fn finding(rule: &'static str, level: Level, verdict: Verdict, parts: Vec<String>) -> Finding {
+    Finding {
+        rule,
+        level,
+        verdict,
+        parts,
+        nets: Vec::new(),
+        message: String::new(),
+        advice: String::new(),
+        evidence: Vec::new(),
+        gains: Vec::new(),
+    }
+}
+fn say(mut finding: Finding, message: impl Into<String>, advice: impl Into<String>) -> Finding {
+    finding.message = message.into();
+    finding.advice = advice.into();
+    finding
+}
+
+/// Check a switched circuit for shorts, driver margins, coils without a path, missing ratings and
+/// stress under faults. See [`SwitchingSubject`].
+#[must_use]
+pub fn review_switching(subject: &SwitchingSubject<'_>) -> Report {
+    let mut findings = Vec::new();
+    shorts(subject, &mut findings);
+    pulses(subject, &mut findings);
+    coils(subject, &mut findings);
+    ratings(subject, &mut findings);
+    faults(subject, &mut findings);
+    debug_assert!(findings.iter().all(Finding::honest));
+    Report {
+        findings,
+        parts: subject.devices.len(),
+        ..Report::default()
+    }
+}
+
+fn shorts(subject: &SwitchingSubject<'_>, out: &mut Vec<Finding>) {
+    let shorts = subject.net.shorts(&subject.wiring);
+    let locked = |set: &[Switch]| {
+        let inside = |lock: &Vec<Switch>| lock.len() > 1 && lock.iter().all(|s| set.contains(s));
+        subject.interlock.iter().any(inside)
+    };
+    let names = |set: &[Switch]| set.iter().map(|s| (subject.name)(*s)).collect::<Vec<_>>();
+    for short in shorts.iter().filter(|s| !locked(&s.closed)) {
+        let parts = names(&short.closed);
+        let text = if parts.is_empty() {
+            "Diodes alone join two supply levels.".to_owned()
+        } else {
+            format!("{} together join two supply levels.", parts.join(", "))
+        };
+        out.push(
+            say(
+                finding("switch-short", Level::Warning, Verdict::Found, parts),
+                text,
+                "Keep the set apart in logic beside the driver, not only in the pattern.",
+            )
+            .because(
+                "voltage between the levels",
+                short.voltage,
+                Basis::Calculated,
+            ),
+        );
+    }
+    let Some(driver) = subject.driver else {
+        out.push(say(
+            finding("edge-margin", Level::Warning, Verdict::Open, Vec::new()),
+            "The gate driver is not known, so the gaps of the pattern are not checked.",
+            "State the largest difference between the delays of two outputs and the shortest \
+             pulse from its data sheet.",
+        ));
+        return;
+    };
+    for gap in subject.gates.tight(&shorts, &driver) {
+        let closed = &gap.short.closed;
+        let parts = names(closed);
+        // Without a gap the pattern itself is wrong.
+        let level = if locked(closed) && gap.gap.into_base() > 0. {
+            Level::Warning
+        } else {
+            Level::Error
+        };
+        out.push(
+            say(
+                finding("edge-margin", level, Verdict::Found, parts.clone()),
+                format!(
+                    "The error of the driver can close {} together.",
+                    parts.join(", ")
+                ),
+                "Lengthen the gap beyond the mismatch, or take a driver with matched outputs.",
+            )
+            .because("gap of the pattern", gap.gap, Basis::Calculated)
+            .because("mismatch of the driver", driver.mismatch, Basis::Conditions)
+            .because(
+                "voltage between the levels",
+                gap.short.voltage,
+                Basis::Calculated,
+            ),
+        );
+    }
+}
+
+fn pulses(subject: &SwitchingSubject<'_>, out: &mut Vec<Finding>) {
+    let Some(driver) = subject.driver else {
+        return;
+    };
+    for (window, pulse) in subject.gates.brief(&driver) {
+        let name = (subject.name)(window.switch);
+        let kind = if pulse { "pulse" } else { "pause" };
+        out.push(
+            say(
+                finding(
+                    "short-pulse",
+                    Level::Error,
+                    Verdict::Found,
+                    vec![name.clone()],
+                ),
+                format!("The driver can lose a {kind} of {name}."),
+                "Lengthen it, or take a driver with a shorter minimum pulse.",
+            )
+            .because(
+                format!("length of the {kind}"),
+                window.off - window.on,
+                Basis::Calculated,
+            )
+            .because("shortest pulse", driver.pulse, Basis::Conditions)
+            .because("mismatch of the driver", driver.mismatch, Basis::Conditions),
+        );
+    }
+}
+
+fn coils(subject: &SwitchingSubject<'_>, out: &mut Vec<Finding>) {
+    // Every gate state of the pattern, and the one of a stop.
+    let mut states: Vec<Vec<Switch>> = vec![Vec::new()];
+    for (closed, _) in subject.gates.steps() {
+        if !states.contains(&closed) {
+            states.push(closed);
+        }
+    }
+    for &(coil, name, current) in subject.coils {
+        let mut most: Option<(f64, usize, usize)> = None;
+        for (state, closed) in states.iter().enumerate() {
+            let ends = subject.net.stranded(coil, closed, &subject.wiring);
+            for end in &ends {
+                let rise = end.rise(current).into_base();
+                // A device at the end has to stand it.
+                let at_end = |d: &&Device| d.ends().contains(&end.node);
+                let limits = subject.devices.iter().filter(at_end);
+                let limit = limits
+                    .map(|d| d.rating.voltage.into_base())
+                    .fold(f64::INFINITY, f64::min);
+                if rise > limit {
+                    let count = most.map_or(0, |m| m.1) + 1;
+                    let (worst, at) = most.map_or((0., 0), |m| (m.0, m.2));
+                    most = Some(if rise > worst {
+                        (rise, count, state)
+                    } else {
+                        (worst, count, at)
+                    });
+                }
+            }
+        }
+        let Some((rise, _, state)) = most else {
+            continue;
+        };
+        let closed = &states[state];
+        let when = if closed.is_empty() {
+            "when every switch opens".to_owned()
+        } else {
+            let names: Vec<_> = closed.iter().map(|s| (subject.name)(*s)).collect();
+            format!("with only {} closed", names.join(", "))
+        };
+        out.push(
+            say(
+                finding(
+                    "coil-without-path",
+                    Level::Error,
+                    Verdict::Found,
+                    vec![name.to_owned()],
+                ),
+                format!("The current of {name} has no path {when}."),
+                "Add a clamp at its end, or let the last switch open only after the current has \
+                 ended. If the current is zero then, show it with a run of that fault.",
+            )
+            .because("largest current of the coil", current, Basis::Conditions)
+            .because(
+                "voltage that it makes on the capacitance there",
+                electra_circuit::ElectricPotential::from_base(rise),
+                Basis::Calculated,
+            ),
+        );
+    }
+}
+
+fn ratings(subject: &SwitchingSubject<'_>, out: &mut Vec<Finding>) {
+    let unrated = subject.net.unrated(subject.devices);
+    if unrated.is_empty() {
+        return;
+    }
+    let mut diodes = 0;
+    let mut parts = Vec::new();
+    for part in unrated {
+        match part {
+            Element::Switch(switch) => parts.push((subject.name)(switch)),
+            _ => diodes += 1,
+        }
+    }
+    let mut finding = say(
+        finding("no-rating", Level::Warning, Verdict::Open, parts),
+        "Switches or diodes have no rating, so nothing checks their voltage and current.",
+        "Give the limits from the data sheet, clamps and protection parts included.",
+    );
+    finding.evidence.push(Evidence {
+        what: "diodes without a rating".to_owned(),
+        value: Some(Measure::count(diodes)),
+        basis: Basis::Calculated,
+    });
+    out.push(finding);
+}
+
+/// The fault in words.
+fn describe(fault: &Fault, subject: &SwitchingSubject<'_>) -> String {
+    let edges = subject.gates.edges();
+    let name = |edge: &usize| {
+        edges.get(*edge).map_or_else(String::new, |e| {
+            let way = if e.on { "on" } else { "off" };
+            format!("{} {way}", (subject.name)(e.switch))
+        })
+    };
+    let time = |t| Measure::from(t).to_string();
+    match fault {
+        Fault::None => "without a fault".to_owned(),
+        Fault::Delays(_) => "with the delays of one board".to_owned(),
+        Fault::Shift { edge, by } => format!("with {} moved by {}", name(edge), time(*by)),
+        Fault::Lost { edge } => format!("without the pulse from {}", name(edge)),
+        Fault::Stuck { switch, on, .. } => {
+            let way = if *on { "on" } else { "off" };
+            format!("with {} stuck {way}", (subject.name)(*switch))
+        }
+        Fault::Shorted { switch, .. } => format!("with {} shorted", (subject.name)(*switch)),
+        Fault::Stop { at } => format!("with a stop at {}", time(*at)),
+    }
+}
+
+fn faults(subject: &SwitchingSubject<'_>, out: &mut Vec<Finding>) {
+    let missing = |what: &str| {
+        say(
+            finding("no-fault-run", Level::Warning, Verdict::Open, Vec::new()),
+            format!("No run shows the circuit {what}."),
+            "Run `Campaign::single_faults` and `Campaign::stops`.",
+        )
+    };
+    let Some(campaign) = subject.faults else {
+        out.push(missing("with a fault"));
+        return;
+    };
+    let has = |kind: fn(&Fault) -> bool| campaign.cases.iter().any(|c| kind(&c.fault));
+    for (kind, what) in [
+        (
+            (|f| matches!(f, Fault::Shift { .. } | Fault::Delays(_))) as fn(&Fault) -> bool,
+            "with an edge early or late",
+        ),
+        (|f| matches!(f, Fault::Lost { .. }), "without a pulse"),
+        (
+            |f| matches!(f, Fault::Shorted { .. }),
+            "with a shorted transistor",
+        ),
+        (|f| matches!(f, Fault::Stop { .. }), "after a stop"),
+    ] {
+        if !has(kind) {
+            out.push(missing(what));
+        }
+    }
+    for (k, case) in campaign.cases.iter().enumerate() {
+        if let Some(error) = case.error {
+            let text = describe(&campaign.cases[k].fault, subject);
+            out.push(say(
+                finding("fault-stress", Level::Error, Verdict::Found, Vec::new()),
+                format!("The run {text} ends early: {error}."),
+                "Give the current a path, or model what the parts do there.",
+            ));
+        }
+    }
+    let beyond = campaign.beyond(subject.devices);
+    for (k, device) in subject.devices.iter().enumerate() {
+        let own: Vec<usize> = beyond.iter().filter(|b| b.1 == k).map(|b| b.0).collect();
+        let cases = own.iter().map(|&c| &campaign.cases[c]);
+        // Worst case by its share of either limit.
+        let share = |case: &&electra_circuit::transient::circuit::qualify::Case| {
+            let stress = &case.stress[k];
+            let voltage = stress.voltage.into_base() / device.rating.voltage.into_base();
+            voltage.max(stress.current.into_base() / device.rating.current.into_base())
+        };
+        let Some(worst) = cases.max_by(|a, b| share(a).total_cmp(&share(b))) else {
+            continue;
+        };
+        let stress = &worst.stress[k];
+        let normal = own.iter().any(|&c| campaign.cases[c].fault == Fault::None);
+        let text = if normal {
+            format!("{} passes a rating without any fault.", device.name)
+        } else {
+            let text = describe(&worst.fault, subject);
+            format!(
+                "{} passes a rating in {} cases, most {text}.",
+                device.name,
+                own.len()
+            )
+        };
+        out.push(
+            say(
+                finding(
+                    "fault-stress",
+                    Level::Error,
+                    Verdict::Found,
+                    vec![device.name.clone()],
+                ),
+                text,
+                "Limit the current or voltage, detect the fault sooner, or take a larger part.",
+            )
+            .because("largest voltage", stress.voltage, Basis::Simulated)
+            .because("voltage limit", device.rating.voltage, Basis::Conditions)
+            .because("largest current", stress.current, Basis::Simulated)
+            .because("current limit", device.rating.current, Basis::Conditions)
+            .because(
+                "time above the current limit",
+                stress.over,
+                Basis::Simulated,
+            ),
+        );
+    }
+}

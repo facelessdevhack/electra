@@ -12,7 +12,8 @@
 //! decides itself: a diode that starts or stops, a switch that enters or leaves
 //! its current limit. Between events the solution is exact, so there is no time
 //! step. [`SwitchedCircuit::periodic`] solves for the periodic state of a gate
-//! pattern by Newton's method through those events.
+//! pattern by Newton's method through those events. [`qualify`] then asks what the
+//! circuit does when a gate, a driver or a part is not as wanted.
 //!
 //! ```
 //! use electra_circuit::{ElectricCurrent, ElectricPotential, ElectricalImpedance};
@@ -45,6 +46,7 @@ pub(super) mod dense;
 mod netlist;
 mod orbit;
 mod phase;
+pub mod qualify;
 mod run;
 
 use super::ModeError;

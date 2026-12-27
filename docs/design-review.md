@@ -10,6 +10,8 @@ cargo run --release --locked -p electra-review --bin electra-review -- --list
 
 The exit code is 1 if a finding has the level of `--deny` or a higher one, and 2 if the input cannot be read. `--rule ID` limits the review to some rules. `--format` gives text, JSON with every value in its SI unit, or SARIF 2.1.0 with parts and nets as logical locations. All three name the nets and parts of the conditions that the schematic does not have. The library entry points are `Design::new`, `review` and `review_with`.
 
+Switched circuits have [checks of their own](switching-review.md) for gate times, faults and assumed values, with the same findings and formats: `review_switching` and `review_inputs`.
+
 ## Rules
 
 | Rule | Aim | Finds | Decided by |

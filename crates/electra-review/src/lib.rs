@@ -22,6 +22,7 @@
 //! }
 //! # Ok::<(), electra_review::ConditionsError>(())
 //! ```
+mod assumption;
 pub mod board;
 mod conditions;
 mod design;
@@ -30,8 +31,11 @@ mod measure;
 mod report;
 mod rules;
 mod series;
+mod switching;
 
+pub use assumption::{Input, review_inputs};
 pub use board::{BoardReviewSubject, review_board};
+pub use switching::{SwitchingSubject, review_switching};
 
 pub use conditions::{
     Acceptance, Conditions, ConditionsError, NetConditions, PartConditions, Profile,

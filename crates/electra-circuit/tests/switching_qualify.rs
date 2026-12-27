@@ -1,0 +1,680 @@
+//! Checks beyond the nominal run: shorts, stranded coils, driver margins, ratings and faults.
+use electra_circuit::transient::circuit::qualify::{
+    Campaign, Check, Device, Fault, GateDriver, Permit, Protection, Rating, Timeline, Transistor,
+    TransistorSpec, Trip, Watch, Window, Wiring,
+};
+use electra_circuit::transient::circuit::{
+    CapacitanceCurve, CircuitError, GROUND, Inductor, Level, Node, Switch, SwitchedNetlist,
+};
+use electra_circuit::transient::{Capacitance, Inductance, Time};
+use electra_circuit::{ElectricCurrent, ElectricPotential, ElectricalImpedance};
+
+fn volt(v: f64) -> ElectricPotential {
+    ElectricPotential::from_base(v)
+}
+fn amp(i: f64) -> ElectricCurrent {
+    ElectricCurrent::from_base(i)
+}
+fn ohm(r: f64) -> ElectricalImpedance {
+    ElectricalImpedance::from_base(r)
+}
+fn henry(l: f64) -> Inductance {
+    Inductance::from_base(l)
+}
+fn farad(c: f64) -> Capacitance {
+    Capacitance::from_base(c)
+}
+fn ns(t: f64) -> Time {
+    Time::from_base(t * 1e-9)
+}
+
+/// Transistor with a constant output capacitance.
+fn spec(on: f64, saturation: f64, capacitance: f64) -> TransistorSpec {
+    TransistorSpec {
+        on: ohm(on),
+        saturation: amp(saturation),
+        reverse: volt(1.8),
+        capacitance: CapacitanceCurve::steps(farad(capacitance), &[]).unwrap(),
+    }
+}
+
+/// One leg of a converter between +400 V, ground and -400 V with an inductive load.
+struct Leg {
+    net: SwitchedNetlist,
+    names: Vec<(&'static str, Switch)>,
+    coil: Inductor,
+    out: Node,
+}
+
+impl Leg {
+    fn new(levels: impl FnOnce(&mut Self, [Node; 3])) -> Self {
+        let mut net = SwitchedNetlist::new();
+        let [up, down, out, load] = std::array::from_fn(|_| net.node());
+        net.voltage(up, GROUND, volt(400.)).unwrap();
+        net.voltage(down, GROUND, volt(-400.)).unwrap();
+        let coil = net.inductor(out, load, henry(20e-6)).unwrap();
+        net.resistor(load, GROUND, ohm(5.)).unwrap();
+        let names = Vec::new();
+        let mut this = Self {
+            net,
+            names,
+            coil,
+            out,
+        };
+        levels(&mut this, [up, GROUND, down]);
+        this
+    }
+    fn transistor(&mut self, name: &'static str, drain: Node, source: Node) {
+        let part = self.net.transistor(drain, source, &spec(0.05, 60., 50e-12));
+        self.names.push((name, part.unwrap().channel));
+    }
+    /// Layout inductance of a level, with its damping resistor.
+    fn lead(&mut self, from: Node) -> Node {
+        let end = self.net.node();
+        self.net.inductor(from, end, henry(5e-9)).unwrap();
+        self.net.resistor(from, end, ohm(4.)).unwrap();
+        end
+    }
+    fn switch(&self, name: &str) -> Switch {
+        self.names.iter().find(|n| n.0 == name).unwrap().1
+    }
+    fn shorts(&self) -> Vec<Vec<&'static str>> {
+        let name = |s: &Switch| self.names.iter().find(|n| n.1 == *s).unwrap().0;
+        let shorts = self.net.shorts(&Wiring::default());
+        shorts
+            .iter()
+            .map(|s| s.closed.iter().map(name).collect())
+            .collect()
+    }
+
+    /// Matrix converter: a pair with common sources from each level to the output.
+    fn matrix() -> Self {
+        Self::new(|leg, levels| {
+            let names = [["A1", "B1"], ["A2", "B2"], ["A3", "B3"]];
+            for (level, [a, b]) in levels.into_iter().zip(names) {
+                let middle = leg.net.node();
+                let level = leg.lead(level);
+                leg.transistor(a, leg.out, middle);
+                leg.transistor(b, level, middle);
+            }
+        })
+    }
+    /// T-type converter: one transistor to each outer level and a pair to ground.
+    fn t_type() -> Self {
+        Self::new(|leg, levels| {
+            let middle = leg.net.node();
+            let [up, ground, down] = levels.map(|level| leg.lead(level));
+            leg.transistor("T1", up, leg.out);
+            leg.transistor("T4", leg.out, down);
+            leg.transistor("T2", leg.out, middle);
+            leg.transistor("T3", ground, middle);
+        })
+    }
+    /// Active neutral-point-clamped converter: three half bridges.
+    fn clamped() -> Self {
+        Self::new(|leg, levels| {
+            let [high, low] = std::array::from_fn(|_| leg.net.node());
+            let [up, ground, down] = levels.map(|level| leg.lead(level));
+            leg.transistor("T1", up, high);
+            leg.transistor("T5", high, ground);
+            leg.transistor("T6", ground, low);
+            leg.transistor("T4", low, down);
+            leg.transistor("T2", high, leg.out);
+            leg.transistor("T3", leg.out, low);
+        })
+    }
+}
+
+#[test]
+fn finds_every_set_that_joins_two_levels() {
+    // From the direction in which each off transistor conducts: the rules by which these
+    // converters commutate.
+    let matrix = vec![vec!["A2", "B1"], vec!["A3", "B1"], vec!["A3", "B2"]];
+    let t_type = vec![vec!["T1", "T4"], vec!["T1", "T2"], vec!["T3", "T4"]];
+    let clamped = vec![
+        vec!["T1", "T5"],
+        vec!["T4", "T6"],
+        vec!["T1", "T2", "T3"],
+        vec!["T2", "T3", "T4"],
+    ];
+    for (leg, mut wanted) in [
+        (Leg::matrix(), matrix),
+        (Leg::t_type(), t_type),
+        (Leg::clamped(), clamped),
+    ] {
+        let mut found = leg.shorts();
+        for set in found.iter_mut().chain(&mut wanted) {
+            set.sort_unstable();
+        }
+        found.sort();
+        wanted.sort();
+        assert_eq!(found, wanted);
+    }
+}
+
+#[test]
+fn a_short_has_its_levels_and_the_voltage_less_the_diodes() {
+    let leg = Leg::t_type();
+    let shorts = leg.net.shorts(&Wiring::default());
+    let of = |names: [&str; 2]| {
+        let mut pair = names.map(|n| leg.switch(n));
+        pair.sort_by_key(|s| leg.names.iter().position(|n| n.1 == *s));
+        shorts.iter().find(|s| s.closed == pair).unwrap()
+    };
+    assert!((of(["T1", "T4"]).voltage.into_base() - 800.).abs() < 1e-9);
+    // One transistor of the ground pair conducts in reverse.
+    let inner = of(["T1", "T2"]);
+    assert!((inner.voltage.into_base() - (400. - 1.8)).abs() < 1e-9);
+    assert_eq!(inner.to, GROUND);
+}
+
+#[test]
+fn an_inductor_counts_as_a_path_only_below_the_limit() {
+    let mut net = SwitchedNetlist::new();
+    let [bus, a, b] = std::array::from_fn(|_| net.node());
+    net.voltage(bus, GROUND, volt(12.)).unwrap();
+    net.switch(bus, a, ohm(0.1)).unwrap();
+    net.inductor(a, b, henry(20e-9)).unwrap();
+    net.switch(b, GROUND, ohm(0.1)).unwrap();
+    assert!(net.shorts(&Wiring::default()).is_empty());
+    let wide = Wiring {
+        inductance: henry(20e-9),
+        ..Wiring::default()
+    };
+    assert_eq!(net.shorts(&wide).len(), 1);
+}
+
+#[test]
+fn diodes_alone_can_join_two_levels() {
+    let mut net = SwitchedNetlist::new();
+    let [high, low, inner] = std::array::from_fn(|_| net.node());
+    net.voltage(high, GROUND, volt(5.)).unwrap();
+    net.voltage(low, high, volt(-2.)).unwrap();
+    net.diode(high, inner, volt(0.7), ohm(0.1)).unwrap();
+    net.diode(inner, low, volt(0.7), ohm(0.1)).unwrap();
+    let switch = net.switch(high, GROUND, ohm(0.1)).unwrap();
+    let shorts = net.shorts(&Wiring::default());
+    assert_eq!(shorts.len(), 1, "{shorts:?}");
+    assert!(shorts[0].closed.is_empty());
+    assert!((shorts[0].voltage.into_base() - 0.6).abs() < 1e-12);
+    // The set of one switch contains the empty one and is not listed again.
+    assert!(!shorts.iter().any(|s| s.closed == [switch]));
+}
+
+#[test]
+fn finds_the_coil_without_a_path_and_its_voltage() {
+    let wiring = Wiring::default();
+    // Diodes to the outer levels catch the current of a T-type leg with every switch open.
+    let leg = Leg::t_type();
+    assert!(leg.net.stranded(leg.coil, &[], &wiring).is_empty());
+    // Nothing does so in a matrix converter.
+    let mut leg = Leg::matrix();
+    leg.net.capacitor(leg.out, GROUND, farad(20e-12)).unwrap();
+    let ends = leg.net.stranded(leg.coil, &[], &wiring);
+    assert!(ends.iter().all(|e| e.node == leg.out));
+    let mut ways: Vec<bool> = ends.iter().map(|e| e.into).collect();
+    ways.sort_unstable();
+    assert_eq!(ways, [false, true]);
+    // The three transistors at the output and the added capacitor.
+    let into = ends.iter().find(|e| e.into).unwrap();
+    assert!((into.capacitance.into_base() - 170e-12).abs() < 1e-24);
+    let rise = into.rise(amp(1.8)).into_base();
+    assert!((rise - 1.8 * (20e-6_f64 / 170e-12).sqrt()).abs() < 1e-9);
+    // One pair closed gives it a path. One transistor of a pair does so in one direction.
+    let pair = ["A1", "B1"].map(|n| leg.switch(n));
+    assert!(leg.net.stranded(leg.coil, &pair, &wiring).is_empty());
+    let left = leg.net.stranded(leg.coil, &pair[..1], &wiring);
+    assert_eq!(left.len(), 1, "{left:?}");
+    // The current out of the leg into the coil has no path: B1 blocks it.
+    assert!(!left[0].into);
+    // Clamps to the outer levels end it.
+    let net = &mut leg.net;
+    let [high, low] = std::array::from_fn(|_| net.node());
+    net.voltage(high, GROUND, volt(400.)).unwrap();
+    net.voltage(low, GROUND, volt(-400.)).unwrap();
+    net.diode(leg.out, high, volt(1.), ohm(3.)).unwrap();
+    net.diode(low, leg.out, volt(1.), ohm(3.)).unwrap();
+    assert!(net.stranded(leg.coil, &[], &wiring).is_empty());
+}
+
+#[test]
+fn the_rise_is_that_of_the_solved_circuit() {
+    let mut net = SwitchedNetlist::new();
+    let [node, end] = std::array::from_fn(|_| net.node());
+    let source = net.node();
+    net.voltage(source, GROUND, volt(1.)).unwrap();
+    let coil = net.inductor(source, node, henry(240e-9)).unwrap();
+    let switch = net.switch(node, end, ohm(0.1)).unwrap();
+    net.resistor(end, GROUND, ohm(1.)).unwrap();
+    net.capacitor(node, GROUND, farad(10e-12)).unwrap();
+    let ends = net.stranded(coil, &[], &Wiring::default());
+    let one = ends.iter().find(|e| e.node == node && e.into).unwrap();
+    let rise = one.rise(amp(2.)).into_base();
+    let rating = Rating {
+        voltage: volt(100.),
+        current: amp(5.),
+        spike: Time::default(),
+    };
+    let device = [net.device("Q", &[switch.into()], rating).unwrap()];
+    let circuit = net.prepare::<2>().unwrap();
+    let mut state = circuit.rest();
+    circuit.set_current(&mut state, coil, amp(2.)).unwrap();
+    let mut watch = Watch::new(&device, ns(0.5));
+    let mut run = circuit.run(state).unwrap();
+    run.advance(&circuit.gates(&[]), ns(5.), |i| watch.add(&i).unwrap())
+        .unwrap();
+    // About the source voltage of 1 V: 1 + sqrt(rise^2 + 1).
+    let top = 1. + rise.hypot(1.);
+    assert!((watch.stress()[0].voltage.into_base() / top - 1.).abs() < 1e-5);
+    assert!(!watch.stress()[0].within(&rating));
+}
+
+fn window(switch: Switch, on: f64, off: f64) -> Window {
+    Window {
+        switch,
+        on: ns(on),
+        off: ns(off),
+    }
+}
+
+/// Bus of 48 V, a half bridge and a filtered load. Gaps of 5 ns.
+struct Buck {
+    net: SwitchedNetlist,
+    swing: Node,
+    high: Transistor,
+    low: Transistor,
+    devices: Vec<Device>,
+}
+impl Buck {
+    fn new() -> Self {
+        let mut net = SwitchedNetlist::new();
+        let [bus, swing, out] = std::array::from_fn(|_| net.node());
+        net.voltage(bus, GROUND, volt(48.)).unwrap();
+        let part = spec(0.05, 30., 100e-12);
+        let high = net.transistor(bus, swing, &part).unwrap();
+        let low = net.transistor(swing, GROUND, &part).unwrap();
+        net.inductor(swing, out, henry(2e-6)).unwrap();
+        net.capacitor(out, GROUND, farad(2e-6)).unwrap();
+        net.resistor(out, GROUND, ohm(6.)).unwrap();
+        let rating = Rating {
+            voltage: volt(100.),
+            current: amp(18.),
+            // The channel discharges 200 pF at 30 A.
+            spike: ns(1.),
+        }
+        .share(0.8, 1.);
+        let device = |name, part: Transistor| {
+            let parts = [part.channel.into(), part.reverse.into()];
+            net.device(name, &parts, rating).unwrap()
+        };
+        let devices = vec![device("high", high), device("low", low)];
+        assert!(net.unrated(&devices).is_empty());
+        assert_eq!(net.unrated(&devices[..1]).len(), 2);
+        Self {
+            net,
+            swing,
+            high,
+            low,
+            devices,
+        }
+    }
+    fn gates(&self) -> Timeline {
+        let windows = [
+            window(self.high.channel, 0., 250.),
+            window(self.low.channel, 255., 995.),
+        ];
+        Timeline::periodic(&windows, ns(1000.), 2).unwrap()
+    }
+    fn start(&self, gates: &Timeline) -> [f64; 3] {
+        let circuit = self.net.clone().prepare::<3>().unwrap();
+        let steps: Vec<_> = gates
+            .steps()
+            .iter()
+            .map(|(closed, time)| (circuit.gates(closed), *time))
+            .collect();
+        let orbit = circuit.periodic(&steps, circuit.rest()).unwrap();
+        orbit.intervals()[0].start
+    }
+}
+
+#[test]
+fn driver_errors_are_held_against_the_gaps() {
+    let buck = Buck::new();
+    let gates = buck.gates();
+    let shorts = buck.net.shorts(&Wiring::default());
+    assert_eq!(shorts.len(), 1);
+    let driver = |mismatch: f64, pulse: f64| GateDriver {
+        mismatch: ns(mismatch),
+        pulse: ns(pulse),
+    };
+    assert!(gates.tight(&shorts, &driver(4.9, 1.)).is_empty());
+    let tight = gates.tight(&shorts, &driver(5.1, 1.));
+    assert_eq!(tight.len(), 1);
+    assert!((tight[0].gap.into_base() - 5e-9).abs() < 1e-18);
+    // A timer with steps of 4 ns moves the edges at 255 and 995 ns to 256 and 996 ns.
+    let coarse = gates.rounded(ns(4.)).unwrap();
+    let tight = coarse.tight(&shorts, &driver(5., 1.));
+    assert!((tight[0].gap.into_base() - 4e-9).abs() < 1e-18);
+    // The pauses of the low side are 260 ns long.
+    assert!(gates.brief(&driver(5., 200.)).is_empty());
+    let brief = gates.brief(&driver(5., 256.));
+    let mut kinds: Vec<bool> = brief.iter().map(|b| b.1).collect();
+    kinds.sort_unstable();
+    assert_eq!(kinds, [false, true], "{brief:?}");
+}
+
+#[test]
+fn an_overlap_has_a_negative_gap_and_windows_reach_across_the_period() {
+    let mut net = SwitchedNetlist::new();
+    let node = net.node();
+    let [a, b, c] = std::array::from_fn(|_| net.switch(node, GROUND, ohm(1.)).unwrap());
+    let period = ns(100.);
+    let gates = Timeline::periodic(
+        &[
+            window(a, -10., 20.),
+            window(b, 15., 60.),
+            window(c, 60., 87.),
+        ],
+        period,
+        3,
+    )
+    .unwrap();
+    let gap = |set: &[Switch]| gates.gap(set).unwrap().0.into_base() * 1e9;
+    assert!((gap(&[a, b]) + 5.).abs() < 1e-9);
+    assert!(gap(&[b, c]).abs() < 1e-9);
+    // From 87 to 90 ns across the end of the period.
+    assert!((gap(&[c, a]) - 3.).abs() < 1e-9);
+    // From the end of c at 87 ns to the start of b at 115 ns, while a is on.
+    assert!((gap(&[a, b, c]) - 28.).abs() < 1e-9);
+    assert_eq!(gates.closed(ns(0.)), [a]);
+    assert_eq!(gates.closed(ns(195.)), [a]);
+    assert_eq!(gates.edges().len(), 3 * 6);
+    let steps = gates.steps();
+    let total = steps.iter().fold(Time::default(), |sum, s| sum + s.1);
+    assert!((total.into_base() - 100e-9).abs() < 1e-20);
+    assert!(steps.iter().any(|s| s.0 == [a, b]));
+    // Windows that meet, are empty or too long.
+    for bad in [
+        vec![window(a, 0., 0.)],
+        vec![window(a, 0., 10.), window(a, 10., 20.)],
+        vec![window(a, 0., 10.), window(a, 90., 101.)],
+        vec![window(a, 0., 120.)],
+    ] {
+        assert!(Timeline::periodic(&bad, period, 1).is_err(), "{bad:?}");
+    }
+}
+
+#[test]
+fn single_faults_show_what_the_nominal_run_does_not() {
+    let buck = Buck::new();
+    let gates = buck.gates();
+    let start = buck.start(&gates);
+    let campaign = Campaign {
+        net: &buck.net,
+        gates: &gates,
+        devices: &buck.devices,
+        protection: Protection::default(),
+        step: ns(1.),
+        length: ns(1500.),
+    };
+    let reference = campaign.run(start, [Fault::None]).unwrap();
+    assert!(reference.beyond(&buck.devices).is_empty(), "{reference:?}");
+    let edges = gates.edges();
+    let edge = |switch: Switch, on: bool| {
+        let same = |e: &electra_circuit::transient::circuit::qualify::Edge| {
+            e.switch == switch && e.on == on
+        };
+        edges.iter().position(same).unwrap()
+    };
+    // The low side turns on 7 ns early, 2 ns into the pulse of the high side: both saturate.
+    let early = Fault::Shift {
+        edge: edge(buck.low.channel, true),
+        by: ns(-7.),
+    };
+    // Within the dead time nothing happens but a different current path.
+    let slight = Fault::Shift {
+        edge: edge(buck.low.channel, true),
+        by: ns(-4.),
+    };
+    let report = campaign.run(start, [slight, early.clone()]).unwrap();
+    assert_eq!(report.beyond(&buck.devices), [(1, 0), (1, 1)]);
+    let through = report.cases[1].stress[0];
+    assert!((through.current.into_base() - 30.).abs() < 1e-6);
+    // Above the rating of 18 A for the 2 ns of the overlap, and for the time in which the
+    // low side then discharges the node.
+    assert!(
+        (1.9e-9..12e-9).contains(&through.over.into_base()),
+        "{through:?}"
+    );
+    // An interlock keeps the pair apart.
+    let pairs: Vec<Vec<Switch>> = buck
+        .net
+        .shorts(&Wiring::default())
+        .into_iter()
+        .map(|s| s.closed)
+        .collect();
+    let guarded = Campaign {
+        protection: Protection {
+            interlock: &pairs,
+            dead: ns(2.),
+            ..Protection::default()
+        },
+        ..campaign
+    };
+    let faults = guarded.single_faults([ns(0.), ns(1000.)], &[ns(-7.), ns(7.)]);
+    // Four edges with two shifts, and four faults for each of the two pulses.
+    assert_eq!(faults.len(), 4 * 2 + 2 * 4);
+    let report = guarded.run(start, faults).unwrap();
+    for (case, _) in report.beyond(&buck.devices) {
+        // A failed transistor shows nothing at its gate, so the interlock does not help, and a
+        // high side that stays on charges the output without end.
+        let fault = &report.cases[case].fault;
+        let expected = matches!(fault, Fault::Shorted { .. })
+            || matches!(fault, Fault::Stuck { switch, on: true, .. } if *switch == buck.high.channel);
+        assert!(expected, "{fault:?}");
+    }
+    let shorted = |c: &&electra_circuit::transient::circuit::qualify::Case| {
+        c.fault
+            == Fault::Shorted {
+                switch: buck.low.channel,
+                from: ns(255.),
+            }
+    };
+    let bad = report.cases.iter().find(shorted).unwrap();
+    // The high side feeds the short circuit at its saturation for the whole second pulse.
+    assert!((bad.stress[0].over.into_base() / 250e-9 - 1.).abs() < 0.02);
+    assert!(bad.stopped.is_none());
+    let worst = report.worst();
+    assert_eq!(worst.len(), 2);
+    let most = report.cases.iter().map(|c| c.stress[1].voltage);
+    let largest = report.cases[worst[1].voltage].stress[1].voltage;
+    assert!(most.into_iter().all(|v| v <= largest));
+}
+
+#[test]
+fn a_check_ends_the_fault_after_its_delay() {
+    let buck = Buck::new();
+    let gates = buck.gates();
+    let start = buck.start(&gates);
+    // The swing node has to be up 12 ns after the high side turns on.
+    let look = |t: f64| Check {
+        from: ns(t + 12.),
+        until: ns(t + 12.),
+        level: Level::Voltage(buck.swing, GROUND, volt(40.)),
+        above: true,
+    };
+    let checks = [look(0.), look(1000.)];
+    let stop = |trip: Trip<'_>| {
+        assert_eq!(trip.check, Some(1));
+        assert!(trip.closed.contains(&buck.high.channel));
+        vec![(Time::default(), Vec::new())]
+    };
+    let campaign = Campaign {
+        net: &buck.net,
+        gates: &gates,
+        devices: &buck.devices,
+        protection: Protection {
+            checks: &checks,
+            delay: ns(15.),
+            stop: Some(&stop),
+            ..Protection::default()
+        },
+        step: ns(0.5),
+        length: ns(1500.),
+    };
+    let fault = Fault::Shorted {
+        switch: buck.low.channel,
+        from: ns(255.),
+    };
+    let report = campaign.run(start, [Fault::None, fault]).unwrap();
+    assert_eq!(report.cases[0].check, None);
+    let case = &report.cases[1];
+    assert_eq!(case.check, Some(1));
+    assert!((case.stopped.unwrap().into_base() - 1027e-9).abs() < 1e-15);
+    // 12 ns to the check and 15 ns to the gate.
+    assert!((case.stress[0].over.into_base() - 27e-9).abs() < 1.1e-9);
+
+    // A driver that turns the high side on only with the node above 40 V refuses every pulse of
+    // this hard-switched converter. The low side does not depend on it.
+    let permits = [Permit {
+        switch: buck.high.channel,
+        level: Level::Voltage(buck.swing, GROUND, volt(40.)),
+        above: true,
+    }];
+    let refused = Campaign {
+        protection: Protection {
+            permits: &permits,
+            ..Protection::default()
+        },
+        ..campaign
+    };
+    let report = refused.run(start, [Fault::None]).unwrap();
+    let heat = |r: &electra_circuit::transient::circuit::qualify::Report, k: usize| {
+        r.cases[0].stress[k].heat.into_base()
+    };
+    // The first pulse starts at time zero, before which nothing is known, and passes.
+    let whole = campaign.run(start, [Fault::None]).unwrap();
+    assert!(heat(&report, 0) < 0.7 * heat(&whole, 0));
+    assert!(heat(&report, 1) > 0.);
+}
+
+#[test]
+fn a_stop_leaves_the_coil_to_the_reverse_conduction() {
+    let buck = Buck::new();
+    let gates = buck.gates();
+    let start = buck.start(&gates);
+    let campaign = Campaign {
+        net: &buck.net,
+        gates: &gates,
+        devices: &buck.devices,
+        protection: Protection::default(),
+        step: ns(1.),
+        length: ns(2000.),
+    };
+    let stops = campaign.stops([ns(0.), ns(1000.)], 20);
+    let report = campaign.run(start, stops).unwrap();
+    assert_eq!(report.cases.len(), 20);
+    assert!(report.beyond(&buck.devices).is_empty());
+    for (k, case) in report.cases.iter().enumerate() {
+        assert!((case.stopped.unwrap().into_base() - k as f64 * 50e-9).abs() < 1e-15);
+        assert_eq!(case.error, None);
+    }
+    // Without any capacitance and reverse path the current is interrupted, and the case says so.
+    let mut net = SwitchedNetlist::new();
+    let [bus, swing] = std::array::from_fn(|_| net.node());
+    net.voltage(bus, GROUND, volt(10.)).unwrap();
+    let switch = net.switch(bus, swing, ohm(1.)).unwrap();
+    net.inductor(swing, GROUND, henry(1e-6)).unwrap();
+    let gates = Timeline::new(&[window(switch, 0., 500.)]).unwrap();
+    let bare = Campaign {
+        net: &net,
+        gates: &gates,
+        devices: &[],
+        protection: Protection::default(),
+        step: ns(1.),
+        length: ns(400.),
+    };
+    let report = bare.run([0.], [Fault::None, Fault::Stop { at: ns(100.) }]);
+    let report = report.unwrap();
+    assert_eq!(report.cases[0].error, None);
+    assert_eq!(
+        report.cases[1].error,
+        Some(CircuitError::InterruptedCurrent)
+    );
+}
+
+#[test]
+fn shifted_and_delayed_edges_keep_whole_pulses() {
+    // Two pulses of a switch into a resistor: heat counts the time on.
+    let mut net = SwitchedNetlist::new();
+    let [bus, load] = std::array::from_fn(|_| net.node());
+    net.voltage(bus, GROUND, volt(10.)).unwrap();
+    let switch = net.switch(bus, load, ohm(1.)).unwrap();
+    let resistor = net.resistor(load, GROUND, ohm(9.)).unwrap();
+    // One state, as a circuit needs.
+    net.capacitor(bus, load, farad(1e-15)).unwrap();
+    let rating = Rating {
+        voltage: volt(20.),
+        current: amp(2.),
+        spike: Time::default(),
+    };
+    let devices = [net.device("R", &[resistor.into()], rating).unwrap()];
+    let gates = Timeline::new(&[window(switch, 10., 20.), window(switch, 50., 80.)]).unwrap();
+    let campaign = Campaign {
+        net: &net,
+        gates: &gates,
+        devices: &devices,
+        protection: Protection::default(),
+        step: ns(1.),
+        length: ns(100.),
+    };
+    let late = |by: f64| Fault::Delays(vec![(switch, ns(by))]);
+    let shift = |edge, by: f64| Fault::Shift { edge, by: ns(by) };
+    let faults = [
+        (Fault::None, 40.),
+        (late(5.), 40.),
+        (shift(1, 5.), 45.),
+        (shift(1, -12.), 30.),
+        (shift(0, 12.), 30.),
+        (Fault::Lost { edge: 2 }, 10.),
+        (
+            Fault::Stuck {
+                switch,
+                on: true,
+                from: ns(10.),
+            },
+            90.,
+        ),
+        (
+            Fault::Stuck {
+                switch,
+                on: false,
+                from: ns(50.),
+            },
+            10.,
+        ),
+        (
+            Fault::Shorted {
+                switch,
+                from: ns(60.),
+            },
+            60.,
+        ),
+        (Fault::Stop { at: ns(60.) }, 20.),
+    ];
+    let list = faults.iter().map(|f| f.0.clone());
+    let report = campaign.run([10.], list).unwrap();
+    for ((fault, on), case) in faults.iter().zip(&report.cases) {
+        // 1 A through 9 ohm, or a little more beside the short circuit.
+        let time = case.stress[0].heat.into_base() / 9. * 1e9;
+        let slack = if matches!(fault, Fault::Shorted { .. }) {
+            0.12
+        } else {
+            1e-3
+        };
+        assert!(
+            (time / on - 1.).abs() < slack,
+            "{fault:?}: {time} for {on} ns"
+        );
+    }
+}
