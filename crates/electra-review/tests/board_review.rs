@@ -3,7 +3,10 @@
 use std::collections::HashMap;
 
 use aequitas::systems::si::{
-    quantities::{Capacitance, ElectricCurrent, ElectricalImpedance, Length},
+    quantities::{
+        Capacitance, Dimensionless, ElectricCurrent, ElectricalImpedance, Length,
+        TemperatureDifference,
+    },
     units::{Millimeter, Ohm},
 };
 use electra_board::{
@@ -15,7 +18,7 @@ use electra_board::{
     verify::{AcCouplingViolation, AssemblySideViolation, PinList},
 };
 use electra_board_field::{
-    validate::{Check, PhysicsReport},
+    validate::{Bound, Check, PhysicsReport},
     verify::verify_all,
 };
 use electra_review::{BoardReviewSubject, Level, Verdict, review_board};
@@ -136,7 +139,11 @@ fn clean_board_produces_empty_findings_and_valid_reports() {
         &comps,
         &lib,
         &rules,
-        PhysicsReport::new(vec![Check::upper("thermal rise", 12.0, 40.0, "K")]),
+        PhysicsReport::new(vec![Check::Rise(Bound::upper(
+            "thermal rise",
+            TemperatureDifference::from_base(12.0),
+            TemperatureDifference::from_base(40.0),
+        ))]),
         &pin_maps,
         &AuditPolicy::default(),
     );
@@ -294,9 +301,21 @@ fn review_board_emits_all_verification_and_field_coupled_findings() {
         &lib,
         &rules,
         PhysicsReport::new(vec![
-            Check::upper("thermal rise", 65.0, 40.0, "K"),
-            Check::lower("ampacity headroom", -0.1, 0.0, "mm"),
-            Check::upper("copper imbalance", 0.35, 0.15, "frac"),
+            Check::Rise(Bound::upper(
+                "thermal rise",
+                TemperatureDifference::from_base(65.0),
+                TemperatureDifference::from_base(40.0),
+            )),
+            Check::Length(Bound::lower(
+                "ampacity headroom",
+                Length::from_unit::<Millimeter>(-0.1),
+                Length::default(),
+            )),
+            Check::Fraction(Bound::upper(
+                "copper imbalance",
+                Dimensionless::from_base(0.35),
+                Dimensionless::from_base(0.15),
+            )),
         ]),
         &pin_maps,
         &AuditPolicy::default(),

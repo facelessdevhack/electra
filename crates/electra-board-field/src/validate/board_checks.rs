@@ -3,7 +3,7 @@
 
 use crate::ampacity::CopperWeight;
 use aequitas::systems::si::{
-    quantities::{ElectricCurrent, Length, TemperatureDifference},
+    quantities::{Dimensionless, ElectricCurrent, Length, TemperatureDifference},
     units::Millimeter,
 };
 use electra_board::{
@@ -14,7 +14,7 @@ use electra_board::{
 
 use crate::ampacity::ipc2221_min_width;
 
-use super::check::Check;
+use super::check::{Bound, Check};
 
 /// Smallest edge/centre spacing between copper features of two *different* nets where at least
 /// one is high-voltage ([`NetClassKind::Hv`]).
@@ -41,7 +41,7 @@ pub fn min_hv_spacing(board: &Board<GridSpec>) -> Length {
                 continue;
             }
             let d_m = pi.euclid(pj).into_base();
-            if !is_via_i && !is_via_j && d_m < 1.0e-3 {
+            if !is_via_i && !is_via_j && d_m < Length::from_unit::<Millimeter>(1.).into_base() {
                 continue;
             }
             if d_m < min_m {
@@ -96,32 +96,25 @@ pub fn core_checks(
     peak_rise: TemperatureDifference,
     dt_max: TemperatureDifference,
     ampacity_margin: Length,
-    copper_imbalance: f64,
-    copper_imbalance_max: f64,
+    copper_imbalance: Dimensionless,
+    copper_imbalance_max: Dimensionless,
     via_adjacency: usize,
     dangling: usize,
 ) -> Vec<Check> {
     vec![
-        Check::upper(
-            "thermal rise",
-            peak_rise.into_base(),
-            dt_max.into_base(),
-            "K",
-        ),
-        Check::lower(
+        Check::Rise(Bound::upper("thermal rise", peak_rise, dt_max)),
+        Check::Length(Bound::lower(
             "ampacity headroom",
-            ampacity_margin.in_unit::<Millimeter>(),
-            0.0,
-            "mm",
-        ),
-        Check::upper(
+            ampacity_margin,
+            Length::default(),
+        )),
+        Check::Fraction(Bound::upper(
             "copper imbalance",
             copper_imbalance,
             copper_imbalance_max,
-            "frac",
-        ),
-        Check::upper("via-adjacency", via_adjacency as f64, 0.0, "count"),
-        Check::upper("dangling ends", dangling as f64, 0.0, "count"),
+        )),
+        Check::Count(Bound::upper("via-adjacency", via_adjacency, 0)),
+        Check::Count(Bound::upper("dangling ends", dangling, 0)),
     ]
 }
 
@@ -179,7 +172,11 @@ pub fn microvia_aspect_check(
     if ar > rules.max_microvia_ar && ar <= rules.max_microvia_ar + 1e-9 {
         ar = rules.max_microvia_ar;
     }
-    Check::upper("microvia aspect ratio", ar, rules.max_microvia_ar, "ratio")
+    Check::Ratio(Bound::upper(
+        "microvia aspect ratio",
+        Dimensionless::from_base(ar),
+        Dimensionless::from_base(rules.max_microvia_ar),
+    ))
 }
 
 /// Total routed copper length on `net` (sum of its track-segment lengths).

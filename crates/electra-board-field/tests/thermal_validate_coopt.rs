@@ -6,8 +6,8 @@ use std::f64::consts::PI;
 
 use aequitas::systems::si::{
     quantities::{
-        Area, Capacitance, ElectricCurrent, ElectricalImpedance, Frequency, HeatCapacity,
-        Inductance, Length, Power, ReciprocalTemperature, TemperatureDifference,
+        Area, Capacitance, Dimensionless, ElectricCurrent, ElectricalImpedance, Frequency,
+        HeatCapacity, Inductance, Length, Power, ReciprocalTemperature, TemperatureDifference,
         ThermalConductivity, ThermodynamicTemperature, VolumetricPowerDensity,
     },
     units::{Millimeter, Ohm},
@@ -48,7 +48,7 @@ use electra_board_field::{
         thermal_via_conductance, thermal_via_conductance_with_material, transient_rise,
     },
     validate::{
-        Check, PhysicsReport, check_transmission_line_lengths, core_checks, group_skew,
+        Bound, Check, PhysicsReport, check_transmission_line_lengths, core_checks, group_skew,
         microvia_aspect_check, min_hv_spacing, net_length, transmission_line_threshold, via_census,
         worst_ampacity_margin,
     },
@@ -521,7 +521,11 @@ fn field_audit_and_verify_all_detect_field_coupled_violations() {
         &comps,
         &lib,
         &rules,
-        PhysicsReport::new(vec![Check::upper("thermal rise", 10.0, 30.0, "K")]),
+        PhysicsReport::new(vec![Check::Rise(Bound::upper(
+            "thermal rise",
+            TemperatureDifference::from_base(10.0),
+            TemperatureDifference::from_base(30.0),
+        ))]),
         &HashMap::new(),
         &AuditPolicy::default(),
     );
@@ -567,8 +571,8 @@ fn validate_checks_census_skew_and_transmission_line() {
     assert_eq!((census.through, census.micro, census.vippo), (1, 1, 1));
 
     let rules = DesignRules::holohv();
-    assert!(microvia_aspect_check(&b, &rules, Length::from_unit::<Millimeter>(0.09)).pass);
-    assert!(!microvia_aspect_check(&b, &rules, Length::from_unit::<Millimeter>(0.2)).pass);
+    assert!(microvia_aspect_check(&b, &rules, Length::from_unit::<Millimeter>(0.09)).passes());
+    assert!(!microvia_aspect_check(&b, &rules, Length::from_unit::<Millimeter>(0.2)).passes());
 
     b.tracks.push(Track {
         start: Point::new(Nm::from_mm(1.0), Nm::from_mm(5.0)),
@@ -613,8 +617,8 @@ fn validate_checks_census_skew_and_transmission_line() {
         TemperatureDifference::from_base(20.0),
         TemperatureDifference::from_base(30.0),
         Length::from_unit::<Millimeter>(0.2),
-        0.1,
-        0.3,
+        Dimensionless::from_base(0.1),
+        Dimensionless::from_base(0.3),
         0,
         0,
     );
