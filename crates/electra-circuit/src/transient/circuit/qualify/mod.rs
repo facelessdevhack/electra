@@ -51,7 +51,7 @@ mod stress;
 mod timeline;
 
 pub use campaign::{Campaign, Case, Check, Fault, Permit, Protection, Report, Stop, Trip, Worst};
-pub use closing::Closing;
+pub use closing::{Closing, Drift};
 pub use hazard::{Short, Stranded, Wiring};
 pub use stress::{Device, Rating, Stress, Transistor, TransistorSpec, Watch};
 pub use timeline::{Edge, Gap, GateDriver, Timeline, Window};

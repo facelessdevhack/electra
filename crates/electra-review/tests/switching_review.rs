@@ -1,7 +1,7 @@
 //! The switching review on a step driver whose nominal run is good.
 use electra_circuit::transient::circuit::qualify::{
-    Campaign, Device, Fault, GateDriver, Protection, Rating, Timeline, TransistorSpec, Window,
-    Wiring,
+    Campaign, Device, Drift, Fault, GateDriver, Protection, Rating, Timeline, TransistorSpec,
+    Window, Wiring,
 };
 use electra_circuit::transient::circuit::{
     CapacitanceCurve, GROUND, Inductor, Node, Switch, SwitchedNetlist,
@@ -17,6 +17,14 @@ fn volt(v: f64) -> ElectricPotential {
 }
 fn ns(t: f64) -> Time {
     Time::from_base(t * 1e-9)
+}
+
+/// An error of the driver, with exact parts.
+fn drift(edge: f64) -> Drift {
+    Drift {
+        edge: ns(edge),
+        ring: 0.,
+    }
 }
 
 /// Bus of 48 V, a half bridge with gaps of 1 ns, a coil to a load, and a switch in the way of
@@ -449,7 +457,9 @@ fn a_closing_on_a_ring_is_reported_and_one_at_rest_is_not() {
             off: ns(600.),
         };
         let gates = Timeline::new(&[window]).unwrap();
-        let closings = circuit.closings(&gates, circuit.rest(), ns(span)).unwrap();
+        let closings = circuit
+            .closings(&gates, circuit.rest(), drift(span))
+            .unwrap();
         let subject = SwitchingSubject {
             net: &net,
             gates: &gates,
@@ -466,8 +476,8 @@ fn a_closing_on_a_ring_is_reported_and_one_at_rest_is_not() {
         report.findings.retain(|f| f.rule == "closing-voltage");
         report
     };
-    // The voltage is in the middle of its swing of 24 V. Its change is 3.7 V within 10 ns and
-    // 12 V within a quarter of the ring; the limit is a fifth of 50 V.
+    // The voltage of 36 V is in the middle of its swing. Its change is 3.7 V of 39.7 V within
+    // 10 ns and 12 V of 48 V within a quarter of the ring; the limit is a fifth.
     assert!(report(10.).findings.is_empty());
     let found = report(50.);
     let found = &found.findings[..];
@@ -479,7 +489,7 @@ fn a_closing_on_a_ring_is_reported_and_one_at_rest_is_not() {
     );
     let values = found[0].evidence.iter();
     let values: Vec<f64> = values.map(|e| e.value.unwrap().value()).collect();
-    for (value, wanted) in values.into_iter().zip([36., 24., 48.]) {
+    for (value, wanted) in values.into_iter().zip([50e-9, 36., 24., 48.]) {
         assert!((value - wanted).abs() < 0.1, "{value} {wanted}");
     }
 }
@@ -499,7 +509,7 @@ fn a_late_closing_that_leaves_a_coil_without_a_path_is_an_error() {
         on: ns(on),
         off: ns(off),
     };
-    let windows = [window(first, 0., 50.), window(next, 50., 100.)];
+    let windows = [window(first, -1., 50.), window(next, 50., 100.)];
     let gates = Timeline::new(&windows).unwrap();
     let rating = Rating {
         voltage: volt(80.),
@@ -512,7 +522,7 @@ fn a_late_closing_that_leaves_a_coil_without_a_path_is_an_error() {
     let mut start = circuit.rest();
     let current = ElectricCurrent::from_base(1.);
     circuit.set_current(&mut start, coil, current).unwrap();
-    let closings = circuit.closings(&gates, start, ns(5.)).unwrap();
+    let closings = circuit.closings(&gates, start, drift(5.)).unwrap();
     let subject = SwitchingSubject {
         net: &net,
         gates: &gates,
@@ -530,4 +540,75 @@ fn a_late_closing_that_leaves_a_coil_without_a_path_is_an_error() {
     let found = found.unwrap();
     assert_eq!((found.level, &found.parts[0][..]), (Level::Error, "Q2"));
     assert!(found.message.contains("no path"));
+}
+
+#[test]
+fn the_low_side_of_a_light_load_is_no_finding_and_its_high_side_is_one() {
+    // A leg of 48 V with parts for 100 V. The low side ends the coil current, and the node rings
+    // until the next period.
+    let mut net = SwitchedNetlist::new();
+    let [bus, node, out] = std::array::from_fn::<Node, 3, _>(|_| net.node());
+    net.voltage(bus, GROUND, volt(48.)).unwrap();
+    net.voltage(out, GROUND, volt(12.)).unwrap();
+    let spec = TransistorSpec {
+        on: ElectricalImpedance::from_base(0.02),
+        saturation: ElectricCurrent::from_base(60.),
+        reverse: volt(1.8),
+        capacitance: CapacitanceCurve::steps(Capacitance::from_base(100e-12), &[]).unwrap(),
+    };
+    let high = net.transistor(bus, node, &spec).unwrap();
+    let low = net.transistor(node, GROUND, &spec).unwrap();
+    net.inductor(node, out, Inductance::from_base(2.2e-6))
+        .unwrap();
+    let window = |switch, on, off| Window {
+        switch,
+        on: ns(on),
+        off: ns(off),
+    };
+    let windows = [
+        window(high.channel, 0., 150.),
+        window(low.channel, 162., 592.),
+    ];
+    let gates = Timeline::periodic(&windows, ns(4000.), 1).unwrap();
+    let rating = Rating {
+        voltage: volt(100.),
+        current: ElectricCurrent::from_base(60.),
+        spike: ns(1.5),
+    };
+    let devices = [("high", high), ("low", low)].map(|(name, part)| {
+        let parts = [part.channel.into(), part.reverse.into()];
+        net.device(name, &parts, rating).unwrap()
+    });
+    let circuit = net.clone().prepare::<2>().unwrap();
+    let mut state = circuit.rest();
+    for _ in 0..40 {
+        for (closed, duration) in gates.steps() {
+            let pattern = circuit.gates(&closed);
+            state = circuit.advance(&pattern, state, duration).unwrap();
+        }
+    }
+    let drift = Drift {
+        edge: ns(3.),
+        ring: 0.05,
+    };
+    let closings = circuit.closings(&gates, state, drift).unwrap();
+    let subject = SwitchingSubject {
+        net: &net,
+        gates: &gates,
+        name: &|s| if s == high.channel { "high" } else { "low" }.to_owned(),
+        wiring: Wiring::default(),
+        driver: None,
+        interlock: &[],
+        coils: &[],
+        devices: &devices,
+        closings: Some(&closings),
+        faults: None,
+    };
+    let report = review_switching(&subject);
+    let found = report
+        .findings
+        .iter()
+        .filter(|f| f.rule == "closing-voltage");
+    let parts: Vec<_> = found.flat_map(|f| f.parts.clone()).collect();
+    assert_eq!(parts, ["high"]);
 }

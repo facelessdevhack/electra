@@ -1,7 +1,7 @@
 //! Checks beyond the nominal run: shorts, stranded coils, driver margins, ratings and faults.
 use electra_circuit::transient::circuit::qualify::{
-    Campaign, Check, Device, Fault, GateDriver, Permit, Protection, Rating, Timeline, Transistor,
-    TransistorSpec, Trip, Watch, Window, Wiring,
+    Campaign, Check, Device, Drift, Fault, GateDriver, Permit, Protection, Rating, Timeline,
+    Transistor, TransistorSpec, Trip, Watch, Window, Wiring,
 };
 use electra_circuit::transient::circuit::{
     CapacitanceCurve, CircuitError, GROUND, Inductor, Level, Node, Switch, SwitchedNetlist,
@@ -1006,6 +1006,14 @@ fn a_short_pause_late_in_a_long_run_counts() {
     }
 }
 
+/// An error of the driver, with exact parts.
+fn drift(edge: f64) -> Drift {
+    Drift {
+        edge: ns(edge),
+        ring: 0.,
+    }
+}
+
 /// Supply of 48 V, a switch, and a coil to an output of 12 V. The diode has just stopped, so
 /// the node rings about the output: `12 V (1 - cos wt)`.
 fn ringing_node() -> (SwitchedNetlist, Switch, f64) {
@@ -1028,7 +1036,7 @@ fn the_voltage_at_a_closing_follows_the_ring_of_the_node() {
         for part in [0.02, 0.125, 0.3] {
             let on = turn * period;
             let gates = Timeline::new(&[window(switch, on, on + 2. * period)]).unwrap();
-            let span = ns(part * period);
+            let span = drift(part * period);
             let list = circuit.closings(&gates, circuit.rest(), span).unwrap();
             let [only] = list[..] else { panic!("{list:?}") };
             assert_eq!(only.switch, switch);
@@ -1059,7 +1067,7 @@ fn a_node_that_rests_gives_the_same_voltage_at_any_time() {
     let windows = [window(high, 0., 100.), window(low, 110., 390.)];
     let gates = Timeline::periodic(&windows, ns(400.), 3).unwrap();
     let circuit = net.prepare::<1>().unwrap();
-    let list = circuit.closings(&gates, circuit.rest(), ns(5.)).unwrap();
+    let list = circuit.closings(&gates, circuit.rest(), drift(5.)).unwrap();
     let pairs: Vec<_> = list.iter().map(|c| (c.switch, c.at)).collect();
     assert_eq!(pairs, [(high, ns(0.)), (low, ns(110.))]);
     for closing in &list {
@@ -1067,7 +1075,9 @@ fn a_node_that_rests_gives_the_same_voltage_at_any_time() {
         assert!(closing.change().into_base() < 1e-9);
     }
     // Within 15 ns before its edge the low side was still held by the other one.
-    let list = circuit.closings(&gates, circuit.rest(), ns(15.)).unwrap();
+    let list = circuit
+        .closings(&gates, circuit.rest(), drift(15.))
+        .unwrap();
     assert!(list[1].change().into_base() < 1e-6);
 }
 
@@ -1090,7 +1100,7 @@ fn the_start_of_the_period_does_not_change_a_closing() {
                 state = circuit.advance(&pattern, state, duration).unwrap();
             }
         }
-        let list = circuit.closings(&gates, state, ns(8.)).unwrap();
+        let list = circuit.closings(&gates, state, drift(8.)).unwrap();
         assert_eq!(list.len(), 1);
         [list[0].range[0], list[0].voltage, list[0].range[1]].map(|v| v.into_base())
     };
@@ -1111,16 +1121,113 @@ fn a_closing_that_a_coil_waits_for_has_no_limit() {
     let coil = net.inductor(top, node, henry(1e-6)).unwrap();
     let first = net.switch(node, GROUND, ohm(0.1)).unwrap();
     let next = net.switch(node, GROUND, ohm(0.1)).unwrap();
-    let windows = [window(first, 0., 50.), window(next, 50., 100.)];
+    let windows = [window(first, -1., 50.), window(next, 50., 100.)];
     let gates = Timeline::new(&windows).unwrap();
     let circuit = net.prepare::<1>().unwrap();
     let mut start = circuit.rest();
     circuit.set_current(&mut start, coil, amp(1.)).unwrap();
-    let list = circuit.closings(&gates, start, ns(5.)).unwrap();
+    let list = circuit.closings(&gates, start, drift(5.)).unwrap();
     // The other switch holds the voltage until the edge, and nothing does after it.
     assert_eq!(list.len(), 1);
     assert_eq!(list[0].switch, next);
     assert!(list[0].voltage.into_base() < 0.2);
     assert!(list[0].range[1].into_base().is_infinite());
-    assert!(circuit.closings(&gates, start, ns(0.)).is_err());
+    assert!(circuit.closings(&gates, start, drift(0.)).is_err());
+}
+
+/// Synchronous step-down leg of 48 V with a light load: the low side stops the coil at zero
+/// current, and the node then rings until the next period.
+struct LightLoad {
+    net: SwitchedNetlist,
+    gates: Timeline,
+    pair: [Switch; 2],
+}
+fn light_load(dead: f64) -> LightLoad {
+    let mut net = SwitchedNetlist::new();
+    let [bus, node, out] = std::array::from_fn(|_| net.node());
+    net.voltage(bus, GROUND, volt(48.)).unwrap();
+    net.voltage(out, GROUND, volt(12.)).unwrap();
+    let part = spec(0.02, 60., 100e-12);
+    let high = net.transistor(bus, node, &part).unwrap().channel;
+    let low = net.transistor(node, GROUND, &part).unwrap().channel;
+    net.inductor(node, out, henry(2.2e-6)).unwrap();
+    let windows = [
+        window(high, 0., 150.),
+        window(low, 150. + dead, 150. + dead + 430.),
+    ];
+    let gates = Timeline::periodic(&windows, ns(4000.), 1).unwrap();
+    let pair = [high, low];
+    LightLoad { net, gates, pair }
+}
+
+#[test]
+fn a_ring_drifts_with_its_age_and_a_dead_time_does_not() {
+    let leg = light_load(12.);
+    let circuit = leg.net.prepare::<2>().unwrap();
+    let mut state = circuit.rest();
+    for _ in 0..40 {
+        for (closed, duration) in leg.gates.steps() {
+            let pattern = circuit.gates(&closed);
+            state = circuit.advance(&pattern, state, duration).unwrap();
+        }
+    }
+    // An error of 3 ns of the driver, and of a tenth of the inductance.
+    let drift = Drift {
+        edge: ns(3.),
+        ring: 0.05,
+    };
+    let list = circuit.closings(&leg.gates, state, drift).unwrap();
+    let of = |switch| list.iter().find(|c| c.switch == switch).unwrap();
+    let [high, low] = leg.pair.map(of);
+    // The low side has waited for 12 ns and closes on its own body diode.
+    assert!((low.span.into_base() - 3.6e-9).abs() < 1e-15);
+    assert!(low.range[1].into_base() < 2.);
+    // The high side meets a ring of 3.4 us that can be anywhere in its period.
+    assert!((high.span.into_base() - (3. + 0.05 * 3408.) * 1e-9).abs() < 1e-15);
+    assert!(high.change().into_base() > 5., "{high:?}");
+}
+
+#[test]
+fn only_the_time_near_a_closing_costs() {
+    // 4 ms with looks of 2 ns. The whole of it in such steps would exceed every limit.
+    let mut net = SwitchedNetlist::new();
+    let [bus, node] = std::array::from_fn(|_| net.node());
+    net.voltage(bus, GROUND, volt(48.)).unwrap();
+    let high = net.switch(bus, node, ohm(0.1)).unwrap();
+    let low = net.switch(node, GROUND, ohm(0.1)).unwrap();
+    net.capacitor(node, GROUND, farad(100e-12)).unwrap();
+    let windows = [window(high, 0., 1e6), window(low, 1.00001e6, 3.9e6)];
+    let gates = Timeline::periodic(&windows, ns(4e6), 1).unwrap();
+    let circuit = net.prepare::<1>().unwrap();
+    let start = std::time::Instant::now();
+    let list = circuit.closings(&gates, circuit.rest(), drift(2.)).unwrap();
+    assert!(start.elapsed().as_secs_f64() < 1.);
+    assert_eq!(list.len(), 2);
+    assert!(list.iter().all(|c| c.change().into_base() < 1e-6));
+}
+
+#[test]
+fn a_closing_at_the_start_of_a_run_and_a_foreign_switch() {
+    let mut net = SwitchedNetlist::new();
+    let node = net.node();
+    let switch = net.switch(node, GROUND, ohm(1.)).unwrap();
+    let charge = net.capacitor(node, GROUND, farad(1e-9)).unwrap();
+    net.resistor(node, GROUND, ohm(1e3)).unwrap();
+    let circuit = net.clone().prepare::<1>().unwrap();
+    let mut start = circuit.rest();
+    circuit.set_voltage(&mut start, charge, volt(15.)).unwrap();
+    let gates = Timeline::new(&[window(switch, 0., 10.)]).unwrap();
+    let list = circuit.closings(&gates, start, drift(5.)).unwrap();
+    let [only] = list[..] else { panic!("{list:?}") };
+    // Left open, the node loses charge with a time constant of 1 us, also after the pulse.
+    assert!((only.voltage.into_base() - 15.).abs() < 1e-9);
+    let after = 15. * (-5e-3_f64).exp();
+    assert!((only.range[0].into_base() - after).abs() < 1e-6);
+    // A switch that this circuit does not have.
+    let foreign = net.switch(node, GROUND, ohm(1.)).unwrap();
+    let gates = Timeline::new(&[window(foreign, 0., 10.)]).unwrap();
+    assert_eq!(
+        circuit.closings(&gates, start, drift(5.)),
+        Err(CircuitError::Connection)
+    );
 }

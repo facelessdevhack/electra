@@ -9,7 +9,7 @@ A simulation with the wanted gate times shows that a switched circuit works with
 | Does every pulse pass the driver? | `Timeline::brief` | Gate times, shortest pulse |
 | Where does a coil current go when switches open? | `SwitchedNetlist::stranded` | Connections, largest current |
 | Is every switch and diode within its rating? | `Watch`, `SwitchedNetlist::unrated` | Ratings |
-| Does the voltage at a closing hang on the phase of a ring? | `SwitchedCircuit::closings` | Gate times, start state, tolerance as a time |
+| Does the voltage at a closing hang on the phase of a ring? | `SwitchedCircuit::closings` | Gate times, start state, tolerance of parts and driver |
 | What does a single fault do? | `Campaign` | Gate times, start state |
 | Does the result hang on a value that somebody assumed? | `electra_review::review_inputs` | Range of each value |
 
@@ -35,7 +35,11 @@ A `Device` is one physical part with its limits. `Watch` follows the exact solut
 
 ## Closings
 
-The charge of the node behind an open switch rings with every coil at that node. The switch then closes against little or much voltage, depending on the phase, and the loss follows. A nominal run has one phase. If somebody optimized the gate times or the parts, it is the best one, and no comparison between two solvers shows that. `closings` gives the voltage at each closing and its least and largest value within a span before and after. Take as span the time by which the tolerances of the parts and of the driver can move the edge against the ring: the number of turns since the ring began, times its period, times half of the tolerance of the inductance or capacitance. The review reports a change of more than a fifth of the voltage limit. What comes after an edge is a run in which only this switch stays open.
+The charge of the node behind an open switch rings with every coil at that node. The switch then closes against little or much voltage, depending on the phase, and the loss follows. A nominal run has one phase. If somebody optimized the gate times or the parts, it is the best one, and no comparison between two solvers shows that.
+
+`closings` gives the voltage at each closing, and its least and largest value within the time by which the instant can move. `Drift` sets that time: the error of the driver, plus a share of the time since the last edge of the pattern. A ring drifts with its age, by half of the tolerance of its inductance or capacitance. A dead time of a few nanoseconds therefore has a short span, and a ring that began microseconds ago a long one. What comes after an edge is a run in which only this switch stays open.
+
+The review reports a closing whose voltage changes by more than a fifth of the largest one within its span. It leaves out closings that stay below a tenth of the voltage limit. A coil that has no path if the switch closes late is an error.
 
 ## Faults
 
@@ -57,4 +61,4 @@ A stuck gate is seen by the interlock. A shorted transistor is not, as in hardwa
 
 ## Verification
 
-`crates/electra-circuit/tests/switching_qualify.rs` compares the sets of three known converter legs, the gaps of patterns that reach across the period, the voltage rise of an interrupted coil against the solved circuit, and the heat of each kind of fault against its pulse length. On a half bridge an overlap of 2 ns ends at the saturation current, an interlock prevents it, and a check ends a shorted transistor after its delay. The largest current and the time above a limit do not depend on the step of the watch. The voltage at a closing on a ringing node and its range agree with the formula of the ring, at any place of the edge within the period. `crates/electra-review/tests/switching_review.rs` covers the findings.
+`crates/electra-circuit/tests/switching_qualify.rs` compares the sets of three known converter legs, the gaps of patterns that reach across the period, the voltage rise of an interrupted coil against the solved circuit, and the heat of each kind of fault against its pulse length. On a half bridge an overlap of 2 ns ends at the saturation current, an interlock prevents it, and a check ends a shorted transistor after its delay. The largest current and the time above a limit do not depend on the step of the watch. The voltage at a closing on a ringing node and its range agree with the formula of the ring, at any place of the edge within the period. The low side of a synchronous leg at light load has no finding, and its high side, which closes on the ring, has one. `crates/electra-review/tests/switching_review.rs` covers the findings.

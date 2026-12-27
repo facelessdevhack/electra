@@ -2,16 +2,25 @@
 use super::{
     super::{CircuitError, Conduction, Node, Run, Switch, SwitchedCircuit, phase::Row},
     Timeline,
-    stress::follow,
+    stress::{Piece, follow},
 };
 use crate::{
     ElectricPotential,
     transient::{ModeError, Time},
 };
-use std::collections::VecDeque;
 
-/// Parts of the span in which the voltage is followed.
+/// Parts of a span in which the voltage is followed.
 const PARTS: f64 = 16.;
+
+/// How far the instant of a closing can move against the voltage of its node.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Drift {
+    /// Error of the driver.
+    pub edge: Time,
+    /// Relative error of the period of a ring, which is half of that of its inductance or
+    /// capacitance. It counts from the last edge of the pattern before the closing.
+    pub ring: f64,
+}
 
 /// Magnitude of the voltage across a switch at the instant at which it turns on.
 ///
@@ -25,6 +34,8 @@ pub struct Closing {
     pub switch: Switch,
     /// Instant of the pattern. Of a periodic pattern it lies within the first period.
     pub at: Time,
+    /// Time by which it can move, from the [`Drift`].
+    pub span: Time,
     /// Voltage just before.
     pub voltage: ElectricPotential,
     /// Least and largest voltage that the switch would meet if it closed up to the span
@@ -40,77 +51,97 @@ impl Closing {
     }
 }
 
-/// Least and largest magnitude of a voltage in a piece of its curve.
-fn magnitudes([low, high]: [f64; 2]) -> [f64; 2] {
-    let least = if low <= 0. && high >= 0. {
-        0.
-    } else {
-        low.abs().min(high.abs())
-    };
-    [least, low.abs().max(high.abs())]
-}
-
-/// Voltage of one open switch over the last span.
-#[derive(Clone, Default)]
-struct Past {
-    /// End of each piece with its least and largest magnitude.
-    pieces: VecDeque<(f64, [f64; 2])>,
-    /// Magnitude at the end of the last one.
+/// Least and largest magnitude of a voltage over some pieces of its curve.
+#[derive(Clone, Copy)]
+struct Seen {
+    range: [f64; 2],
+    first: f64,
     last: f64,
 }
+impl Seen {
+    fn with(seen: Option<Self>, piece: &Piece) -> Self {
+        let [low, high] = piece.extremes();
+        let least = if low <= 0. && high >= 0. {
+            0.
+        } else {
+            low.abs().min(high.abs())
+        };
+        let own = Self {
+            range: [least, low.abs().max(high.abs())],
+            first: piece.ends[0].abs(),
+            last: piece.ends[1].abs(),
+        };
+        seen.map_or(own, |seen| Self {
+            range: seen.joined(own.range),
+            last: own.last,
+            ..seen
+        })
+    }
+    fn joined(&self, [low, high]: [f64; 2]) -> [f64; 2] {
+        [self.range[0].min(low), self.range[1].max(high)]
+    }
+}
 
-/// Advance a run and hand every piece of the voltage across the given switches to `each`,
-/// with the place of the switch, the end of the piece since the start, its magnitudes and the
-/// magnitude at its end.
+/// One closing of the pattern before its voltage is known.
+struct Edge {
+    switch: Switch,
+    at: Time,
+    /// Instant of the run, in seconds.
+    now: f64,
+    /// In seconds.
+    span: f64,
+    /// Voltage since the start of the span, as long as the switch is open.
+    seen: Option<Seen>,
+}
+
+/// Advance a run and hand every piece of the voltages between the given nodes to `each`.
 fn watch<'a, const STATES: usize>(
     run: &mut Run<'a, STATES>,
     gates: &Conduction,
     duration: Time,
     ends: &[[Node; 2]],
     step: Time,
-    mut each: impl FnMut(usize, f64, [f64; 2], f64),
+    mut each: impl FnMut(usize, &Piece),
 ) -> Result<(), CircuitError> {
+    if ends.is_empty() {
+        return run.advance(gates, duration, |_| {});
+    }
     let mut result = Ok(());
-    let mut from = 0.;
-    let mut passed = vec![0.; ends.len()];
+    let mut rows: Vec<Row<STATES>> = Vec::with_capacity(ends.len());
     let ended = run.advance(gates, duration, |interval| {
         if result.is_err() {
             return;
         }
-        let rows = ends.iter().map(|&[a, b]| {
-            let output = interval.phase.voltage(a, b)?;
-            Ok((*output.weight(), output.offset()))
-        });
-        passed.fill(from);
-        result = rows
-            .collect::<Result<Vec<Row<STATES>>, CircuitError>>()
-            .and_then(|rows| {
-                follow(&interval, &rows, step, |n, piece| {
-                    passed[n] += piece.length;
-                    let magnitudes = magnitudes(piece.extremes());
-                    each(n, passed[n], magnitudes, piece.ends[1].abs());
-                })
-            });
-        from += interval.duration.into_base();
+        rows.clear();
+        for &[a, b] in ends {
+            match interval.phase.voltage(a, b) {
+                Ok(output) => rows.push((*output.weight(), output.offset())),
+                Err(error) => {
+                    result = Err(error);
+                    return;
+                }
+            }
+        }
+        result = follow(&interval, &rows, step, |n, piece| each(n, &piece));
     });
     result.and(ended)
 }
 
 impl<const STATES: usize> SwitchedCircuit<STATES> {
-    /// Voltage against which each switch closes in a gate pattern, and its range within
-    /// `span` before and after. Set the span to the time by which the tolerances of the parts
-    /// and of the driver can move the edge against the voltage: a ring of five periods of
-    /// 25 ns moves by 6 ns if its inductor is off by a tenth.
+    /// Voltage against which each switch closes in a gate pattern, and its range within the
+    /// time by which the instant can move. A ring that began five periods of 25 ns before the
+    /// closing moves by 6 ns against it if its inductor is off by a tenth.
     ///
     /// `start` is the state at time zero. For a periodic pattern it has to be the steady one,
-    /// for example of [`Self::periodic`]. What comes after an edge is a run in which only this
-    /// switch stays open.
+    /// for example of [`Self::periodic`]. A window of a pattern that runs once and begins
+    /// before zero has no closing. What comes after an edge is a run in which only this
+    /// switch stays open, also beyond the end of its pulse.
     ///
     /// ```
     /// # use electra_circuit::{ElectricPotential, ElectricalImpedance};
     /// # use electra_circuit::transient::{Capacitance, Inductance, Time};
     /// use electra_circuit::transient::circuit::{GROUND, SwitchedNetlist};
-    /// use electra_circuit::transient::circuit::qualify::{Timeline, Window};
+    /// use electra_circuit::transient::circuit::qualify::{Drift, Timeline, Window};
     /// // 10 V on 100 pF ring in 1 uH: a period of 62.8 ns. The switch closes at the first zero.
     /// let ns = |t: f64| Time::from_base(t * 1e-9);
     /// let mut net = SwitchedNetlist::new();
@@ -123,7 +154,8 @@ impl<const STATES: usize> SwitchedCircuit<STATES> {
     /// let mut start = circuit.rest();
     /// circuit.set_voltage(&mut start, charge, ElectricPotential::from_base(10.))?;
     ///
-    /// let closing = circuit.closings(&gates, start, ns(5.236))?[0];
+    /// let drift = Drift { edge: ns(5.236), ring: 0. };
+    /// let closing = circuit.closings(&gates, start, drift)?[0];
     /// assert!(closing.voltage.into_base() < 1e-3);
     /// // A twelfth of a period earlier or later it is half of the peak.
     /// assert!((closing.change().into_base() - 5.).abs() < 1e-2);
@@ -133,153 +165,151 @@ impl<const STATES: usize> SwitchedCircuit<STATES> {
         &self,
         gates: &Timeline,
         start: [f64; STATES],
-        span: Time,
+        drift: Drift,
     ) -> Result<Vec<Closing>, CircuitError> {
-        let width = span.into_base();
-        if !(width > 0. && width.is_finite()) {
+        let (fixed, share) = (drift.edge.into_base(), drift.ring);
+        if !(fixed > 0. && fixed.is_finite() && share >= 0. && share.is_finite()) {
             return Err(ModeError::Interval.into());
         }
-        let step = Time::from_base(width / PARTS);
-        let steps = gates.steps();
-        let patterns: Vec<Conduction> = steps.iter().map(|s| self.gates(&s.0)).collect();
         let count = self.parts.switches.len();
-        let ends: Vec<[Node; 2]> = (0..count)
-            .filter_map(|k| self.parts.nodes_of(Switch(k)))
-            .collect();
+        if gates.windows().iter().any(|w| w.switch.0 >= count) {
+            return Err(CircuitError::Connection);
+        }
+        let steps = gates.steps();
         // The first period of a periodic pattern only fills the past of its first edges.
         let turns = if gates.is_periodic() { 2 } else { 1 };
         let walk = || (0..turns).flat_map(|turn| (0..steps.len()).map(move |n| (turn, n)));
-        // Switches that turn on at the start of a step. A one-shot pattern has no edge at zero.
-        let new = |turn: usize, n: usize| -> Vec<Switch> {
-            let before = match n {
-                0 if turn == 0 => return Vec::new(),
-                0 => &steps[steps.len() - 1].0,
-                _ => &steps[n - 1].0,
-            };
-            let closed = steps[n].0.iter().copied();
-            closed.filter(|s| !before.contains(s)).collect()
-        };
-        // A piece of the curve begins where the span of each edge begins.
-        let mut starts = Vec::new();
-        let mut now = 0.;
+        let mut edges: Vec<Edge> = Vec::new();
+        let (mut now, mut at) = (0., Time::default());
+        // What is on before time zero does not close there.
+        let first = (gates.closed(at), at);
         for (turn, n) in walk() {
-            if turn + 1 == turns && !new(turn, n).is_empty() {
-                starts.push(now - width);
-            }
-            now += steps[n].1.into_base();
-        }
-        let same = 1e-6 * step.into_base();
-        let mut past = vec![Past::default(); count];
-        let mut closings = Vec::new();
-        let mut run = self.run(start)?;
-        now = 0.;
-        let mut at = Time::default();
-        for (turn, n) in walk() {
-            let (closed, duration) = &steps[n];
             if n == 0 {
                 at = Time::default();
             }
-            for switch in new(turn, n).into_iter().filter(|_| turn + 1 == turns) {
-                let own = &past[switch.0];
-                let recent = own.pieces.iter().filter(|p| p.0 > now - width + same);
-                let mut range = recent.fold([own.last; 2], |[low, high], (_, [a, b])| {
-                    [low.min(*a), high.max(*b)]
-                });
-                match self.later(&steps, n, turns == 2, switch, *run.state(), span) {
-                    Ok([low, high]) => range = [range[0].min(low), range[1].max(high)],
-                    Err(CircuitError::InterruptedCurrent) => range[1] = f64::INFINITY,
-                    Err(error) => return Err(error),
-                }
-                closings.push(Closing {
+            let (before, since) = match n {
+                0 if turn == 0 => &first,
+                0 => &steps[steps.len() - 1],
+                _ => &steps[n - 1],
+            };
+            let new = |s: &&Switch| !before.contains(s);
+            // Of a periodic pattern the last period counts.
+            for &switch in steps[n].0.iter().filter(new).filter(|_| turn + 1 == turns) {
+                edges.push(Edge {
                     switch,
                     at,
-                    voltage: ElectricPotential::from_base(own.last),
-                    range: range.map(ElectricPotential::from_base),
+                    now,
+                    span: fixed + share * since.into_base(),
+                    seen: None,
                 });
             }
-            for switch in closed {
-                past[switch.0].pieces.clear();
+            now += steps[n].1.into_base();
+            at += steps[n].1;
+        }
+        let mut closings = Vec::with_capacity(edges.len());
+        let mut run = self.run(start)?;
+        now = 0.;
+        // First edge that has not come yet.
+        let mut next = 0;
+        for (_, n) in walk() {
+            let (closed, duration) = &steps[n];
+            while let Some(edge) = edges.get(next).filter(|e| e.now <= now) {
+                closings.push(self.closing(edge, &steps, n, turns == 2, *run.state())?);
+                next += 1;
             }
-            let open: Vec<usize> = (0..count)
-                .filter(|k| !closed.contains(&Switch(*k)))
-                .collect();
-            let own: Vec<[Node; 2]> = open.iter().map(|&k| ends[k]).collect();
+            let pattern = self.gates(closed);
             let end = now + duration.into_base();
-            let inside = |t: &f64| now + same < *t && *t < end - same;
-            let mut marks: Vec<f64> = starts.iter().copied().filter(inside).collect();
-            marks.push(end);
-            for mark in marks {
-                let part = Time::from_base(mark - now);
-                watch(
-                    &mut run,
-                    &patterns[n],
-                    part,
-                    &own,
-                    step,
-                    |k, t, both, last| {
-                        let past = &mut past[open[k]];
-                        past.pieces.push_back((now + t, both));
-                        past.last = last;
-                        while past
-                            .pieces
-                            .front()
-                            .is_some_and(|p| p.0 < now + t - 2. * width)
-                        {
-                            past.pieces.pop_front();
-                        }
-                    },
-                )?;
-                now = mark;
+            while now < end {
+                // A piece begins where the span of an edge begins.
+                let begins = edges[next..].iter().map(|e| e.now - e.span);
+                let same = 1e-9 * (end - now);
+                let to = begins.filter(|t| *t > now + same).fold(end, f64::min);
+                let to = if to > end - same { end } else { to };
+                let mut own = Vec::new();
+                let mut step = f64::INFINITY;
+                for (k, edge) in edges.iter_mut().enumerate().skip(next) {
+                    if edge.now - edge.span > now + same {
+                        continue;
+                    }
+                    if closed.contains(&edge.switch) {
+                        edge.seen = None;
+                    } else {
+                        own.push(k);
+                        step = step.min(edge.span / PARTS);
+                    }
+                }
+                let ends: Vec<[Node; 2]> = own
+                    .iter()
+                    .filter_map(|&k| self.parts.nodes_of(edges[k].switch))
+                    .collect();
+                let (part, step) = (Time::from_base(to - now), Time::from_base(step));
+                watch(&mut run, &pattern, part, &ends, step, |k, piece| {
+                    let seen = &mut edges[own[k]].seen;
+                    *seen = Some(Seen::with(*seen, piece));
+                })?;
+                now = to;
             }
-            at += *duration;
         }
         Ok(closings)
     }
 
-    /// Least and largest voltage across a switch over a span from the start of a step in which
-    /// it stays open.
-    fn later(
+    /// The closing of an edge at the start of step `first`, from what was seen before it and a
+    /// run in which its switch stays open.
+    fn closing(
         &self,
+        edge: &Edge,
         steps: &[(Vec<Switch>, Time)],
         first: usize,
         periodic: bool,
-        switch: Switch,
         state: [f64; STATES],
-        span: Time,
-    ) -> Result<[f64; 2], CircuitError> {
-        let ends = [self
-            .parts
-            .nodes_of(switch)
-            .ok_or(CircuitError::Connection)?];
-        let step = Time::from_base(span.into_base() / PARTS);
-        let mut range = [f64::INFINITY, 0.];
+    ) -> Result<Closing, CircuitError> {
+        let ends = self.parts.nodes_of(edge.switch);
+        let ends = [ends.ok_or(CircuitError::Connection)?];
+        let step = Time::from_base(edge.span / PARTS);
+        let mut later: Option<Seen> = None;
         let mut run = self.run(state)?;
-        let mut left = span;
-        let mut n = first;
-        while left > Time::default() {
-            let Some((closed, duration)) = steps.get(n) else {
-                if !periodic {
+        let mut left = edge.span;
+        let mut interrupted = false;
+        let after = steps[first..].iter();
+        let again = if periodic { steps } else { &[] }.iter().cycle();
+        for (closed, duration) in after.chain(again) {
+            if left <= 0. {
+                break;
+            }
+            let others = closed.iter().copied().filter(|s| *s != edge.switch);
+            let pattern = self.gates(&others.collect::<Vec<_>>());
+            let duration = duration.into_base().min(left);
+            let part = Time::from_base(duration);
+            match watch(&mut run, &pattern, part, &ends, step, |_, piece| {
+                later = Some(Seen::with(later, piece));
+            }) {
+                Err(CircuitError::InterruptedCurrent) => {
+                    interrupted = true;
                     break;
                 }
-                n = 0;
-                continue;
-            };
-            let closed: Vec<Switch> = closed.iter().copied().filter(|s| *s != switch).collect();
-            let duration = duration.min(left);
-            let pattern = self.gates(&closed);
-            watch(
-                &mut run,
-                &pattern,
-                duration,
-                &ends,
-                step,
-                |_, _, both, _| {
-                    range = [range[0].min(both[0]), range[1].max(both[1])];
-                },
-            )?;
+                other => other?,
+            }
             left -= duration;
-            n += 1;
         }
-        Ok(range)
+        // A switch that closes at the start of the run has no past.
+        let unknown = [f64::INFINITY, 0.];
+        let voltage = match (&edge.seen, &later) {
+            (Some(before), _) => before.last,
+            (None, Some(later)) => later.first,
+            (None, None) => f64::INFINITY,
+        };
+        let range = later.map_or(unknown, |s| s.range);
+        let mut range = edge.seen.map_or(range, |s| s.joined(range));
+        if interrupted {
+            range[1] = f64::INFINITY;
+        }
+        let [low, high] = [range[0].min(voltage), range[1].max(voltage)];
+        Ok(Closing {
+            switch: edge.switch,
+            at: edge.at,
+            span: Time::from_base(edge.span),
+            voltage: ElectricPotential::from_base(voltage),
+            range: [low, high].map(ElectricPotential::from_base),
+        })
     }
 }

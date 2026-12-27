@@ -308,13 +308,13 @@ pub(super) fn follow<const N: usize>(
     step: Time,
     mut each: impl FnMut(usize, Piece),
 ) -> Result<(), CircuitError> {
+    if outputs.is_empty() {
+        return Ok(());
+    }
     let duration = interval.duration.into_base();
     let parts = (duration / step.into_base()).ceil().max(1.);
     if parts.is_nan() || parts > 1e7 {
         return Err(CircuitError::Events);
-    }
-    if outputs.is_empty() {
-        return Ok(());
     }
     // Values and slopes at an instant, in a buffer that comes back.
     let mut spare: Vec<Vec<[f64; 2]>> = Vec::new();

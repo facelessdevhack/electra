@@ -282,8 +282,10 @@ fn ratings(subject: &SwitchingSubject<'_>, out: &mut Vec<Finding>) {
     out.push(finding);
 }
 
-/// Share of its voltage limit by which the voltage at the closing of a switch may change.
+/// Share of the largest voltage within the span by which the voltage at a closing may change.
 const STEADY: f64 = 0.2;
+/// Share of its voltage limit below which a switch closes softly at any instant.
+const SOFT: f64 = 0.1;
 
 fn closings(subject: &SwitchingSubject<'_>, out: &mut Vec<Finding>) {
     let new = |level, verdict, parts| finding("closing-voltage", level, verdict, parts);
@@ -291,8 +293,8 @@ fn closings(subject: &SwitchingSubject<'_>, out: &mut Vec<Finding>) {
         out.push(say(
             new(Level::Warning, Verdict::Open, Vec::new()),
             "No run shows the voltage at which the switches close.",
-            "Run `SwitchedCircuit::closings` with the time by which the tolerances of the parts \
-             and of the driver can move an edge.",
+            "Run `SwitchedCircuit::closings` with the error of the driver and the tolerance of the \
+             parts.",
         ));
         return;
     };
@@ -301,7 +303,19 @@ fn closings(subject: &SwitchingSubject<'_>, out: &mut Vec<Finding>) {
             let switch = Element::Switch(c.switch);
             device.parts().any(|part| part == switch)
         });
-        let change = |c: &&Closing| c.change().into_base();
+        // The energy that a closing turns into heat grows with the voltage, so its change counts
+        // against the largest one.
+        let limit = SOFT * device.rating.voltage.into_base();
+        let change = |c: &&Closing| {
+            let most = c.range[1].into_base();
+            if most.is_infinite() {
+                most
+            } else if most > limit {
+                c.change().into_base() / most
+            } else {
+                0.
+            }
+        };
         let Some(worst) = own.max_by(|a, b| change(a).total_cmp(&change(b))) else {
             continue;
         };
@@ -315,16 +329,19 @@ fn closings(subject: &SwitchingSubject<'_>, out: &mut Vec<Finding>) {
                 )
                 .because("instant of the closing", worst.at, Basis::Calculated),
             );
-        } else if change(&worst) > STEADY * device.rating.voltage.into_base() {
+        } else if change(&worst) > STEADY {
             out.push(
                 say(
                     new(Level::Warning, Verdict::Found, vec![name.clone()]),
-                    format!(
-                        "{name} closes on a node that still moves. The loss follows the phase of \
-                         the ring, which the tolerance of the parts changes."
-                    ),
-                    "Let a reading of the node choose the instant, damp the ring, or state the \
-                     loss for the whole tolerance.",
+                    format!("The voltage at which {name} closes depends on the instant."),
+                    "If the node is still on its way, lengthen the dead time. If it rings, let a \
+                     reading of the node choose the instant, damp the ring, or state the loss for \
+                     the whole tolerance.",
+                )
+                .because(
+                    "time by which the instant can move",
+                    worst.span,
+                    Basis::Conditions,
                 )
                 .because("voltage at the closing", worst.voltage, Basis::Simulated)
                 .because("least within the span", worst.range[0], Basis::Simulated)
