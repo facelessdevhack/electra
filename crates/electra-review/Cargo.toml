@@ -10,10 +10,10 @@ repository.workspace = true
 
 [dependencies]
 aequitas.workspace = true
-electra-board = { path = "../electra-board", version = "0.10.0" }
-electra-board-field = { path = "../electra-board-field", version = "0.13.0" }
-electra-circuit = { path = "../electra-circuit", version = "0.15.0" }
-electra-schematic = { path = "../electra-schematic", version = "0.9.22" }
+electra-board = { path = "../electra-board", version = "0.10.1" }
+electra-board-field = { path = "../electra-board-field", version = "0.13.1" }
+electra-circuit = { path = "../electra-circuit", version = "0.15.1" }
+electra-schematic = { path = "../electra-schematic", version = "0.9.23" }
 
 [lints]
 workspace = true
