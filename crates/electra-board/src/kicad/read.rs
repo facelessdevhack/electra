@@ -80,18 +80,12 @@ struct Drawing {
 #[derive(Clone, Copy, Default)]
 struct Frame {
     origin: Point,
-    degrees: f64,
+    rotation: aequitas::systems::si::quantities::Angle,
 }
 
 impl Frame {
     fn place(&self, p: Point) -> Point {
-        let (sin, cos) = match self.degrees.rem_euclid(360.) {
-            0. => (0., 1.),
-            90. => (1., 0.),
-            180. => (0., -1.),
-            270. => (-1., 0.),
-            degrees => degrees.to_radians().sin_cos(),
-        };
+        let (sin, cos) = super::pcb::rotation_components(self.rotation);
         let (x, y) = (p.x.0 as f64, p.y.0 as f64);
         let turned = [x * cos + y * sin, y * cos - x * sin].map(|v| Nm(v.round() as i64));
         Point::new(self.origin.x + turned[0], self.origin.y + turned[1])
@@ -319,7 +313,7 @@ fn pad(
         kind,
         shape: KicadPadShape::Other,
         pos: frame.origin,
-        rotation_deg: 0.,
+        rotation: Default::default(),
         size: [Nm(0); 2],
         drill: None,
         offset: Point::default(),
@@ -334,9 +328,9 @@ fn pad(
         omitted = omitted.or(machined(tag));
         match tag {
             "at" => {
-                let (at, degrees) = placement(inner)?;
+                let (at, rotation) = placement(inner)?;
                 place = Some(frame.place(at));
-                pad.rotation_deg = degrees;
+                pad.rotation = rotation;
             }
             "size" => pad.size = [length(&mut inner)?, length(&mut inner)?],
             "rect_delta" => delta = [length(&mut inner)?, length(&mut inner)?],
@@ -602,7 +596,7 @@ impl KicadPcb {
         let mut footprint = KicadFootprint {
             lib_id: text(&mut body, "a footprint name")?,
             pos: Point::default(),
-            rotation_deg: 0.,
+            rotation: Default::default(),
             layer: String::new(),
             reference: None,
             pads: Vec::new(),
@@ -629,9 +623,9 @@ impl KicadPcb {
             Ok(())
         })?;
         // KiCad leaves out the position of a footprint at the origin.
-        let (origin, degrees) = place.unwrap_or_default();
-        (footprint.pos, footprint.rotation_deg) = (origin, degrees);
-        let frame = Frame { origin, degrees };
+        let (origin, rotation) = place.unwrap_or_default();
+        (footprint.pos, footprint.rotation) = (origin, rotation);
+        let frame = Frame { origin, rotation };
         let name = footprint
             .reference
             .clone()

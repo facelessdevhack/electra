@@ -396,3 +396,30 @@ fn rings_and_the_settings_of_a_fill_are_kept() {
     pcb.major_version = 9;
     assert_eq!(KicadPcb::parse(text).unwrap(), pcb);
 }
+
+#[test]
+fn degree_io_preserves_cardinal_pad_positions_and_absolute_pad_angles() {
+    use aequitas::systems::si::{quantities::Angle, units::Degree};
+    for (angle, x, y) in [
+        (90, 10_000_000, 10_800_000),
+        (-90, 10_000_000, 9_200_000),
+        (180, 10_800_000, 10_000_000),
+        (360, 9_200_000, 10_000_000),
+    ] {
+        let input = SAMPLE_PCB
+            .replace("(at 10 10 0)", &format!("(at 10 10 {angle})"))
+            .replace("(at -0.8 0)", "(at -0.8 0 12.5)");
+        let original = KicadPcb::parse(&input).unwrap();
+        let mut bytes = Vec::new();
+        original.write(&mut bytes).unwrap();
+        let copy = KicadPcb::parse(std::str::from_utf8(&bytes).unwrap()).unwrap();
+        for board in [&original, &copy] {
+            let fp = &board.footprints[0];
+            let a: Angle = fp.rotation;
+            assert_eq!(a.in_unit::<Degree>(), f64::from(angle));
+            let pad = &fp.pads[0];
+            assert_eq!((pad.pos.x.0, pad.pos.y.0), (x, y));
+            assert!((pad.rotation.in_unit::<Degree>() - 12.5).abs() < 1e-13);
+        }
+    }
+}

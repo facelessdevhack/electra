@@ -321,12 +321,15 @@ pub(super) fn point(body: &mut &str) -> IoResult<Point> {
 }
 
 /// Position with an angle in degrees, which is zero if the file states none.
-pub(super) fn placement(mut body: &str) -> IoResult<(Point, f64)> {
+pub(super) fn placement(
+    mut body: &str,
+) -> IoResult<(Point, aequitas::systems::si::quantities::Angle)> {
+    use aequitas::systems::si::{quantities::Angle, units::Degree};
     let point = point(&mut body)?;
     let mut rest = body;
     let angle = match next(&mut rest)? {
         Some(token) if token != "unlocked" => real(&mut body)?,
         _ => 0.,
     };
-    Ok((point, angle))
+    Ok((point, Angle::from_unit::<Degree>(angle)))
 }

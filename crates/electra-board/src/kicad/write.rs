@@ -125,7 +125,8 @@ impl KicadPcb {
         for footprint in &self.footprints {
             let (name, side) = (quote(&footprint.lib_id), quote(&footprint.layer));
             writeln!(out, "  (footprint {name} (layer {side})")?;
-            let degrees = footprint.rotation_deg;
+            use aequitas::systems::si::units::Degree;
+            let degrees = footprint.rotation.in_unit::<Degree>();
             writeln!(out, "    (at {} {degrees})", xy(footprint.pos))?;
             if let Some(reference) = &footprint.reference {
                 let reference = quote(reference);
@@ -134,7 +135,7 @@ impl KicadPcb {
                     "    (property \"Reference\" {reference} (at 0 0) (layer \"F.Fab\"))"
                 )?;
             }
-            let (sin, cos) = degrees.to_radians().sin_cos();
+            let (sin, cos) = super::pcb::rotation_components(footprint.rotation);
             for pad in &footprint.pads {
                 let (x, y) = (pad.pos.x - footprint.pos.x, pad.pos.y - footprint.pos.y);
                 let (x, y) = (x.0 as f64, y.0 as f64);
@@ -191,7 +192,7 @@ impl KicadPcb {
                     out,
                     "    (pad {} {kind} {shape} (at {at} {}) (size {size}){drill} (layers {}){}{more}{net})",
                     quote(&pad.number),
-                    pad.rotation_deg,
+                    pad.rotation.in_unit::<Degree>(),
                     layers.join(" "),
                     rings(pad.rings)?,
                 )?;
