@@ -34,7 +34,6 @@ use crate::{
 use aequitas::systems::si::quantities::{
     ElectricCharge, Mass, MassDensity, MomentOfInertia, SpringStiffness,
 };
-use std::f64::consts::TAU;
 use std::ops::Div;
 
 /// Force per volt, equal to the motional current per velocity.
@@ -419,7 +418,10 @@ impl Bender {
             // Refer all three to the motion of the tip.
             let tip = search.shape[ELEMENTS][0];
             let (stiffness, mass, factor) = (stiffness / tip / tip, mass / tip / tip, charge / tip);
-            let frequency = Frequency::from_base((stiffness / mass).sqrt() / TAU);
+            let frequency = aequitas::systems::si::quantities::AngularFrequency::from_base(
+                (stiffness / mass).sqrt(),
+            )
+            .frequency();
             let compliance = Capacitance::from_base(factor * factor / stiffness);
             *mode = BenderMode {
                 branch: MotionalBranch::resonant(compliance, frequency, quality.into_base())?,

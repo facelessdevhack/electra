@@ -93,7 +93,7 @@ fn capacitance(value: Capacitance) -> Result<f64, ComponentError> {
 
 /// Angular frequency of a finite positive frequency.
 fn angular(frequency: Frequency) -> Result<f64, ComponentError> {
-    let w = std::f64::consts::TAU * frequency.into_base();
+    let w = crate::angular::angular(frequency).into_base();
     if w.is_finite() && w > 0. {
         Ok(w)
     } else {

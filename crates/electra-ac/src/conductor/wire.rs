@@ -82,7 +82,7 @@ impl RoundWire {
         let mu0 = VACUUM_PERMEABILITY.into_base();
         let dipole = self.dipole(frequency)?;
         let a = self.radius.into_base();
-        let scale = TAU * frequency.into_base() * mu0 * TAU * a * a;
+        let scale = crate::angular::angular(frequency).into_base() * mu0 * TAU * a * a;
         finite(Complex64::new(-dipole.im, dipole.re) * scale).map(TransverseImpedance::from_base)
     }
 

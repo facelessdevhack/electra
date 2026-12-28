@@ -4,7 +4,6 @@ use crate::{
     conductor::{self, ConductorError, RoundWire, diffusion},
 };
 use aequitas::systems::si::constants::VACUUM_PERMEABILITY;
-use std::f64::consts::TAU;
 
 /// Arrangement of the turns of a [`WireWinding`].
 #[derive(Clone, Copy, Debug)]
@@ -124,7 +123,7 @@ impl<const ORDERS: usize> Winding for WireWinding<ORDERS> {
             std::array::from_fn(|i| conductor::response(tails[i], (i + 1) as f64, relative));
         let space = self.lattice.space(&response)?;
         let own = self.wire.internal(tails[0]) * self.wire_length;
-        let scale = TAU * frequency.into_base() * mu0 * self.layer_length;
+        let scale = crate::angular::angular(frequency).into_base() * mu0 * self.layer_length;
         finite(own + Complex64::new(-space.im, space.re) * scale)
     }
 }

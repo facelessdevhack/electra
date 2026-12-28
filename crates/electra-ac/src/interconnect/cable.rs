@@ -7,7 +7,6 @@ use crate::{
     dielectric::DielectricLoss,
 };
 use aequitas::systems::si::{constants::VACUUM_PERMEABILITY, quantities::ElectricalConductivity};
-use std::f64::consts::TAU;
 
 /// Telegrapher coefficients of a uniform line at one frequency.
 #[derive(Clone, Copy, Debug)]
@@ -92,7 +91,7 @@ impl CoaxCable {
 
     /// Series and shunt coefficients at a positive frequency.
     pub fn coefficients(self, frequency: Frequency) -> Option<LineCoefficients> {
-        let w = TAU * frequency.into_base();
+        let w = crate::angular::angular(frequency).into_base();
         if !(w.is_finite() && w > 0.) {
             return None;
         }

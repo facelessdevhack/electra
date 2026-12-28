@@ -107,7 +107,7 @@ impl Winding for SeriesWinding {
         if !(hz.is_finite() && hz >= 0.) {
             return Err(ConductorError::Frequency.into());
         }
-        let reactance = std::f64::consts::TAU * hz * self.leakage.into_base();
+        let reactance = crate::angular::angular(frequency).into_base() * self.leakage.into_base();
         finite(Complex64::new(self.resistance.into_base(), reactance))
     }
 }

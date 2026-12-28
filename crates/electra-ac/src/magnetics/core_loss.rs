@@ -228,8 +228,10 @@ impl Steinmetz {
             return Err(CoreLossError::Core);
         }
         let loss = self.sinusoidal(frequency, amplitude)?.into_base() * volume;
-        let peak =
-            TAU * frequency.into_base() * f64::from(core.turns) * area * amplitude.into_base();
+        let peak = crate::angular::angular(frequency).into_base()
+            * f64::from(core.turns)
+            * area
+            * amplitude.into_base();
         let resistance = 0.5 * peak / loss * peak;
         if resistance.is_finite() && resistance > 0. {
             Ok(ElectricalImpedance::from_base(resistance))

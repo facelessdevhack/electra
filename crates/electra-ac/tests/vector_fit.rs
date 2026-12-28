@@ -177,3 +177,19 @@ fn real_eigenvalues_scale_with_the_matrix() {
     assert_eq!(real_eigenvalues(3, &mut [0.; 9]).unwrap().len(), 3);
     assert!(real_eigenvalues(2, &mut [1., f64::NAN, 0., 1.]).is_none());
 }
+
+#[test]
+fn differentiator_maps_one_megahertz_to_radians_per_second() {
+    let model = electra_ac::vector_fit::RationalModel {
+        poles: vec![],
+        residues: vec![],
+        constant: 0.,
+        proportional: 1.,
+        rms_error: 0.,
+        max_error: 0.,
+    };
+    let s = model.at(Frequency::from_base(1e6));
+    assert_eq!(s.re, 0.);
+    assert!((s.im - 6_283_185.307_179_586).abs() <= 1e-9);
+    assert_eq!(model.at(Frequency::from_base(0.)).im, 0.);
+}

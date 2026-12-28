@@ -3,7 +3,6 @@ use crate::{
     Capacitance, Complex64, ElectricalImpedance, Frequency, Inductance, PortImpedance,
     magnetics::winding::Winding,
 };
-use std::f64::consts::TAU;
 
 /// Inductor with a lossy winding and core and its self-capacitance.
 ///
@@ -52,7 +51,7 @@ impl<W: Winding> Inductor<W> {
     /// or leakage. Infinite without capacitance.
     pub fn self_resonance(&self) -> Frequency {
         let product = self.core.inductance.sqrt() * self.capacitance.sqrt();
-        Frequency::from_base((TAU * product).recip())
+        Frequency::from_base((crate::angular::cycle() * product).recip())
     }
 
     /// Impedance at the terminals at a positive frequency.
