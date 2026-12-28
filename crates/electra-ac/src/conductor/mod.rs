@@ -132,6 +132,22 @@ impl Metal {
         })
     }
 
+    /// Build a conductor from a Proteus-validated [`proteus::OhmicMedium`].
+    ///
+    /// Rejects non-conducting media (zero conductivity) with [`ConductorError::Metal`].
+    pub fn from_ohmic_medium(medium: proteus::OhmicMedium<f64>) -> Result<Self, ConductorError> {
+        Self::magnetic(medium.conductivity(), medium.permeability())
+    }
+
+    /// Export this conductor's conductivity and permeability as a [`proteus::OhmicMedium`]
+    /// paired with the supplied `permittivity`.
+    pub fn ohmic_medium(
+        self,
+        permittivity: crate::Permittivity,
+    ) -> Result<proteus::OhmicMedium<f64>, proteus::InvalidOhmicMedium> {
+        proteus::OhmicMedium::new(permittivity, self.permeability, self.conductivity)
+    }
+
     /// Conductivity in S/m.
     pub fn conductivity(self) -> ElectricalConductivity {
         self.conductivity

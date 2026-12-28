@@ -12,6 +12,7 @@ repository.workspace = true
 [dependencies]
 aequitas.workspace = true
 eunomia.workspace = true
+proteus.workspace = true
 electra-network = { version = "0.12.1", path = "../electra-network" }
 
 [lints]

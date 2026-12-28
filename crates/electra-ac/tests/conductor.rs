@@ -297,3 +297,36 @@ fn invalid_conductors_are_rejected() {
         );
     }
 }
+
+#[test]
+fn ohmic_medium_bridge_round_trips_and_validates_boundaries() {
+    use aequitas::systems::si::constants::VACUUM_PERMITTIVITY;
+    use electra_ac::Permittivity;
+
+    let copper = Metal::magnetic(
+        ElectricalConductivity::from_base(5.8e7),
+        MagneticPermeability::from_base(VACUUM_PERMEABILITY.into_base() * 1.000_001),
+    )
+    .unwrap();
+    let medium = copper.ohmic_medium(VACUUM_PERMITTIVITY).unwrap();
+    assert_eq!(medium.conductivity(), copper.conductivity());
+    assert_eq!(medium.permeability(), copper.permeability());
+    assert_eq!(medium.permittivity(), VACUUM_PERMITTIVITY);
+
+    let round_tripped = Metal::from_ohmic_medium(medium).unwrap();
+    assert_eq!(round_tripped, copper);
+
+    assert_eq!(
+        Metal::from_ohmic_medium(proteus::OhmicMedium::vacuum()).unwrap_err(),
+        ConductorError::Metal
+    );
+
+    for bad_eps in [0.0, -1.0, f64::NAN, f64::INFINITY] {
+        assert_eq!(
+            copper
+                .ohmic_medium(Permittivity::from_base(bad_eps))
+                .unwrap_err(),
+            proteus::InvalidOhmicMedium::Permittivity
+        );
+    }
+}

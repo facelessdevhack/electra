@@ -490,6 +490,7 @@ dependencies = [
  "aequitas 0.14.0",
  "electra-network",
  "eunomia",
+ "proteus-mat",
 ]
 
 [[package]]
@@ -1605,9 +1606,9 @@ dependencies = [
 
 [[package]]
 name = "proteus-mat"
-version = "0.8.0"
+version = "0.8.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "4d6ac0931d6e3a8879817251a2eacfd477a03fa3ef843baaa0924f962ffb2568"
+checksum = "1d81b96a805efb9185b0799b02b1c46c34612141c0981143e4b4646248c0325b"
 dependencies = [
  "aequitas 0.14.0",
  "eunomia",
