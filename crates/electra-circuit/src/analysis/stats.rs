@@ -333,17 +333,21 @@ pub fn monte_carlo(
     }
     let seed = Seed::new(spec.seed);
     let mut samples: BTreeMap<String, Accumulator> = BTreeMap::new();
+    // The parser borrows overrides for one solve. Keep the parameter names
+    // and their order stable and replace only the values between trials.
+    let mut overrides: Vec<_> = spec
+        .distributions
+        .iter()
+        .map(|(name, _)| (name.clone(), 0.0))
+        .collect();
     for trial in 0..spec.trials {
         let trial_key = u64::try_from(trial).unwrap_or(u64::MAX);
-        let overrides: Vec<(String, f64)> = spec
-            .distributions
-            .iter()
-            .enumerate()
-            .map(|(param_idx, (name, dist))| {
-                let param_key = u64::try_from(param_idx).unwrap_or(u64::MAX);
-                (name.clone(), dist.sample(seed, trial_key, param_key))
-            })
-            .collect();
+        for (param_idx, ((_, value), (_, dist))) in
+            overrides.iter_mut().zip(&spec.distributions).enumerate()
+        {
+            let param_key = u64::try_from(param_idx).unwrap_or(u64::MAX);
+            *value = dist.sample(seed, trial_key, param_key);
+        }
         let pt = solve(deck_text, &overrides, None, options)?;
         for (node, v) in pt.volts {
             if node.as_ref() != "0" {
