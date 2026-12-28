@@ -21,7 +21,7 @@ fn weight(fp: &FootprintDef) -> Dimensionless {
 /// For pitch h in units of one metre, the screened stencil has diagonal
 /// 4 + 625 h² and source gain 31.25 per unit of cell weight. The scale matters
 /// for the gradient cutoff and the peak tie-break, even after feedback normalization.
-/// Preserve the original factorization and sweep order for reproducible placement.
+/// Preserve the original factorization and Gauss–Seidel dependencies for reproducible placement.
 #[must_use]
 pub fn density_potential(
     spec: GridSpec,

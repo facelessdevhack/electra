@@ -2,7 +2,6 @@
 
 use aequitas::systems::si::quantities::Length;
 
-use crate::geom::length_from_nm;
 use crate::place::Role;
 use crate::place::component::Component;
 use crate::place::footprint::FootprintDef;
@@ -39,17 +38,17 @@ pub fn decoupling_proximity(
             continue;
         }
         let ic_fp = &lib[ic_comp.fp];
-        let mut d_nm = f64::INFINITY;
+        let mut d = Length::from_base(f64::INFINITY);
         for (k, pad) in ic_fp.pads.iter().enumerate() {
             if pad.power_pin {
-                d_nm = d_nm.min(c.placement.pos.euclid_nm(ic_comp.pad_pos(lib, k)));
+                d = d.min(c.placement.pos.euclid(ic_comp.pad_pos(lib, k)));
             }
         }
-        if !d_nm.is_finite() {
-            d_nm = c.placement.pos.euclid_nm(ic_comp.placement.pos);
+        if !d.into_base().is_finite() {
+            d = c.placement.pos.euclid(ic_comp.placement.pos);
         }
-        let d = length_from_nm(d_nm);
-        if d.into_base() > max_dist.into_base() {
+
+        if d > max_dist {
             far_caps.push((c.refdes.clone(), d, max_dist));
         }
     }

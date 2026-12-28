@@ -1,7 +1,7 @@
 use super::{Winding, WindingError, finite, lengths};
 use crate::{Complex64, ElectricalImpedance, Frequency, Length, conductor::RoundWire};
 use aequitas::systems::si::constants::VACUUM_PERMEABILITY;
-use std::f64::consts::{PI, TAU};
+use std::f64::consts::PI;
 
 /// Arrangement of a [`LitzWinding`].
 #[derive(Clone, Copy, Debug)]
@@ -78,7 +78,7 @@ impl Winding for LitzWinding {
         let local = Complex64::from(1.) - self.strand.dipole(frequency)? * self.fill;
         let crossed = self.strand.transverse(frequency)?.into_base() / local;
         let z = (own + crossed * (self.field * self.strands)) * self.length;
-        let reactance = TAU * frequency.into_base() * self.space;
+        let reactance = crate::angular::angular(frequency).into_base() * self.space;
         finite(Complex64::new(z.re, z.im + reactance))
     }
 }

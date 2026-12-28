@@ -1,3 +1,4 @@
+use crate::geom::MeasuredNm;
 use std::collections::BTreeSet;
 
 use crate::audit::net_util::{
@@ -43,7 +44,7 @@ pub(crate) fn detect_diff_pair_pad_entry_mismatch_violations<S>(
 ) -> (usize, Vec<Point>) {
     let mut count = 0;
     let mut pts = Vec::new();
-    let tolerance = rules.diff_pair_pad_entry_tolerance.0 as f64;
+    let tolerance = rules.diff_pair_pad_entry_tolerance.measured();
 
     for (p_net, n_net) in diff_pair_members(board) {
         let p_entries = diff_pair_pad_entry_distances(board, p_net);
@@ -62,7 +63,7 @@ pub(crate) fn detect_diff_pair_pad_entry_mismatch_violations<S>(
             .iter()
             .zip(&n_entries)
             .map(|(p, n)| (p.0 - n.0).abs())
-            .fold(0.0, f64::max);
+            .fold(MeasuredNm::ZERO, MeasuredNm::max);
         if worst > tolerance {
             count += 1;
             if let Some((_, point)) = p_entries.first() {
@@ -80,7 +81,7 @@ pub(crate) fn detect_diff_pair_pad_entry_length_violations<S>(
 ) -> (usize, Vec<Point>) {
     let mut count = 0;
     let mut pts = Vec::new();
-    let max_length = rules.diff_pair_pad_entry_max_length.0 as f64;
+    let max_length = rules.diff_pair_pad_entry_max_length.measured();
 
     for (p_net, n_net) in diff_pair_members(board) {
         let worst_entry = diff_pair_pad_entry_distances(board, p_net)
@@ -191,13 +192,19 @@ pub(crate) fn detect_diff_pair_violations<S>(
                 }
             }
         }
-        let p_len: f64 = p_tracks.iter().map(|t| t.start.euclid_nm(t.end)).sum();
-        let n_len: f64 = n_tracks.iter().map(|t| t.start.euclid_nm(t.end)).sum();
+        let p_len = p_tracks
+            .iter()
+            .map(|t| t.start.distance(t.end))
+            .fold(MeasuredNm::ZERO, |a, b| a + b);
+        let n_len = n_tracks
+            .iter()
+            .map(|t| t.start.distance(t.end))
+            .fold(MeasuredNm::ZERO, |a, b| a + b);
         let delta_nm = (p_len - n_len).abs();
-        let tol_nm = rules.diff_pair_length_tolerance.0 as f64;
+        let tol_nm = rules.diff_pair_length_tolerance.measured();
         if delta_nm > tol_nm {
             length_mismatch += 1;
-            total_mismatch_mm += delta_nm / 1.0e6;
+            total_mismatch_mm += delta_nm.to_mm();
             if let Some(t) = p_tracks.first().or_else(|| n_tracks.first()) {
                 pts.push(Point::new(
                     Nm((t.start.x.0 + t.end.x.0) / 2),
@@ -212,7 +219,7 @@ pub(crate) fn detect_diff_pair_violations<S>(
         for (layer, &(p_segment_len, p_midpoint)) in &p_segment_lengths {
             if let Some(&(n_segment_len, n_midpoint)) = n_segment_lengths.get(layer) {
                 let mismatch = (length_to_nm(p_segment_len) - length_to_nm(n_segment_len)).abs();
-                if mismatch > rules.diff_pair_segment_length_tolerance.0 as f64 {
+                if mismatch > rules.diff_pair_segment_length_tolerance.measured() {
                     segment_hotspot = p_midpoint.or(n_midpoint);
                     break;
                 }
@@ -471,9 +478,9 @@ pub(crate) fn detect_diff_pair_keepout_violations<S>(
             if violations.contains(&key) {
                 continue;
             }
-            let edge_gap = dist_seg_seg_nm(a.start, a.end, b.start, b.end)
-                - (a.width.0 as f64 + b.width.0 as f64) / 2.0;
-            if edge_gap < required {
+            let edge_gap = MeasuredNm::from_nm(dist_seg_seg_nm(a.start, a.end, b.start, b.end))
+                - (a.width.measured() + b.width.measured()) * 0.5;
+            if edge_gap < MeasuredNm::from_nm(required) {
                 violations.insert(key);
                 pts.push(Point::new(
                     Nm((a.start.x.0 + a.end.x.0 + b.start.x.0 + b.end.x.0) / 4),

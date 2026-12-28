@@ -4,7 +4,6 @@ use crate::{
     conductor::{ConductorError, Metal, diffusion},
 };
 use aequitas::systems::si::constants::VACUUM_PERMEABILITY;
-use std::f64::consts::TAU;
 
 /// Geometry of a [`FoilWinding`].
 #[derive(Clone, Copy, Debug)]
@@ -81,7 +80,7 @@ impl Winding for FoilWinding {
         // Sum of 2 m (m - 1) over the layers.
         let weight = self.layers * (self.layers * self.layers - 1.) * (2. / 3.);
         let z = (own * self.layers + crossed * weight) * self.layer;
-        let reactance = TAU * frequency.into_base() * self.space;
+        let reactance = crate::angular::angular(frequency).into_base() * self.space;
         finite(Complex64::new(z.re, z.im + reactance))
     }
 }

@@ -4,7 +4,6 @@ use crate::{
     PortImpedance,
     pdn::{BankError, SeriesCapacitor, parallel_impedance, series_admittance},
 };
-use std::f64::consts::TAU;
 
 /// Series resistance, inductance and capacitance of one motional mode.
 #[derive(Clone, Copy, Debug, Default)]
@@ -26,7 +25,10 @@ impl MotionalBranch {
         series: Frequency,
         quality: f64,
     ) -> Result<Self, BankError> {
-        let (c, w) = (capacitance.into_base(), TAU * series.into_base());
+        let (c, w) = (
+            capacitance.into_base(),
+            crate::angular::angular(series).into_base(),
+        );
         if !(c.is_finite() && c > 0.) {
             return Err(BankError::Capacitance);
         }
@@ -91,7 +93,7 @@ impl BvdLoad<1> {
             return Err(BankError::Frequency);
         }
         let c = clamped.into_base() * (fp - fs) * (fp + fs) / (fs * fs);
-        let l = 1. / ((TAU * fs).powi(2) * c);
+        let l = 1. / ((crate::angular::angular(series).into_base()).powi(2) * c);
         Self::new(
             resistance,
             Inductance::from_base(l),

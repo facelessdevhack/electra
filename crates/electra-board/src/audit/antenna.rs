@@ -7,7 +7,7 @@ use crate::geom::{GridSpec, Nm, Point};
 
 /// Track endpoints not anchored to a pad, via, or another track endpoint.
 pub(crate) fn dangling_ends(board: &Board<GridSpec>) -> (usize, Vec<Point>) {
-    let tol = board.spec.pitch.0 as f64;
+    let tol = board.spec.pitch.measured();
     let key = |p: Point| (p.x.0, p.y.0);
     let mut ends: HashMap<(i64, i64), u32> = HashMap::new();
     for t in &board.tracks {
@@ -30,7 +30,7 @@ pub(crate) fn dangling_ends(board: &Board<GridSpec>) -> (usize, Vec<Point>) {
             if ends[&k] >= 2 || !seen.insert(k) {
                 continue;
             }
-            let anchored = anchors.iter().any(|a| a.euclid_nm(end) <= tol);
+            let anchored = anchors.iter().any(|a| a.distance(end) <= tol);
             if !anchored {
                 count += 1;
                 pts.push(end);
@@ -46,7 +46,7 @@ pub(crate) fn dangling_ends(board: &Board<GridSpec>) -> (usize, Vec<Point>) {
 pub fn copper_area_per_layer(board: &Board<GridSpec>) -> Vec<f64> {
     let mut a = vec![0.0f64; board.spec.nlayers];
     for t in &board.tracks {
-        let len_mm = t.start.euclid_nm(t.end) * 1.0e-6;
+        let len_mm = t.start.distance(t.end).to_mm();
         let l = t.layer.0 as usize;
         if l < a.len() {
             a[l] += len_mm * t.width.to_mm();
@@ -72,7 +72,7 @@ pub(crate) fn polygon_area_mm2(poly: &[Point]) -> f64 {
         let b = poly[(i + 1) % poly.len()];
         s2 += a.x.0 as f64 * b.y.0 as f64 - b.x.0 as f64 * a.y.0 as f64;
     }
-    (s2.abs() / 2.0) * 1.0e-12
+    crate::geom::square_mm(s2.abs() / 2.0)
 }
 
 pub(crate) fn polygon_vertex_mean(poly: &[Point]) -> Option<Point> {
@@ -109,7 +109,7 @@ pub fn copper_imbalance(board: &Board<GridSpec>) -> f64 {
 
 /// Different-net via pairs closer than `min_gap` (centre distance).
 pub(crate) fn via_adjacency<S>(board: &Board<S>, min_gap: Nm) -> (usize, Vec<Point>) {
-    let g = min_gap.0 as f64;
+    let g = min_gap.measured();
     let v = &board.vias;
     let mut count = 0;
     let mut pts = Vec::new();
@@ -118,7 +118,7 @@ pub(crate) fn via_adjacency<S>(board: &Board<S>, min_gap: Nm) -> (usize, Vec<Poi
             if v[i].net == vj.net {
                 continue;
             }
-            if v[i].pos.euclid_nm(vj.pos) < g {
+            if v[i].pos.distance(vj.pos) < g {
                 count += 1;
                 pts.push(v[i].pos);
             }

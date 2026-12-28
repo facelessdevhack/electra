@@ -5,7 +5,6 @@
 //! squares, and a Francis double-shift QR eigensolver for pole relocation.
 use crate::{Complex64, Frequency};
 use std::error::Error;
-use std::f64::consts::TAU;
 use std::fmt::{self, Write as _};
 
 /// Configuration for [`fit_rational`].
@@ -98,7 +97,10 @@ impl RationalModel {
     /// Evaluate the rational model at physical frequency `freq` (`s = j 2π f`).
     #[must_use]
     pub fn at(&self, freq: Frequency) -> Complex64 {
-        self.eval(Complex64::new(0., TAU * freq.into_base()))
+        self.eval(Complex64::new(
+            0.,
+            crate::angular::angular(freq).into_base(),
+        ))
     }
 
     /// True if every pole lies strictly in the open left half-plane (`Re(p) < 0`).
@@ -255,8 +257,8 @@ fn initial_poles(freqs: &[f64], order: usize) -> Vec<Complex64> {
         .fold(f64::INFINITY, f64::min)
         .max(1e-12);
     let fmax = freqs.iter().copied().fold(0_f64, f64::max).max(fmin * 10.);
-    let wmin = TAU * fmin;
-    let wmax = TAU * fmax;
+    let wmin = crate::angular::angular(Frequency::from_base(fmin)).into_base();
+    let wmax = crate::angular::angular(Frequency::from_base(fmax)).into_base();
     let mut poles = Vec::with_capacity(order);
     let pairs = order / 2;
     let has_real = order % 2 == 1;
@@ -333,7 +335,10 @@ fn fit_normalized(
             return Err(VectorFitError::NonFiniteData);
         }
         freqs.push(fh);
-        s_vals.push(Complex64::new(0., TAU * fh));
+        s_vals.push(Complex64::new(
+            0.,
+            crate::angular::angular(freq).into_base(),
+        ));
         f_vals.push(val);
     }
     let k_pts = s_vals.len();
@@ -351,10 +356,14 @@ fn fit_normalized(
     }
     let fmax = freqs.iter().copied().fold(0_f64, f64::max);
     // Normalize frequency variable s_hat = s / w_scale so |s_hat| ~ O(1) for optimal conditioning.
-    let w_scale = TAU * (fmin * fmax).sqrt();
+    let scale = crate::angular::angular(Frequency::from_base((fmin * fmax).sqrt()));
+    let w_scale = scale.into_base();
     let inv_w = 1. / w_scale;
     let s_norm: Vec<Complex64> = s_vals.iter().map(|&s| s * inv_w).collect();
-    let freqs_norm: Vec<f64> = freqs.iter().map(|&f| f / (w_scale / TAU)).collect();
+    let freqs_norm: Vec<f64> = freqs
+        .iter()
+        .map(|&f| f / scale.frequency().into_base())
+        .collect();
 
     let mut poles = initial_poles(&freqs_norm, n);
     let extra = usize::from(options.fit_constant) + usize::from(options.fit_proportional);

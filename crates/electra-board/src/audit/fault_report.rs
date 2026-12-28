@@ -76,7 +76,7 @@ pub struct FaultReport {
     /// Differential-pair pad-entry breakouts whose absolute uncoupled length exceeds the budget.
     pub diff_pair_pad_entry_length_violations: usize,
     /// Aggregate excess length-mismatch (mm) summed over every routed differential pair.
-    pub diff_pair_total_length_mismatch_mm: f64,
+    pub diff_pair_total_length_mismatch: aequitas::systems::si::quantities::Length,
     /// Unrelated signal copper routed inside a differential-pair keepout corridor.
     pub diff_pair_keepout_violations: usize,
     /// High-speed tracks routed closer to the board edges than `high_speed_edge_clearance`.

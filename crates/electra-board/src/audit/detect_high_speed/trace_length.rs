@@ -7,8 +7,9 @@ use aequitas::systems::si::constants::SPEED_OF_LIGHT;
 use crate::audit::net_util::{high_speed_net_set, is_clock_like_net, track_midpoint};
 use crate::audit::policy::AuditPolicy;
 use crate::board::{Board, NetId};
-use crate::geom::Point;
+use crate::geom::{MeasuredNm, Point};
 use crate::rules::DesignRules;
+use aequitas::systems::si::{quantities::Length, units::Nanometer};
 
 pub(crate) fn detect_transmission_line_length_violations<S>(
     board: &Board<S>,
@@ -20,17 +21,19 @@ pub(crate) fn detect_transmission_line_length_violations<S>(
         return (0, Vec::new());
     }
     let hs_nets = high_speed_net_set(board, policy);
-    let c0_nm_per_s = *SPEED_OF_LIGHT.as_base() * 1.0e9;
     let er_eff = rules.dielectric_er.into_base().max(1.0);
-    let lambda_10_nm = c0_nm_per_s / (10.0 * freq * er_eff.sqrt());
+    let limit: Length = SPEED_OF_LIGHT / (rules.high_speed_frequency * 10.0 * er_eff.sqrt());
+    let lambda_10_nm = MeasuredNm::from_nm(limit.in_unit::<Nanometer>());
 
-    let mut nets: BTreeMap<NetId, (f64, Point)> = BTreeMap::new();
+    let mut nets: BTreeMap<NetId, (MeasuredNm, Point)> = BTreeMap::new();
     for t in &board.tracks {
         if !hs_nets.contains(&t.net) && !is_clock_like_net(board, t.net, policy) {
             continue;
         }
-        let entry = nets.entry(t.net).or_insert((0.0, track_midpoint(t)));
-        entry.0 += t.start.euclid_nm(t.end);
+        let entry = nets
+            .entry(t.net)
+            .or_insert((MeasuredNm::ZERO, track_midpoint(t)));
+        entry.0 = entry.0 + t.start.distance(t.end);
     }
 
     let mut count = 0;

@@ -80,7 +80,7 @@ pub(crate) fn detect_split_plane_crossings<S>(
 
     let mut count = 0;
     let mut pts = Vec::new();
-    let max_dist = rules.split_plane_stitching_cap_distance.0 as f64;
+    let max_dist = rules.split_plane_stitching_cap_distance.measured();
 
     let stitching_caps: Vec<&Component> = comps
         .iter()
@@ -107,7 +107,7 @@ pub(crate) fn detect_split_plane_crossings<S>(
                             Nm((t.start.y.0 + t.end.y.0) / 2),
                         );
                         let has_stitching = stitching_caps.iter().any(|c| {
-                            c.placement.pos.euclid_nm(mid) <= max_dist
+                            c.placement.pos.distance(mid) <= max_dist
                                 && c.nets.contains(&Some(zone.net))
                                 && c.nets.iter().flatten().any(|&n| {
                                     n != zone.net

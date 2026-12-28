@@ -60,7 +60,7 @@ impl Nm {
     #[inline]
     #[must_use]
     pub fn to_mm(self) -> f64 {
-        (self.0 as f64) * (metres_per::<Nanometer>() / metres_per::<Millimeter>())
+        self.measured().to_mm()
     }
 
     /// Value in microns (f64).
@@ -192,5 +192,86 @@ mod tests {
             metres_per::<Nanometer>() / metres_per::<Micrometre>(),
             1.0e-3
         );
+    }
+}
+
+/// Unrounded distance for board rules. Keep both operands on the nanometre
+/// grid until after comparison, especially for half-widths and zero gaps.
+#[repr(transparent)]
+#[derive(Clone, Copy, Debug, Default, PartialOrd, PartialEq)]
+pub(crate) struct MeasuredNm(f64);
+
+impl Nm {
+    pub(crate) fn measured(self) -> MeasuredNm {
+        MeasuredNm(self.0 as f64)
+    }
+}
+impl MeasuredNm {
+    pub(crate) const ZERO: Self = Self(0.);
+    pub(crate) const INFINITY: Self = Self(f64::INFINITY);
+    pub(crate) fn from_nm(nm: f64) -> Self {
+        Self(nm)
+    }
+    pub(crate) fn to_mm(self) -> f64 {
+        self.0 * (metres_per::<Nanometer>() / metres_per::<Millimeter>())
+    }
+    pub(crate) fn min(self, other: Self) -> Self {
+        Self(self.0.min(other.0))
+    }
+    pub(crate) fn max(self, other: Self) -> Self {
+        Self(self.0.max(other.0))
+    }
+    pub(crate) fn abs(self) -> Self {
+        Self(self.0.abs())
+    }
+    pub(crate) fn total_cmp(&self, other: &Self) -> std::cmp::Ordering {
+        self.0.total_cmp(&other.0)
+    }
+    pub(crate) fn ratio(self, other: Self) -> f64 {
+        self.0 / other.0
+    }
+}
+impl Add for MeasuredNm {
+    type Output = Self;
+    fn add(self, rhs: Self) -> Self {
+        Self(self.0 + rhs.0)
+    }
+}
+impl Sub for MeasuredNm {
+    type Output = Self;
+    fn sub(self, rhs: Self) -> Self {
+        Self(self.0 - rhs.0)
+    }
+}
+impl Mul<f64> for MeasuredNm {
+    type Output = Self;
+    fn mul(self, rhs: f64) -> Self {
+        Self(self.0 * rhs)
+    }
+}
+
+/// Normalize a squared board distance for the placement and copper-area scores.
+pub(crate) fn square_mm(nm2: f64) -> f64 {
+    let scale = metres_per::<Nanometer>() / metres_per::<Millimeter>();
+    nm2 * (scale * scale)
+}
+
+#[cfg(test)]
+mod measured_tests {
+    use super::*;
+    use crate::geom::{Point, orient};
+
+    #[test]
+    fn fractional_edges_and_large_translations_keep_integer_predicates() {
+        assert_eq!(size_of::<MeasuredNm>(), size_of::<f64>());
+        let base = 1_i64 << 55;
+        let point = |x, y| Point::new(Nm(base + x), Nm(base + y));
+        let a = point(0, 0);
+        let b = point(3, 4);
+        assert_eq!(orient(a, b, point(1, 1)), -1);
+        let gap = a.distance(b) - Nm(5).measured() * 0.5 - Nm(4).measured() * 0.5;
+        assert_eq!(gap, Nm(1).measured() * 0.5);
+        assert_eq!(gap.to_mm(), 0.000_000_5);
+        assert_eq!(square_mm(1_000_000_000_000.), 1.);
     }
 }

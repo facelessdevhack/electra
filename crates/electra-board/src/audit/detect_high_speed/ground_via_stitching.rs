@@ -3,6 +3,7 @@
 use crate::audit::net_util::{high_speed_net_set, is_clock_like_net};
 use crate::audit::policy::AuditPolicy;
 use crate::board::{Board, NetClassKind};
+use crate::geom::MeasuredNm;
 use crate::geom::{Nm, Point};
 use crate::rules::DesignRules;
 
@@ -11,8 +12,8 @@ pub(crate) fn detect_ground_via_stitching_violations<S>(
     rules: &DesignRules,
     policy: &AuditPolicy,
 ) -> (usize, Vec<Point>) {
-    let spacing_nm = rules.max_ground_via_stitching_spacing.0 as f64;
-    if spacing_nm <= 0.0 {
+    let spacing_nm = rules.max_ground_via_stitching_spacing.measured();
+    if spacing_nm <= MeasuredNm::ZERO {
         return (0, Vec::new());
     }
 
@@ -31,8 +32,8 @@ pub(crate) fn detect_ground_via_stitching_violations<S>(
         if !hs_nets.contains(&t.net) && !is_clock_like_net(board, t.net, policy) {
             continue;
         }
-        let seg_len = t.start.euclid_nm(t.end);
-        let n_samples = ((seg_len / (spacing_nm * 0.5)).ceil() as usize).max(1);
+        let seg_len = t.start.distance(t.end);
+        let n_samples = ((seg_len.ratio(spacing_nm * 0.5)).ceil() as usize).max(1);
         let mut failed_at: Option<Point> = None;
         for i in 0..=n_samples {
             let frac = i as f64 / n_samples as f64;
@@ -42,7 +43,7 @@ pub(crate) fn detect_ground_via_stitching_violations<S>(
             );
             let nearest = ground_via_pts
                 .iter()
-                .fold(f64::INFINITY, |acc, &g| acc.min(sample.euclid_nm(g)));
+                .fold(MeasuredNm::INFINITY, |acc, &g| acc.min(sample.distance(g)));
             if nearest > spacing_nm {
                 failed_at = Some(sample);
                 break;
@@ -65,7 +66,7 @@ pub(crate) fn detect_high_speed_via_return_count_violations<S>(
         return (0, Vec::new());
     }
     let hs_nets = high_speed_net_set(board, policy);
-    let max_dist = rules.high_speed_transition_ground_via_distance.0 as f64;
+    let max_dist = rules.high_speed_transition_ground_via_distance.measured();
     let min_count = rules.min_signal_via_return_count;
 
     let ground_transition_vias: Vec<Point> = board
@@ -86,7 +87,7 @@ pub(crate) fn detect_high_speed_via_return_count_violations<S>(
         }
         let return_count = ground_transition_vias
             .iter()
-            .filter(|&&g| via.pos.euclid_nm(g) <= max_dist)
+            .filter(|&&g| via.pos.distance(g) <= max_dist)
             .count();
         if return_count < min_count {
             count += 1;

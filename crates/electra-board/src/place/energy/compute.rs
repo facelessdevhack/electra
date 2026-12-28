@@ -67,14 +67,14 @@ pub fn energy(
         for k in &mech_keepouts {
             let area = rect.overlap_area(*k);
             if area > 0.0 {
-                t.mech_keepout += area * 1.0e-12;
+                t.mech_keepout += crate::geom::square_mm(area);
             }
         }
 
         for d in comps.iter().skip(i + 1) {
             let area = rect_clear.overlap_area(d.courtyard(lib).inflate(half_clear));
             if area > 0.0 {
-                t.overlap += area * 1.0e-12;
+                t.overlap += crate::geom::square_mm(area);
             }
         }
     }

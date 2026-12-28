@@ -230,7 +230,7 @@ fn annealing_pulls_termination_resistor_toward_active_pad() {
         steps: 500,
         t0: 1.0,
         cooling: 0.995,
-        step_mm: 3.0,
+        step: Nm::from_mm(3.).length(),
         rot_prob: 0.0,
         seed: 0xA11C_EE55,
     };

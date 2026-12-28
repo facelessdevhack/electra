@@ -30,7 +30,7 @@ use crate::{
 use aequitas::systems::si::quantities::{
     AcousticImpedance, Area, MassDensity, PressurePerElectricCurrent, Velocity,
 };
-use std::f64::consts::{FRAC_PI_2, TAU};
+use std::f64::consts::FRAC_PI_2;
 
 /// Geometry and material of a [`Plate`].
 #[derive(Clone, Copy, Debug)]
@@ -226,8 +226,10 @@ impl Plate {
             (0.5 * (size + slope.re)).sqrt(),
             slope.im / (2. * (size + slope.re)).sqrt(),
         );
-        let theta =
-            real(TAU * hz * self.0.thickness.into_base() / self.0.velocity.into_base()) / root;
+        let theta = real(
+            crate::angular::angular(frequency).into_base() * self.0.thickness.into_base()
+                / self.0.velocity.into_base(),
+        ) / root;
         // Half angles keep 1 - cos(theta) at low frequency.
         let half = theta * 0.5;
         let (sin, cos) = (
@@ -245,7 +247,8 @@ impl Plate {
         let k2 = real(self.0.coupling.into_base().powi(2)) / slope;
         let up = j * (z1 + z2) * cos - sin * 2.;
         let down = (z1 + z2) * (cos * cos - sin * sin) + j * (real(1.) + z1 * z2) * sin * cos * 2.;
-        let susceptance = j * real(TAU * hz * self.clamped().into_base());
+        let susceptance =
+            j * real(crate::angular::angular(frequency).into_base() * self.clamped().into_base());
         let z = (real(1.) + j * k2 * (sin / half) * up / down) / susceptance;
         if z.re.is_finite() && z.im.is_finite() {
             Ok(PortImpedance::Finite(ElectricalImpedance::from_base(z)))

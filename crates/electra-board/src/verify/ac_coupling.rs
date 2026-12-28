@@ -1,5 +1,6 @@
 //! AC coupling — high-frequency coplanar edge coupling check.
 
+use crate::geom::MeasuredNm;
 use std::collections::HashMap;
 
 use aequitas::systems::si::{
@@ -152,9 +153,9 @@ pub fn parasitic_ac_coupling_check_with(
             }
 
             if overlap_nm > 0.0 && spacing_nm > 0.0 {
-                let spacing = spacing_nm * 1.0e-6;
+                let spacing = MeasuredNm::from_nm(spacing_nm).to_mm();
                 if spacing > 0.0 && spacing <= 2.0 {
-                    let len = overlap_nm * 1.0e-6;
+                    let len = MeasuredNm::from_nm(overlap_nm).to_mm();
                     let c_seg = len * 0.008 * (1.0 + 2.0 * w_i / spacing).ln();
                     *net_caps_pf.entry(sw_net).or_default() += c_seg;
                     net_ground_name

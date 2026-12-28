@@ -2,7 +2,7 @@
 use super::{curve, sexpr::invalid};
 use crate::board::{Board, LayerId, NetClassKind, NetId, Pad, Track, Via, Zone, ZoneFill};
 use crate::geom::{Nm, Point};
-use aequitas::systems::si::quantities::Length;
+use aequitas::systems::si::quantities::{Angle, Length};
 use std::collections::BTreeMap;
 use std::io::Result;
 
@@ -82,8 +82,8 @@ pub struct KicadPad {
     pub shape: KicadPadShape,
     /// Pad position in integer nanometres.
     pub pos: Point,
-    /// Angle of the pad on the board in degrees.
-    pub rotation_deg: f64,
+    /// Absolute pad rotation on the board, serialized in degrees.
+    pub rotation: Angle,
     /// Width and height before the rotation.
     pub size: [Nm; 2],
     /// Width and height of the hole.
@@ -105,8 +105,8 @@ pub struct KicadFootprint {
     pub lib_id: String,
     /// Placement origin in integer nanometres.
     pub pos: Point,
-    /// Rotation in degrees.
-    pub rotation_deg: f64,
+    /// Footprint rotation, serialized in degrees.
+    pub rotation: Angle,
     /// Footprint layer (`"F.Cu"` or `"B.Cu"`).
     pub layer: String,
     /// Reference designator, if present.
@@ -433,5 +433,18 @@ impl KicadPcb {
             }
         }
         Ok(board)
+    }
+}
+
+/// Use one rotation convention for both directions. Exact quarter turns
+/// avoid introducing a residual offset into integer board coordinates.
+pub(super) fn rotation_components(angle: Angle) -> (f64, f64) {
+    use aequitas::systems::si::units::Degree;
+    match angle.in_unit::<Degree>().rem_euclid(360.) {
+        0. => (0., 1.),
+        90. => (1., 0.),
+        180. => (0., -1.),
+        270. => (-1., 0.),
+        _ => angle.into_base().sin_cos(),
     }
 }
