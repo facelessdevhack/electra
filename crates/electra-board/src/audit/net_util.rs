@@ -1,5 +1,6 @@
 //! Net query utilities — shared helpers for routing, diff-pair, and high-speed detectors.
 
+use crate::geom::MeasuredNm;
 use std::collections::{HashMap, HashSet};
 
 use aequitas::systems::si::units::Nanometer;
@@ -21,7 +22,10 @@ pub(crate) fn diff_pair_coupling_caps(
 }
 
 /// Distance (nm) from each pad on `net` to the nearest track endpoint on the same net.
-pub(crate) fn diff_pair_pad_entry_distances<S>(board: &Board<S>, net: NetId) -> Vec<(f64, Point)> {
+pub(crate) fn diff_pair_pad_entry_distances<S>(
+    board: &Board<S>,
+    net: NetId,
+) -> Vec<(MeasuredNm, Point)> {
     let endpoints: Vec<Point> = board
         .tracks
         .iter()
@@ -32,13 +36,13 @@ pub(crate) fn diff_pair_pad_entry_distances<S>(board: &Board<S>, net: NetId) -> 
         return Vec::new();
     }
 
-    let mut distances: Vec<(f64, Point)> = board
+    let mut distances: Vec<(MeasuredNm, Point)> = board
         .pads_of(net)
         .map(|pad| {
             let nearest = endpoints
                 .iter()
-                .map(|&endpoint| pad.pos.euclid_nm(endpoint))
-                .fold(f64::INFINITY, f64::min);
+                .map(|&endpoint| pad.pos.distance(endpoint))
+                .fold(MeasuredNm::INFINITY, MeasuredNm::min);
             (nearest, pad.pos)
         })
         .collect();
@@ -194,6 +198,6 @@ pub(crate) fn diff_pair_member_to_pair(pairs: &[(NetId, NetId)]) -> HashMap<NetI
 
 /// Helper converting an `aequitas` `Length` returned by `route::diff_pair_layer_segment_lengths`
 /// into nanometres.
-pub(crate) fn length_to_nm(len: aequitas::systems::si::quantities::Length) -> f64 {
-    len.in_unit::<Nanometer>()
+pub(crate) fn length_to_nm(len: aequitas::systems::si::quantities::Length) -> MeasuredNm {
+    MeasuredNm::from_nm(len.in_unit::<Nanometer>())
 }

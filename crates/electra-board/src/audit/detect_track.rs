@@ -1,5 +1,6 @@
 //! Track- and via-geometry violation detectors.
 
+use crate::geom::MeasuredNm;
 use std::collections::{BTreeMap, HashMap};
 
 use crate::audit::net_util::parallel_bus_group_name;
@@ -88,8 +89,8 @@ pub(crate) fn detect_serpentine_violations<S>(
         let is_routing_seg = ends.get(&key(t.start)).copied().unwrap_or(0) >= 2
             && ends.get(&key(t.end)).copied().unwrap_or(0) >= 2;
         if is_routing_seg {
-            let len = t.start.euclid_nm(t.end);
-            let limit = 1.5 * t.width.0 as f64;
+            let len = t.start.distance(t.end);
+            let limit = t.width.measured() * 1.5;
             if len < limit {
                 length_violations += 1;
                 pts.push(Point::new(
@@ -171,7 +172,7 @@ pub(crate) fn detect_serpentine_violations<S>(
                     }
                     if edge_gap <= rules.serpentine_compensation_bend_distance.0
                         && nearest_distance(midpoint, &bends)
-                            > rules.serpentine_compensation_bend_distance.0 as f64
+                            > rules.serpentine_compensation_bend_distance.measured()
                     {
                         compensation_distance_violations += 1;
                         pts.push(midpoint);
@@ -208,7 +209,7 @@ pub(crate) fn detect_serpentine_violations<S>(
                     }
                     if edge_gap <= rules.serpentine_compensation_bend_distance.0
                         && nearest_distance(midpoint, &bends)
-                            > rules.serpentine_compensation_bend_distance.0 as f64
+                            > rules.serpentine_compensation_bend_distance.measured()
                     {
                         compensation_distance_violations += 1;
                         pts.push(midpoint);
@@ -226,12 +227,12 @@ pub(crate) fn detect_serpentine_violations<S>(
     )
 }
 
-pub(crate) fn nearest_distance(p: Point, points: &[Point]) -> f64 {
+pub(crate) fn nearest_distance(p: Point, points: &[Point]) -> MeasuredNm {
     points
         .iter()
-        .map(|&q| p.euclid_nm(q))
-        .min_by(f64::total_cmp)
-        .unwrap_or(f64::INFINITY)
+        .map(|&q| p.distance(q))
+        .min_by(MeasuredNm::total_cmp)
+        .unwrap_or(MeasuredNm::INFINITY)
 }
 
 pub(crate) fn detect_via_spacing_violations<S>(
@@ -241,15 +242,15 @@ pub(crate) fn detect_via_spacing_violations<S>(
     let mut count = 0;
     let mut pts = Vec::new();
     let vias = &board.vias;
-    let limit = rules.min_via_to_via_spacing.0 as f64;
+    let limit = rules.min_via_to_via_spacing.measured();
     for i in 0..vias.len() {
         let vi = &vias[i];
         for vj in vias.iter().skip(i + 1) {
             if vi.net == vj.net {
                 continue;
             }
-            let dist = vi.pos.euclid_nm(vj.pos);
-            let gap = dist - (vi.diameter.0 as f64 + vj.diameter.0 as f64) / 2.0;
+            let dist = vi.pos.distance(vj.pos);
+            let gap = dist - (vi.diameter.measured() + vj.diameter.measured()) * 0.5;
             if gap < limit {
                 count += 1;
                 pts.push(vi.pos);
@@ -266,7 +267,7 @@ pub(crate) fn detect_plane_hotspot_via_spacing_violations<S>(
     let mut count = 0;
     let mut pts = Vec::new();
     let vias = &board.vias;
-    let limit = rules.min_via_to_via_spacing.0 as f64;
+    let limit = rules.min_via_to_via_spacing.measured();
     for i in 0..vias.len() {
         let vi = &vias[i];
         if board.class_of(vi.net) == NetClassKind::Ground {
@@ -276,8 +277,8 @@ pub(crate) fn detect_plane_hotspot_via_spacing_violations<S>(
             if vi.net != vj.net {
                 continue;
             }
-            let dist = vi.pos.euclid_nm(vj.pos);
-            let gap = dist - (vi.diameter.0 as f64 + vj.diameter.0 as f64) / 2.0;
+            let dist = vi.pos.distance(vj.pos);
+            let gap = dist - (vi.diameter.measured() + vj.diameter.measured()) * 0.5;
             if gap < limit {
                 count += 1;
                 pts.push(Point::new(
@@ -316,7 +317,7 @@ pub(crate) fn detect_parallel_bus_length_mismatch_violations<S>(
             let mut length_mm = 0.0;
             let mut midpoint = None;
             for track in board.tracks.iter().filter(|track| track.net == net) {
-                length_mm += track.start.euclid_nm(track.end) * 1.0e-6;
+                length_mm += track.start.distance(track.end).to_mm();
                 midpoint = Some(Point::new(
                     Nm((track.start.x.0 + track.end.x.0) / 2),
                     Nm((track.start.y.0 + track.end.y.0) / 2),

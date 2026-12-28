@@ -116,7 +116,7 @@ pub(crate) fn detect_power_reference_stitching_cap_violations<S>(
 ) -> (usize, Vec<Point>) {
     let hs_nets = high_speed_net_set(board, policy);
     let zones = reference_zones(board);
-    let max_dist = rules.power_reference_stitching_cap_distance.0 as f64;
+    let max_dist = rules.power_reference_stitching_cap_distance.measured();
     let mut count = 0;
     let mut pts = Vec::new();
 
@@ -130,7 +130,7 @@ pub(crate) fn detect_power_reference_stitching_cap_violations<S>(
         let has_stitching_at = |point: Point| {
             comps.iter().any(|c| {
                 c.refdes.starts_with('C')
-                    && c.placement.pos.euclid_nm(point) <= max_dist
+                    && c.placement.pos.distance(point) <= max_dist
                     && c.nets.contains(&Some(power_zone.net))
                     && c.nets
                         .iter()

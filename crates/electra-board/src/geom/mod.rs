@@ -11,7 +11,7 @@ use aequitas::systems::si::quantities::Length;
 pub(crate) use distance::{dist_point_seg_nm, dist_seg_seg_nm};
 pub use grid::{GridError, GridSpec};
 pub use length::Nm;
-pub(crate) use length::length_from_nm;
+pub(crate) use length::{MeasuredNm, length_from_nm, square_mm};
 pub use mech::{MechFeature, MechKind, mechanical_features};
 pub use polygon::{distance_to_polygon_boundary, point_in_polygon, segment_in_polygon};
 /// A point on the board in exact nanometre coordinates.
@@ -43,6 +43,11 @@ impl Point {
     #[must_use]
     pub fn euclid(self, other: Point) -> Length {
         length_from_nm(self.euclid_nm(other))
+    }
+
+    #[inline]
+    pub(crate) fn distance(self, other: Point) -> MeasuredNm {
+        MeasuredNm::from_nm(self.euclid_nm(other))
     }
 
     #[inline]

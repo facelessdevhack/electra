@@ -23,7 +23,7 @@ pub(super) fn accumulate_thermal(
     let ts = cfg.thermal_spacing.to_mm();
     for i in 0..active.len() {
         for j in (i + 1)..active.len() {
-            let d = active[i].euclid_nm(active[j]) * 1.0e-6;
+            let d = active[i].distance(active[j]).to_mm();
             t.thermal += (ts - d).max(0.0);
         }
     }
@@ -43,7 +43,7 @@ pub(super) fn accumulate_thermal(
             let mut min_d = f64::INFINITY;
             for i in 0..positions.len() {
                 for j in (i + 1)..positions.len() {
-                    let d = positions[i].euclid_nm(positions[j]) * 1.0e-6;
+                    let d = positions[i].distance(positions[j]).to_mm();
                     min_d = min_d.min(d);
                 }
             }

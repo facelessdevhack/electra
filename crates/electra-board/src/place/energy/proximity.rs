@@ -41,7 +41,7 @@ pub(super) fn accumulate_proximity(
         let mut nearest = f64::INFINITY;
         for (k, pad) in lib[ic_c.fp].pads.iter().enumerate() {
             if pad.power_pin {
-                let d = cap.euclid_nm(ic_c.pad_pos(lib, k)) * 1.0e-6;
+                let d = cap.distance(ic_c.pad_pos(lib, k)).to_mm();
                 nearest = nearest.min(d);
             }
         }
@@ -66,7 +66,7 @@ pub(super) fn accumulate_proximity(
                 }
                 for (active_pos, _active_layers, active_net) in active.placed_pads(lib) {
                     if active_net == Some(net) {
-                        nearest = nearest.min(term_pos.euclid_nm(active_pos) * 1.0e-6);
+                        nearest = nearest.min(term_pos.distance(active_pos).to_mm());
                     }
                 }
             }
@@ -92,7 +92,7 @@ pub(super) fn accumulate_proximity(
                 }
                 for (conn_pos, _conn_layers, conn_net) in connector.placed_pads(lib) {
                     if conn_net == Some(net) {
-                        nearest = nearest.min(supp_pos.euclid_nm(conn_pos) * 1.0e-6);
+                        nearest = nearest.min(supp_pos.distance(conn_pos).to_mm());
                     }
                 }
             }
@@ -115,7 +115,7 @@ pub(super) fn accumulate_proximity(
             let Some(net) = osc_net else { continue };
             for (ic_pos, _ic_layers, ic_net) in ic.placed_pads(lib) {
                 if ic_net == Some(net) {
-                    nearest = nearest.min(osc_pos.euclid_nm(ic_pos) * 1.0e-6);
+                    nearest = nearest.min(osc_pos.distance(ic_pos).to_mm());
                 }
             }
         }

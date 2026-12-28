@@ -320,7 +320,9 @@ pub fn audit_with_field(
         diff_pair_pad_entry_mismatch_violations,
         diff_pair_pad_entry_length_violations,
         parallel_bus_length_mismatch_violations,
-        diff_pair_total_length_mismatch_mm,
+        diff_pair_total_length_mismatch: aequitas::systems::si::quantities::Length::from_unit::<
+            aequitas::systems::si::units::Millimeter,
+        >(diff_pair_total_length_mismatch_mm),
         diff_pair_keepout_violations,
         high_speed_edge_violations,
         high_speed_component_edge_violations,

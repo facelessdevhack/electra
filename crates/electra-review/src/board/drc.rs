@@ -399,12 +399,13 @@ pub(super) fn collect_drc_findings(subject: &BoardReviewSubject<'_>, out: &mut V
             ev_count("allowed violations", 0, Basis::Limit("DesignRules DRC")),
         ];
         if rule == "board-drc-diff-pair-length-mismatch"
-            && drc.diff_pair_total_length_mismatch_mm > 0.0
+            && drc.diff_pair_total_length_mismatch.into_base() > 0.0
         {
             evidence.push(ev_text(
                 format!(
                     "aggregate length mismatch: {:.3} mm",
-                    drc.diff_pair_total_length_mismatch_mm
+                    drc.diff_pair_total_length_mismatch
+                        .in_unit::<aequitas::systems::si::units::Millimeter>()
                 ),
                 Basis::Calculated,
             ));

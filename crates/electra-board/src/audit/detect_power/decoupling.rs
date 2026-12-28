@@ -1,6 +1,7 @@
 //! Decoupling capacitor placement and dielectric-grade violation detectors.
 
 use crate::board::{Board, NetClassKind};
+use crate::geom::MeasuredNm;
 use crate::geom::Point;
 use crate::place::{Component, DielectricGrade, FootprintDef, Role};
 use crate::rules::DesignRules;
@@ -62,7 +63,7 @@ pub(crate) fn detect_decoupling_cap_distance_violations(
     lib: &[FootprintDef],
     rules: &DesignRules,
 ) -> (usize, Vec<Point>) {
-    let max_dist = rules.max_decoupling_cap_distance.0 as f64;
+    let max_dist = rules.max_decoupling_cap_distance.measured();
     let mut count = 0;
     let mut pts = Vec::new();
 
@@ -79,17 +80,17 @@ pub(crate) fn detect_decoupling_cap_distance_violations(
         }
         let ic_fp = &lib[ic.fp];
 
-        let mut nearest: f64 = f64::INFINITY;
+        let mut nearest = MeasuredNm::INFINITY;
         for (pad_idx, ic_pad) in ic_fp.pads.iter().enumerate() {
             if !ic_pad.power_pin {
                 continue;
             }
-            let d = cap.placement.pos.euclid_nm(ic.pad_pos(lib, pad_idx));
+            let d = cap.placement.pos.distance(ic.pad_pos(lib, pad_idx));
             if d < nearest {
                 nearest = d;
             }
         }
-        if nearest.is_finite() && nearest > max_dist {
+        if nearest < MeasuredNm::INFINITY && nearest > max_dist {
             count += 1;
             pts.push(cap.placement.pos);
         }

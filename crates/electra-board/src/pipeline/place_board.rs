@@ -1,6 +1,7 @@
 //! Placement-to-routing bridge: build the [`Board`] from placed components, plus the
 //! placement-stage keepout, repulsion, and pad-entry helpers.
 
+use crate::geom::MeasuredNm;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 
 use crate::board::{Board, NetClassKind, NetId, Pad, Via};
@@ -65,7 +66,7 @@ pub fn apply_emi_pair_repulsion(
     coupling: Nm,
 ) {
     let movable_set: BTreeSet<usize> = movable.iter().copied().collect();
-    let coupling_nm = coupling.0 as f64;
+    let coupling_nm = coupling.measured();
     let mut delta = vec![(0.0f64, 0.0f64); comps.len()];
     for i in 0..comps.len() {
         if comps[i].fp >= lib.len() {
@@ -75,7 +76,7 @@ pub fn apply_emi_pair_repulsion(
             if comps[j].fp >= lib.len() {
                 continue;
             }
-            let mut worst = 0.0f64;
+            let mut worst = MeasuredNm::ZERO;
             for (pi, _layers_i, ni) in comps[i].placed_pads(lib) {
                 let Some(ni) = ni else { continue };
                 let hi = matches!(board.class_of(ni), NetClassKind::Hv);
@@ -85,10 +86,10 @@ pub fn apply_emi_pair_repulsion(
                     if hi == hj {
                         continue;
                     }
-                    worst = worst.max((coupling_nm - pi.euclid_nm(pj)).max(0.0));
+                    worst = worst.max(coupling_nm - pi.distance(pj));
                 }
             }
-            if worst <= 0.0 {
+            if worst <= MeasuredNm::ZERO {
                 continue;
             }
             let ci = comps[i].placement.pos;
@@ -101,7 +102,7 @@ pub fn apply_emi_pair_repulsion(
             } else {
                 (1.0, 0.0)
             };
-            let step_mm = worst * 0.5e-6;
+            let step_mm = worst.to_mm() * 0.5;
             if movable_set.contains(&i) {
                 delta[i].0 += ux * step_mm;
                 delta[i].1 += uy * step_mm;

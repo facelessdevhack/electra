@@ -88,7 +88,7 @@ pub(crate) fn detect_diff_pair_transition_ground_via_symmetry_violations<S>(
         .iter()
         .filter(|v| board.class_of(v.net) == NetClassKind::Ground && v.from != v.to)
         .collect();
-    let max_dist = rules.high_speed_transition_ground_via_distance.0 as f64;
+    let max_dist = rules.high_speed_transition_ground_via_distance.measured();
     let tolerance = rules.diff_pair_via_symmetry_tolerance.0;
     let mut count = 0;
     let mut pts = Vec::new();
@@ -100,11 +100,10 @@ pub(crate) fn detect_diff_pair_transition_ground_via_symmetry_violations<S>(
         let transition_ground_stations = |net| {
             let mut stations = Vec::new();
             for via in board.vias.iter().filter(|v| v.net == net && v.from != v.to) {
-                if let Some(ground) = ground_vias.iter().min_by(|a, b| {
-                    via.pos
-                        .euclid_nm(a.pos)
-                        .total_cmp(&via.pos.euclid_nm(b.pos))
-                }) && via.pos.euclid_nm(ground.pos) <= max_dist
+                if let Some(ground) = ground_vias
+                    .iter()
+                    .min_by(|a, b| via.pos.distance(a.pos).total_cmp(&via.pos.distance(b.pos)))
+                    && via.pos.distance(ground.pos) <= max_dist
                 {
                     stations.push(match axis {
                         PairAxis::X => ground.pos.x.0,

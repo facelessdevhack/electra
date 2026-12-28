@@ -3,21 +3,22 @@
 use crate::audit::crosstalk::point_features;
 use crate::audit::fault_report::is_hv;
 use crate::board::Board;
+use crate::geom::MeasuredNm;
 use crate::geom::{Nm, Point, dist_point_seg_nm, dist_seg_seg_nm};
 use crate::rules::DesignRules;
 
 /// Different-net copper whose **edge-to-edge** gap is below `risk_margin` (a graded warning band
 /// beyond binary DRC); HV-involved pairs weighted 2×, `score` ramps linearly as the gap closes.
 pub(crate) fn near_shorts<S>(board: &Board<S>, risk_margin: Nm) -> (usize, f64, Vec<Point>) {
-    let m = risk_margin.0 as f64;
+    let m = risk_margin.measured();
     let mut count = 0usize;
     let mut score = 0.0f64;
     let mut pts = Vec::new();
-    let mut hit = |gap: f64, hv: bool, at: Point, count: &mut usize, score: &mut f64| {
+    let mut hit = |gap: MeasuredNm, hv: bool, at: Point, count: &mut usize, score: &mut f64| {
         if gap < m {
             *count += 1;
             let w = if hv { 2.0 } else { 1.0 };
-            *score += w * (m - gap.max(0.0)) / m;
+            *score += ((m - gap.max(MeasuredNm::ZERO)) * w).ratio(m);
             pts.push(at);
         }
     };
@@ -25,24 +26,28 @@ pub(crate) fn near_shorts<S>(board: &Board<S>, risk_margin: Nm) -> (usize, f64, 
     let tr = &board.tracks;
     for i in 0..tr.len() {
         let ti = &tr[i];
-        let half_i = ti.width.0 as f64 / 2.0;
+        let half_i = ti.width.measured() * 0.5;
         for tj in tr.iter().skip(i + 1) {
             if ti.net == tj.net || ti.layer != tj.layer {
                 continue;
             }
-            let pad = m + half_i + tj.width.0 as f64 / 2.0;
+            let pad = m + half_i + tj.width.measured() * 0.5;
             let (ix0, ix1) = (ti.start.x.0.min(ti.end.x.0), ti.start.x.0.max(ti.end.x.0));
             let (jx0, jx1) = (tj.start.x.0.min(tj.end.x.0), tj.start.x.0.max(tj.end.x.0));
-            if (ix0 - jx1) as f64 > pad || (jx0 - ix1) as f64 > pad {
+            if MeasuredNm::from_nm((ix0 - jx1) as f64) > pad
+                || MeasuredNm::from_nm((jx0 - ix1) as f64) > pad
+            {
                 continue;
             }
             let (iy0, iy1) = (ti.start.y.0.min(ti.end.y.0), ti.start.y.0.max(ti.end.y.0));
             let (jy0, jy1) = (tj.start.y.0.min(tj.end.y.0), tj.start.y.0.max(tj.end.y.0));
-            if (iy0 - jy1) as f64 > pad || (jy0 - iy1) as f64 > pad {
+            if MeasuredNm::from_nm((iy0 - jy1) as f64) > pad
+                || MeasuredNm::from_nm((jy0 - iy1) as f64) > pad
+            {
                 continue;
             }
-            let center = dist_seg_seg_nm(ti.start, ti.end, tj.start, tj.end);
-            let gap = center - half_i - tj.width.0 as f64 / 2.0;
+            let center = MeasuredNm::from_nm(dist_seg_seg_nm(ti.start, ti.end, tj.start, tj.end));
+            let gap = center - half_i - tj.width.measured() * 0.5;
             let hv = is_hv(board, ti.net) || is_hv(board, tj.net);
             let at = Point::new(
                 Nm((ti.start.x.0 + tj.start.x.0) / 2),
@@ -58,8 +63,9 @@ pub(crate) fn near_shorts<S>(board: &Board<S>, risk_margin: Nm) -> (usize, f64, 
             if t.net == ft.net || !ft.on_layer(t.layer.0) {
                 continue;
             }
-            let gap =
-                dist_point_seg_nm(ft.pos, t.start, t.end) - t.width.0 as f64 / 2.0 - ft.radius;
+            let gap = MeasuredNm::from_nm(dist_point_seg_nm(ft.pos, t.start, t.end))
+                - t.width.measured() * 0.5
+                - ft.radius;
             let hv = ft.hv || is_hv(board, t.net);
             hit(gap, hv, ft.pos, &mut count, &mut score);
         }
@@ -72,8 +78,8 @@ pub(crate) fn near_shorts<S>(board: &Board<S>, risk_margin: Nm) -> (usize, f64, 
                 continue;
             }
             let reach = m + fi.radius + fj.radius;
-            if (fi.pos.x.0 - fj.pos.x.0).abs() as f64 > reach
-                || (fi.pos.y.0 - fj.pos.y.0).abs() as f64 > reach
+            if MeasuredNm::from_nm((fi.pos.x.0 - fj.pos.x.0).abs() as f64) > reach
+                || MeasuredNm::from_nm((fi.pos.y.0 - fj.pos.y.0).abs() as f64) > reach
             {
                 continue;
             }
@@ -81,7 +87,7 @@ pub(crate) fn near_shorts<S>(board: &Board<S>, risk_margin: Nm) -> (usize, f64, 
                 Nm((fi.pos.x.0 + fj.pos.x.0) / 2),
                 Nm((fi.pos.y.0 + fj.pos.y.0) / 2),
             );
-            let gap = fi.pos.euclid_nm(fj.pos) - fi.radius - fj.radius;
+            let gap = fi.pos.distance(fj.pos) - fi.radius - fj.radius;
             hit(gap, fi.hv || fj.hv, at, &mut count, &mut score);
         }
     }
@@ -96,17 +102,19 @@ pub(crate) fn detect_hole_clearance_violations<S>(
     board: &Board<S>,
     rules: &DesignRules,
 ) -> (usize, Vec<Point>) {
-    let hc = rules.hole_clearance().0 as f64;
+    let hc = rules.hole_clearance().measured();
     let mut count = 0usize;
     let mut pts = Vec::new();
     for v in &board.vias {
-        let r = v.drill.0 as f64 / 2.0;
+        let r = v.drill.measured() * 0.5;
         let (lo, hi) = (v.from.0.min(v.to.0), v.from.0.max(v.to.0));
         for t in &board.tracks {
             if t.net == v.net || t.layer.0 < lo || t.layer.0 > hi {
                 continue;
             }
-            let gap = dist_point_seg_nm(v.pos, t.start, t.end) - t.width.0 as f64 / 2.0 - r;
+            let gap = MeasuredNm::from_nm(dist_point_seg_nm(v.pos, t.start, t.end))
+                - t.width.measured() * 0.5
+                - r;
             if gap < hc {
                 count += 1;
                 pts.push(v.pos);

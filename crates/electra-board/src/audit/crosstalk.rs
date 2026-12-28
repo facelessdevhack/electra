@@ -3,13 +3,14 @@
 
 use crate::audit::fault_report::is_hv;
 use crate::board::{Board, NetId};
+use crate::geom::MeasuredNm;
 use crate::geom::{Nm, Point, segments_cross};
 
 /// HV↔LV pad pairs closer than `coupling` — EMI aggressor↔victim zones the next placement should
 /// pull apart.
 #[must_use]
 pub fn emi_hotspots<S>(board: &Board<S>, coupling: Nm) -> Vec<Point> {
-    let m = coupling.0 as f64;
+    let m = coupling.measured();
     let pads: Vec<(Point, bool)> = board
         .pads
         .iter()
@@ -22,7 +23,7 @@ pub fn emi_hotspots<S>(board: &Board<S>, coupling: Nm) -> Vec<Point> {
             if hi == hj {
                 continue;
             }
-            if pi.euclid_nm(pj) < m {
+            if pi.distance(pj) < m {
                 pts.push(Point::new(
                     Nm((pi.x.0 + pj.x.0) / 2),
                     Nm((pi.y.0 + pj.y.0) / 2),
@@ -43,7 +44,7 @@ pub(crate) fn net_flight_lines(points: &[Point]) -> Vec<(Point, Point)> {
     in_tree[0] = true;
     let mut edges = Vec::with_capacity(n - 1);
     for _ in 1..n {
-        let mut best: Option<(f64, usize, usize)> = None;
+        let mut best: Option<(MeasuredNm, usize, usize)> = None;
         for (i, &pi) in points.iter().enumerate() {
             if !in_tree[i] {
                 continue;
@@ -52,7 +53,7 @@ pub(crate) fn net_flight_lines(points: &[Point]) -> Vec<(Point, Point)> {
                 if in_tree[j] {
                     continue;
                 }
-                let d = pi.euclid_nm(pj);
+                let d = pi.distance(pj);
                 if best.is_none_or(|(bd, _, _)| d < bd) {
                     best = Some((d, i, j));
                 }
@@ -105,7 +106,7 @@ pub(crate) fn point_features<S>(board: &Board<S>) -> Vec<PointFeature> {
             pos: v.pos,
             net: v.net,
             hv: is_hv(board, v.net),
-            radius: v.diameter.0 as f64 / 2.0,
+            radius: v.diameter.measured() * 0.5,
             lo,
             hi,
         });
@@ -118,7 +119,7 @@ pub(crate) fn point_features<S>(board: &Board<S>) -> Vec<PointFeature> {
                 pos: p.pos,
                 net: n,
                 hv: is_hv(board, n),
-                radius: 0.0,
+                radius: MeasuredNm::ZERO,
                 lo,
                 hi,
             });
@@ -136,7 +137,7 @@ pub(crate) struct PointFeature {
     /// Whether the net is high-voltage.
     pub hv: bool,
     /// Copper radius in nanometres.
-    pub radius: f64,
+    pub radius: MeasuredNm,
     /// Lowest copper layer the feature occupies.
     pub lo: u16,
     /// Highest copper layer the feature occupies.

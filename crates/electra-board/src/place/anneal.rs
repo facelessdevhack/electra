@@ -62,7 +62,7 @@ pub struct AnnealParams {
     /// Geometric cooling factor per step (`< 1`).
     pub cooling: f64,
     /// Initial translation step (mm); decays with temperature.
-    pub step_mm: f64,
+    pub step: aequitas::systems::si::quantities::Length,
     /// Probability of a rotation move (vs a translation), gated by footprint `rotation_policy`.
     pub rot_prob: f64,
     /// PRNG seed.
@@ -75,7 +75,7 @@ impl Default for AnnealParams {
             steps: 20_000,
             t0: 50.0,
             cooling: 0.9995,
-            step_mm: 8.0,
+            step: Nm::from_mm(8.).length(),
             rot_prob: 0.15,
             seed: 0x1234_5678,
         }
@@ -104,8 +104,8 @@ fn compute_force(
     let mut fx = 0.0;
     let mut fy = 0.0;
     let c = &comps[idx];
-    let pos_mm_x = c.placement.pos.x.to_mm();
-    let pos_mm_y = c.placement.pos.y.to_mm();
+    // Normalize lengths once at the boundary of the millimetre-based score.
+    let pos = c.placement.pos;
     let rect_clear = c.courtyard(lib).inflate(Nm(cfg.courtyard_clearance.0 / 2));
 
     let w_overlap = cfg.weights.overlap;
@@ -118,9 +118,9 @@ fn compute_force(
             .inflate(Nm(cfg.courtyard_clearance.0 / 2));
         let area = rect_clear.overlap_area(other_rect);
         if area > 0.0 {
-            let area_mm2 = area * 1.0e-12;
-            let ox = pos_mm_x - other.placement.pos.x.to_mm();
-            let oy = pos_mm_y - other.placement.pos.y.to_mm();
+            let area_mm2 = crate::geom::square_mm(area);
+            let ox = pos.x.to_mm() - other.placement.pos.x.to_mm();
+            let oy = pos.y.to_mm() - other.placement.pos.y.to_mm();
             let d = (ox.powi(2) + oy.powi(2)).sqrt();
             if d > 1.0e-6 {
                 fx += w_overlap * area_mm2 * (ox / d);
@@ -154,8 +154,8 @@ fn compute_force(
             if count > 0 {
                 let cx = sum_x / count as f64;
                 let cy = sum_y / count as f64;
-                fx += w_hpwl * (cx - pos_mm_x);
-                fy += w_hpwl * (cy - pos_mm_y);
+                fx += w_hpwl * (cx - pos.x.to_mm());
+                fy += w_hpwl * (cy - pos.y.to_mm());
             }
         }
     }
@@ -169,7 +169,7 @@ fn compute_force(
             for (k, pad) in lib[ic_c.fp].pads.iter().enumerate() {
                 if pad.power_pin {
                     let pin_pos = ic_c.pad_pos(lib, k);
-                    let d = c.placement.pos.euclid_nm(pin_pos) * 1.0e-6;
+                    let d = c.placement.pos.distance(pin_pos).to_mm();
                     if d < nearest_dist {
                         nearest_dist = d;
                         nearest_pin = Some(pin_pos);
@@ -177,8 +177,8 @@ fn compute_force(
                 }
             }
             if let Some(pin_pos) = nearest_pin {
-                fx += w_dec * (pin_pos.x.to_mm() - pos_mm_x);
-                fy += w_dec * (pin_pos.y.to_mm() - pos_mm_y);
+                fx += w_dec * (pin_pos.x.to_mm() - pos.x.to_mm());
+                fy += w_dec * (pin_pos.y.to_mm() - pos.y.to_mm());
             }
         }
     } else {
@@ -190,7 +190,7 @@ fn compute_force(
                 for (k, pad) in lib[c.fp].pads.iter().enumerate() {
                     if pad.power_pin {
                         let pin_pos = c.pad_pos(lib, k);
-                        let d = cap_pos.euclid_nm(pin_pos) * 1.0e-6;
+                        let d = cap_pos.distance(pin_pos).to_mm();
                         if d < nearest_dist {
                             nearest_dist = d;
                             nearest_pin = Some(pin_pos);
@@ -221,7 +221,7 @@ fn compute_force(
                 }
                 for (active_pos, _active_layers, active_net) in active.placed_pads(lib) {
                     if active_net == Some(net) {
-                        let d = term_pos.euclid_nm(active_pos) * 1.0e-6;
+                        let d = term_pos.distance(active_pos).to_mm();
                         if d < nearest_dist {
                             nearest_dist = d;
                             nearest_pad = Some(active_pos);
@@ -231,8 +231,8 @@ fn compute_force(
             }
         }
         if let Some(active_pos) = nearest_pad {
-            fx += w_term * (active_pos.x.to_mm() - pos_mm_x);
-            fy += w_term * (active_pos.y.to_mm() - pos_mm_y);
+            fx += w_term * (active_pos.x.to_mm() - pos.x.to_mm());
+            fy += w_term * (active_pos.y.to_mm() - pos.y.to_mm());
         }
     }
 
@@ -276,7 +276,10 @@ pub fn anneal(
             }
         }
         if translated {
-            let span = params.step_mm * (t / params.t0).sqrt().max(0.05);
+            let span = params
+                .step
+                .in_unit::<aequitas::systems::si::units::Millimeter>()
+                * (t / params.t0).sqrt().max(0.05);
             let (fx, fy) = compute_force(idx, comps, lib, cfg);
             let f_mag = (fx.powi(2) + fy.powi(2)).sqrt();
             let (fnx, fny) = if f_mag > 1.0e-6 {

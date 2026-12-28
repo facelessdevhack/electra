@@ -21,7 +21,7 @@ pub(crate) fn detect_high_speed_termination_placement_violations<S>(
     let hs_nets = high_speed_net_set(board, policy);
     let mut count = 0;
     let mut pts = Vec::new();
-    let max_dist = rules.high_speed_termination_distance.0 as f64;
+    let max_dist = rules.high_speed_termination_distance.measured();
 
     for terminator in comps {
         if terminator.fp >= lib.len()
@@ -47,7 +47,7 @@ pub(crate) fn detect_high_speed_termination_placement_violations<S>(
                     continue;
                 }
                 for (active_pos, _layers, active_net) in active.placed_pads(lib) {
-                    if active_net == Some(term_net) && term_pos.euclid_nm(active_pos) <= max_dist {
+                    if active_net == Some(term_net) && term_pos.distance(active_pos) <= max_dist {
                         has_near_active_pad = true;
                         break;
                     }
@@ -117,7 +117,7 @@ pub(crate) fn detect_high_speed_transition_ground_via_violations<S>(
         .iter()
         .filter(|v| board.class_of(v.net) == NetClassKind::Ground)
         .collect();
-    let max_dist = rules.high_speed_transition_ground_via_distance.0 as f64;
+    let max_dist = rules.high_speed_transition_ground_via_distance.measured();
 
     for via in &board.vias {
         if via.from == via.to || !hs_nets.contains(&via.net) {
@@ -125,7 +125,7 @@ pub(crate) fn detect_high_speed_transition_ground_via_violations<S>(
         }
         let has_ground_transition = ground_vias
             .iter()
-            .any(|g| g.from != g.to && via.pos.euclid_nm(g.pos) <= max_dist);
+            .any(|g| g.from != g.to && via.pos.distance(g.pos) <= max_dist);
         if !has_ground_transition {
             count += 1;
             pts.push(via.pos);
@@ -142,7 +142,7 @@ pub(crate) fn detect_high_speed_terminal_ground_via_violations<S>(
     let hs_nets = high_speed_net_set(board, policy);
     let mut count = 0;
     let mut pts = Vec::new();
-    let max_dist = rules.high_speed_terminal_ground_via_distance.0 as f64;
+    let max_dist = rules.high_speed_terminal_ground_via_distance.measured();
     let ground_features: Vec<Point> = board
         .vias
         .iter()
@@ -167,7 +167,7 @@ pub(crate) fn detect_high_speed_terminal_ground_via_violations<S>(
         }
         let has_local_return = ground_features
             .iter()
-            .any(|&g| pad.pos.euclid_nm(g) <= max_dist);
+            .any(|&g| pad.pos.distance(g) <= max_dist);
         if !has_local_return {
             count += 1;
             pts.push(pad.pos);
@@ -183,7 +183,7 @@ pub(crate) fn detect_high_speed_via_pad_proximity_violations<S>(
     policy: &AuditPolicy,
 ) -> (usize, Vec<Point>) {
     let hs_nets = high_speed_net_set(board, policy);
-    let max_dist = rules.high_speed_via_pad_distance.0 as f64;
+    let max_dist = rules.high_speed_via_pad_distance.measured();
     let mut count = 0;
     let mut pts = Vec::new();
 
@@ -193,7 +193,7 @@ pub(crate) fn detect_high_speed_via_pad_proximity_violations<S>(
         }
         let near_same_net_pad = board
             .pads_of(via.net)
-            .any(|pad| via.pos.euclid_nm(pad.pos) <= max_dist);
+            .any(|pad| via.pos.distance(pad.pos) <= max_dist);
         if !near_same_net_pad {
             count += 1;
             pts.push(via.pos);

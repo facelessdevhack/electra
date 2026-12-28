@@ -87,7 +87,7 @@ pub(super) fn accumulate_connectivity(
                 && has_non_power_pad_on_net(&comps[a], a_fp, *net)
                 && has_non_power_pad_on_net(&comps[b], b_fp, *net)
             {
-                t.regional += centers[0].1.euclid_nm(centers[1].1) * 1.0e-6;
+                t.regional += centers[0].1.distance(centers[1].1).to_mm();
             }
             let ax = comps[a].placement.pos.x.to_mm();
             let ay = comps[a].placement.pos.y.to_mm();

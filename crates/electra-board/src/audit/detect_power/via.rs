@@ -1,5 +1,6 @@
 //! Via and microvia violation detectors.
 
+use crate::geom::MeasuredNm;
 use std::collections::BTreeSet;
 
 use crate::audit::net_util::is_high_speed_net;
@@ -52,7 +53,7 @@ pub(crate) fn detect_decoupling_ground_via_violations<S>(
         .filter(|v| board.class_of(v.net) == NetClassKind::Ground)
         .map(|v| v.pos)
         .collect();
-    let max_dist = rules.decoupling_ground_via_distance.0 as f64;
+    let max_dist = rules.decoupling_ground_via_distance.measured();
     let mut count = 0;
     let mut pts = Vec::new();
 
@@ -70,7 +71,7 @@ pub(crate) fn detect_decoupling_ground_via_violations<S>(
             }
             let has_local_ground_via = ground_vias
                 .iter()
-                .any(|&via_pos| pad_pos.euclid_nm(via_pos) <= max_dist);
+                .any(|&via_pos| pad_pos.distance(via_pos) <= max_dist);
             if !has_local_ground_via {
                 count += 1;
                 pts.push(pad_pos);
@@ -112,8 +113,9 @@ pub(crate) fn detect_surge_suppressor_via_violations<S>(
                         {
                             continue;
                         }
-                        let path_clearance = dist_point_seg_nm(via.pos, conn_pos, supp_pos);
-                        if path_clearance <= via.diameter.0 as f64 / 2.0
+                        let path_clearance =
+                            MeasuredNm::from_nm(dist_point_seg_nm(via.pos, conn_pos, supp_pos));
+                        if path_clearance <= via.diameter.measured() * 0.5
                             && violating_vias.insert(via_idx)
                         {
                             pts.push(via.pos);

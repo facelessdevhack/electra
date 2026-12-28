@@ -86,7 +86,7 @@ pub(crate) fn detect_diff_pair_stitching_cap_symmetry_violations<S>(
     rules: &DesignRules,
 ) -> (usize, Vec<Point>) {
     let zones = reference_zones(board);
-    let max_dist = rules.power_reference_stitching_cap_distance.0 as f64;
+    let max_dist = rules.power_reference_stitching_cap_distance.measured();
     let tolerance = rules.diff_pair_coupling_cap_symmetry_tolerance.0;
     let mut count = 0;
     let mut pts = Vec::new();
@@ -106,7 +106,7 @@ pub(crate) fn detect_diff_pair_stitching_cap_symmetry_violations<S>(
                         .iter()
                         .filter(|c| {
                             c.refdes.starts_with('C')
-                                && c.placement.pos.euclid_nm(point) <= max_dist
+                                && c.placement.pos.distance(point) <= max_dist
                                 && c.nets.contains(&Some(power_zone.net))
                                 && c.nets
                                     .iter()
@@ -116,8 +116,8 @@ pub(crate) fn detect_diff_pair_stitching_cap_symmetry_violations<S>(
                         .min_by(|a, b| {
                             a.placement
                                 .pos
-                                .euclid_nm(point)
-                                .total_cmp(&b.placement.pos.euclid_nm(point))
+                                .distance(point)
+                                .total_cmp(&b.placement.pos.distance(point))
                         })
                     {
                         stations.push(match axis {
