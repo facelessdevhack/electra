@@ -1175,6 +1175,7 @@ fn solve_clamped_open_state(
         diodes: open.diodes.clone(),
         bipolars: open.bipolars.clone(),
         mosfets: open.mosfets.clone(),
+        ekv_mosfets: open.ekv_mosfets.clone(),
         power_mosfets: open.power_mosfets.clone(),
         behaviorals: open.behaviorals.clone(),
     };

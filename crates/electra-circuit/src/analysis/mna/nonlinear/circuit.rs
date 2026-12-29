@@ -8,7 +8,7 @@ use super::{
 };
 use crate::names::Names;
 use crate::netlist::behavioral::BehavioralExpr;
-use crate::semiconductor::{Bipolar, Channel, DiodeModel, Mosfet, PowerMosfet};
+use crate::semiconductor::{Bipolar, Channel, DiodeModel, EkvMosfet, Mosfet, PowerMosfet};
 use crate::{
     Circuit, Dimensionless, ElectricPotential, ElectricalImpedance, Element, Part, Resistor,
     TranError, TranSpec, Transient, device::Controlled,
@@ -51,6 +51,7 @@ pub(super) struct Network<'m, D, P> {
     pub diodes: Vec<Placed<D, 2>>,
     pub bipolars: Vec<Placed<&'m Bipolar, 4>>,
     pub mosfets: Vec<Placed<&'m Mosfet, 4>>,
+    pub ekv_mosfets: Vec<Placed<&'m EkvMosfet, 4>>,
     pub power_mosfets: Vec<Placed<P, 3>>,
     pub behaviorals: Vec<PlacedBehavioral>,
 }
@@ -68,6 +69,7 @@ impl<D, P> Network<'_, D, P> {
         self.diodes.is_empty()
             && self.bipolars.is_empty()
             && self.mosfets.is_empty()
+            && self.ekv_mosfets.is_empty()
             && self.power_mosfets.is_empty()
             && self.behaviorals.is_empty()
     }
@@ -106,6 +108,7 @@ impl<D: Model<2>, P: Model<3>> Network<'_, D, P> {
         of(&self.diodes)
             .chain(of(&self.bipolars))
             .chain(of(&self.mosfets))
+            .chain(of(&self.ekv_mosfets))
             .chain(of(&self.power_mosfets))
             .chain(self.behaviorals.iter().map(|b| [b.plus, b.minus]))
             .collect()
@@ -121,6 +124,7 @@ impl<D: Model<2>, P: Model<3>> Network<'_, D, P> {
         of(&self.diodes)
             .chain(of(&self.bipolars))
             .chain(of(&self.mosfets))
+            .chain(of(&self.ekv_mosfets))
             .chain(of(&self.power_mosfets))
     }
 }
@@ -141,6 +145,7 @@ impl<'m> Closed<'m> {
             diodes: Vec::with_capacity(self.diodes.len() + self.power_mosfets.len()),
             bipolars: self.bipolars.clone(),
             mosfets: self.mosfets.clone(),
+            ekv_mosfets: self.ekv_mosfets.clone(),
             power_mosfets: Vec::with_capacity(self.power_mosfets.len()),
             behaviorals: self.behaviorals.clone(),
         };
@@ -235,6 +240,7 @@ impl<'m> NonlinearCircuit<'m> {
                 diodes: Vec::new(),
                 bipolars: Vec::new(),
                 mosfets: Vec::new(),
+                ekv_mosfets: Vec::new(),
                 power_mosfets: Vec::new(),
                 behaviorals: Vec::new(),
             },
@@ -322,6 +328,21 @@ impl<'m> NonlinearCircuit<'m> {
         Ok(())
     }
 
+    /// Connect an EKV 2.6 / Cryo-CMOS MOSFET by drain, gate, source and bulk.
+    pub fn ekv_mosfet(
+        &mut self,
+        name: &str,
+        [drain, gate, source, bulk]: [&str; 4],
+        model: &'m EkvMosfet,
+    ) -> Result<(), NonlinearError> {
+        let at = self.name(name, 4)?;
+        let (drain, gate) = (self.node(drain), self.node(gate));
+        let (source, bulk) = (self.node(source), self.node(bulk));
+        let nodes = [drain, gate, bulk, source];
+        self.net.ekv_mosfets.push(Placed { nodes, model, at });
+        Ok(())
+    }
+
     /// Connect a power MOSFET by drain, gate and source.
     pub fn power_mosfet(
         &mut self,
@@ -404,6 +425,189 @@ impl<'m> NonlinearCircuit<'m> {
             controls,
             expr,
             at,
+        });
+        Ok(())
+    }
+
+    /// Reserve a linear part name without adding a nonlinear device current slot.
+    fn reserve_part(&mut self, name: &str) -> Result<(), NonlinearError> {
+        if !self.labels.insert(name.to_ascii_lowercase()) {
+            return Err(NonlinearError::DuplicateName(name.to_owned()));
+        }
+        self.net.circuit.constraints = crate::constraints::Constraints::General;
+        Ok(())
+    }
+
+    /// Stamp a linear resistor between `a` and `b`.
+    pub(crate) fn add_resistor(
+        &mut self,
+        name: &str,
+        [a, b]: [&str; 2],
+        resistance: ElectricalImpedance,
+    ) -> Result<(), NonlinearError> {
+        self.reserve_part(name)?;
+        let from = self.node(a);
+        let to = self.node(b);
+        let branch = self.net.circuit.branches.len();
+        self.net.circuit.branches.push(Resistor {
+            from,
+            to,
+            conductance: resistance.reciprocal(),
+        });
+        self.net.circuit.part_names.push("", name);
+        self.net.circuit.parts.push(Part {
+            positive: from,
+            negative: to,
+            element: Element::Resistor { branch },
+            waveform: None,
+        });
+        Ok(())
+    }
+
+    /// Stamp a linear capacitor between `a` and `b`.
+    pub(crate) fn add_capacitor(
+        &mut self,
+        name: &str,
+        [a, b]: [&str; 2],
+        farads: crate::Capacitance,
+    ) -> Result<(), NonlinearError> {
+        self.reserve_part(name)?;
+        let positive = self.node(a);
+        let negative = self.node(b);
+        self.net.circuit.part_names.push("", name);
+        self.net.circuit.parts.push(Part {
+            positive,
+            negative,
+            element: Element::Capacitor { farads },
+            waveform: None,
+        });
+        Ok(())
+    }
+
+    /// Stamp a linear inductor between `a` and `b`.
+    pub(crate) fn add_inductor(
+        &mut self,
+        name: &str,
+        [a, b]: [&str; 2],
+        henries: crate::Inductance,
+    ) -> Result<(), NonlinearError> {
+        self.reserve_part(name)?;
+        let positive = self.node(a);
+        let negative = self.node(b);
+        self.net.circuit.part_names.push("", name);
+        self.net.circuit.parts.push(Part {
+            positive,
+            negative,
+            element: Element::Inductor { henries },
+            waveform: None,
+        });
+        Ok(())
+    }
+
+    /// Stamp an independent DC voltage source between `plus` and `minus`, returning its
+    /// voltage-branch index (for current-controlled dependent sources such as CCCS).
+    pub(crate) fn add_voltage_source(
+        &mut self,
+        name: &str,
+        [plus, minus]: [&str; 2],
+        volts: ElectricPotential,
+    ) -> Result<usize, NonlinearError> {
+        self.reserve_part(name)?;
+        let positive = self.node(plus);
+        let negative = self.node(minus);
+        let branch_idx = self
+            .net
+            .circuit
+            .parts
+            .iter()
+            .filter(|p| self.net.circuit.voltage_output(p))
+            .count();
+        self.net.circuit.part_names.push("", name);
+        self.net.circuit.parts.push(Part {
+            positive,
+            negative,
+            element: Element::Voltage { volts },
+            waveform: None,
+        });
+        Ok(branch_idx)
+    }
+
+    /// Stamp a linear voltage-controlled current source `I(out_p -> out_n) = g * V(ctrl_p, ctrl_n)`.
+    pub(crate) fn add_vccs(
+        &mut self,
+        name: &str,
+        [out_p, out_n]: [&str; 2],
+        [ctrl_p, ctrl_n]: [&str; 2],
+        conductance: crate::ElectricConductance,
+    ) -> Result<(), NonlinearError> {
+        self.reserve_part(name)?;
+        let positive = self.node(out_p);
+        let negative = self.node(out_n);
+        let cp = self.node(ctrl_p);
+        let cn = self.node(ctrl_n);
+        let idx = self.net.circuit.controlled.len();
+        self.net
+            .circuit
+            .controlled
+            .push(Controlled::Transconductance([cp, cn], conductance));
+        self.net.circuit.part_names.push("", name);
+        self.net.circuit.parts.push(Part {
+            positive,
+            negative,
+            element: Element::Controlled(idx),
+            waveform: None,
+        });
+        Ok(())
+    }
+
+    /// Stamp a linear current-controlled current source `I(out_p -> out_n) = gain * I(sense_part)`.
+    pub(crate) fn add_cccs(
+        &mut self,
+        name: &str,
+        [out_p, out_n]: [&str; 2],
+        sense_part: usize,
+        gain: Dimensionless,
+    ) -> Result<(), NonlinearError> {
+        self.reserve_part(name)?;
+        let positive = self.node(out_p);
+        let negative = self.node(out_n);
+        let idx = self.net.circuit.controlled.len();
+        self.net
+            .circuit
+            .controlled
+            .push(Controlled::CurrentGain(sense_part, gain));
+        self.net.circuit.part_names.push("", name);
+        self.net.circuit.parts.push(Part {
+            positive,
+            negative,
+            element: Element::Controlled(idx),
+            waveform: None,
+        });
+        Ok(())
+    }
+
+    /// Stamp a linear current-controlled voltage source `V(out_p, out_n) = r * I(sense_part)`.
+    pub(crate) fn add_ccvs(
+        &mut self,
+        name: &str,
+        [out_p, out_n]: [&str; 2],
+        sense_part: usize,
+        transresistance: ElectricalImpedance,
+    ) -> Result<(), NonlinearError> {
+        self.reserve_part(name)?;
+        let positive = self.node(out_p);
+        let negative = self.node(out_n);
+        let idx = self.net.circuit.controlled.len();
+        self.net
+            .circuit
+            .controlled
+            .push(Controlled::Transresistance(sense_part, transresistance));
+        self.net.circuit.part_names.push("", name);
+        self.net.circuit.parts.push(Part {
+            positive,
+            negative,
+            element: Element::Controlled(idx),
+            waveform: None,
         });
         Ok(())
     }

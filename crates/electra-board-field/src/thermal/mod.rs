@@ -4,6 +4,7 @@
 pub mod electrothermal;
 pub mod ir_drop;
 pub mod joule_source;
+pub mod multilayer;
 pub mod transient;
 pub mod via_conductance;
 

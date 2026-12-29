@@ -2,12 +2,14 @@
 //!
 //! Orientation, crossing and distance queries need coordinates below 2^62 nm in magnitude, where
 //! their 128-bit products cannot overflow. KiCad's coordinates have 32 bits.
+pub mod curve;
 mod distance;
 mod grid;
 mod length;
 mod mech;
 mod polygon;
 use aequitas::systems::si::quantities::Length;
+pub use curve::{CircularArc, EulerBend};
 pub(crate) use distance::{dist_point_seg_nm, dist_seg_seg_nm};
 pub use grid::{GridError, GridSpec};
 pub use length::Nm;

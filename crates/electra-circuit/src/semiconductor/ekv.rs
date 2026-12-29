@@ -1,0 +1,456 @@
+//! EKV 2.6 charge-based continuous MOSFET compact model with Cryo-CMOS (4 K – 300 K) physics.
+//!
+//! Unlike piecewise Level-1 (Shichman–Hodges) models, EKV 2.6 expresses drain current via a
+//! single `C^infinity`-smooth analytical law spanning weak (subthreshold), moderate, and strong
+//! inversion symmetrically in source and drain (referred to the local bulk substrate):
+//! - Pinch-off voltage `V_P = V_G - V_{T0} - phi - gamma * [sqrt(V_G - V_{T0} + (sqrt(phi) + gamma/2)^2) - (sqrt(phi) + gamma/2)]`
+//!   (smoothed below cutoff so `V_P` stays `C^infinity`).
+//! - Slope factor `n = 1 + gamma / (2 sqrt(V_P + phi + 4 U_T))`.
+//! - Normalized forward and reverse currents:
+//!   `i_f = [ln(1 + exp((V_P - V_S) / (2 U_T)))]^2`,
+//!   `i_r = [ln(1 + exp((V_P - V_D) / (2 U_T)))]^2`.
+//! - Drain current `I_D = 2 n beta U_T^2 (i_f - i_r) * (1 + lambda |V_D - V_S|)` (smoothly
+//!   regularized at `V_D = V_S`).
+//!
+//! Cryo-CMOS extension (4 K – 300 K, Beckers et al. 2018; Bohuslavskyi et al. 2019):
+//! - Band-tail subthreshold swing saturation: effective thermal voltage
+//!   `U_{T,eff}(T) = (k_B / q) * sqrt(T^2 + T_0^2)` (prevents unphysical `0.8 mV/dec` swing at
+//!   4 K, matching experimental `10–20 mV/dec` floor).
+//! - Cryogenic threshold voltage shift `V_{T0}(T) = V_{T0,ref} + dv_t_cryo * (1 - T / T_ref)`
+//!   (bandgap widening + freeze-out).
+//! - Phonon-to-Coulomb mobility enhancement `beta(T) = beta_ref * (T / T_ref)^{-alpha_mu} / (1 + (T_coulomb / T)^2)`.
+//!
+//! References:
+//! - C. C. Enz, F. Krummenacher & E. A. Vittoz, *Analog Integr. Circuits Signal Process.* 8:83–114 (1995).
+//! - A. Beckers et al., *IEEE Trans. Electron Devices* 65(9):3617–3625 (2018).
+use super::{ChannelGain, PerVolt, Polarity, ThermodynamicTemperature, not_negative, positive};
+use crate::{Capacitance, Dimensionless, ElectricConductance, ElectricCurrent, ElectricPotential};
+use aequitas::systems::si::constants::{BOLTZMANN_CONSTANT, ELEMENTARY_CHARGE};
+
+const K_OVER_Q: f64 = *BOLTZMANN_CONSTANT.as_base() / *ELEMENTARY_CHARGE.as_base();
+
+/// Cryogenic temperature-scaling parameters for Cryo-CMOS operation (4 K – 300 K).
+#[derive(Clone, Copy, Debug)]
+pub struct CryoCmosParams {
+    /// Reference calibration temperature `T_ref` (typically `300.15 K`).
+    pub t_ref: ThermodynamicTemperature,
+    /// Band-tail saturation temperature `T_0` (`0 K` disables saturation -> standard classical `kT/q`;
+    /// typically `35–60 K` for bulk/FD-SOI Cryo-CMOS giving `~10–15 mV/dec` swing at 4 K).
+    pub subthreshold_floor_temp: ThermodynamicTemperature,
+    /// Threshold voltage increase from `T_ref` down to `0 K` (`>= 0`, typically `0.10–0.20 V` for bulk Si).
+    pub threshold_shift_0k: ElectricPotential,
+    /// Phonon-scattering mobility exponent `alpha_mu` (`>= 0`, typically `1.2–1.5`).
+    pub mobility_exponent: Dimensionless,
+    /// Coulomb-scattering crossover temperature `T_coulomb` (`>= 0`, typically `20–40 K`; `0 K` disables rollover).
+    pub coulomb_crossover_temp: ThermodynamicTemperature,
+}
+
+impl Default for CryoCmosParams {
+    /// Standard room-temperature EKV 2.6 without cryogenic corrections (`T_0 = 0`, `dv_t = 0`, `alpha = 0`).
+    fn default() -> Self {
+        Self {
+            t_ref: ThermodynamicTemperature::from_base(300.15),
+            subthreshold_floor_temp: ThermodynamicTemperature::from_base(0.0),
+            threshold_shift_0k: ElectricPotential::from_base(0.0),
+            mobility_exponent: Dimensionless::from_base(0.0),
+            coulomb_crossover_temp: ThermodynamicTemperature::from_base(0.0),
+        }
+    }
+}
+
+impl CryoCmosParams {
+    /// Typical 28 nm / 40 nm bulk Cryo-CMOS calibration (`T_0 = 45 K`, `+0.15 V` `V_th` shift at 4 K,
+    /// mobility peak near `35 K`).
+    #[must_use]
+    pub fn bulk_si_cryo() -> Self {
+        Self {
+            t_ref: ThermodynamicTemperature::from_base(300.15),
+            subthreshold_floor_temp: ThermodynamicTemperature::from_base(45.0),
+            threshold_shift_0k: ElectricPotential::from_base(0.15),
+            mobility_exponent: Dimensionless::from_base(1.3),
+            coulomb_crossover_temp: ThermodynamicTemperature::from_base(25.0),
+        }
+    }
+}
+
+/// Parameters of an EKV 2.6 (+ optional Cryo-CMOS) MOSFET.
+#[derive(Clone, Copy, Debug)]
+pub struct EkvSpec {
+    /// N-channel or P-channel polarity.
+    pub polarity: Polarity,
+    /// Nominal zero-bias threshold voltage `V_{T0}` at `T_ref` (`> 0` magnitude for both N and P).
+    pub threshold: ElectricPotential,
+    /// Transconductance parameter `beta = mu * C_ox * W / L` at `T_ref` (`A/V^2`).
+    pub gain: ChannelGain,
+    /// Body-effect factor `gamma` in `V^{1/2}` (`>= 0`, typically `0.3–0.8`).
+    pub body_gamma_sqrt_v: f64,
+    /// Bulk Fermi potential `phi = 2 phi_F` (`> 0`, typically `0.6–0.9 V`).
+    pub surface_potential: ElectricPotential,
+    /// Channel-length modulation parameter `lambda` (`1/V`, `>= 0`).
+    pub modulation: PerVolt,
+    /// Total oxide capacitance `C_ox_tot = C_ox * W * L` (`>= 0`) for intrinsic charge storage.
+    pub oxide_capacitance: Capacitance,
+    /// Gate-source / gate-drain overlap capacitance `C_ov` per side (`>= 0`).
+    pub overlap_capacitance: Capacitance,
+    /// Optional Cryo-CMOS temperature scaling parameters.
+    pub cryo: CryoCmosParams,
+}
+
+impl Default for EkvSpec {
+    fn default() -> Self {
+        Self {
+            polarity: Polarity::N,
+            threshold: ElectricPotential::from_base(0.5),
+            gain: ChannelGain::from_base(1e-3),
+            body_gamma_sqrt_v: 0.5,
+            surface_potential: ElectricPotential::from_base(0.7),
+            modulation: PerVolt::from_base(0.02),
+            oxide_capacitance: Capacitance::from_base(0.0),
+            overlap_capacitance: Capacitance::from_base(0.0),
+            cryo: CryoCmosParams::default(),
+        }
+    }
+}
+
+/// Evaluated EKV 2.6 operating point in physical SI quantities.
+#[derive(Clone, Copy, Debug)]
+pub struct EkvPoint {
+    /// Drain-to-source current `I_D`.
+    pub drain_current: ElectricCurrent,
+    /// Gate transconductance `g_m = dI_D / dV_G`.
+    pub transconductance: ElectricConductance,
+    /// Drain-source output conductance `g_ds = dI_D / dV_D`.
+    pub output_conductance: ElectricConductance,
+    /// Bulk transconductance `g_mb = dI_D / dV_B`.
+    pub bulk_transconductance: ElectricConductance,
+    /// Pinch-off voltage `V_P` referenced to bulk.
+    pub pinch_off: ElectricPotential,
+    /// Subthreshold slope factor `n`.
+    pub slope_factor: Dimensionless,
+    /// Normalized forward inversion coefficient `i_f` (`< 0.1` weak, `0.1..10` moderate, `> 10` strong).
+    pub inversion_forward: Dimensionless,
+    /// Normalized reverse inversion coefficient `i_r`.
+    pub inversion_reverse: Dimensionless,
+}
+
+/// Validated EKV 2.6 + Cryo-CMOS MOSFET model evaluated at a fixed operating temperature `T`.
+#[derive(Clone, Copy, Debug)]
+pub struct EkvMosfet {
+    sign: f64,
+    vt0: f64,
+    beta: f64,
+    gamma: f64,
+    phi: f64,
+    lambda: f64,
+    u_t: f64,
+    c_ox: f64,
+    c_ov: f64,
+}
+
+impl EkvMosfet {
+    /// Construct and temperature-scale an EKV 2.6 / Cryo-CMOS model at `temperature`.
+    #[must_use]
+    pub fn new(spec: &EkvSpec, temperature: ThermodynamicTemperature) -> Option<Self> {
+        let t = temperature.into_base();
+        let t_ref = spec.cryo.t_ref.into_base();
+        let t0 = spec.cryo.subthreshold_floor_temp.into_base();
+        let dv_t0 = spec.cryo.threshold_shift_0k.into_base();
+        let alpha_mu = spec.cryo.mobility_exponent.into_base();
+        let t_coul = spec.cryo.coulomb_crossover_temp.into_base();
+
+        if !positive(t)
+            || !positive(t_ref)
+            || !not_negative(t0)
+            || !dv_t0.is_finite()
+            || !not_negative(alpha_mu)
+            || !not_negative(t_coul)
+        {
+            return None;
+        }
+
+        let vt_ref = spec.threshold.into_base();
+        let beta_ref = spec.gain.into_base();
+        let gamma = spec.body_gamma_sqrt_v;
+        let phi = spec.surface_potential.into_base();
+        let lambda = spec.modulation.into_base();
+        let c_ox = spec.oxide_capacitance.into_base();
+        let c_ov = spec.overlap_capacitance.into_base();
+
+        if !vt_ref.is_finite()
+            || !positive(beta_ref)
+            || !not_negative(gamma)
+            || !positive(phi)
+            || !not_negative(lambda)
+            || !not_negative(c_ox)
+            || !not_negative(c_ov)
+        {
+            return None;
+        }
+
+        // Cryo-CMOS effective thermal voltage: U_{T,eff} = (k_B / q) * sqrt(T^2 + T_0^2).
+        let u_t = K_OVER_Q * t.hypot(t0);
+        // Cryogenic threshold shift: linear rise from T_ref down to 0 K.
+        let vt0 = vt_ref + dv_t0 * (1.0 - t / t_ref);
+        // Phonon-to-Coulomb mobility scaling (normalized so beta(T_ref) == beta_ref when t_coul == 0).
+        let phonon = (t / t_ref).powf(-alpha_mu);
+        let coulomb = (1.0 + (t_coul / t_ref).powi(2)) / (1.0 + (t_coul / t).powi(2));
+        let beta = beta_ref * phonon * coulomb;
+
+        Some(Self {
+            sign: spec.polarity.sign(),
+            vt0,
+            beta,
+            gamma,
+            phi,
+            lambda,
+            u_t,
+            c_ox,
+            c_ov,
+        })
+    }
+
+    /// Polarity sign (`+1` for NMOS, `-1` for PMOS).
+    #[must_use]
+    pub(crate) fn sign(&self) -> f64 {
+        self.sign
+    }
+
+    /// Effective threshold voltage `V_{T0}(T)` at the model's temperature.
+    #[must_use]
+    pub fn threshold(&self) -> ElectricPotential {
+        ElectricPotential::from_base(self.vt0)
+    }
+
+    /// Effective thermal voltage `U_{T,eff}(T)` (including Cryo-CMOS band-tail saturation).
+    #[must_use]
+    pub fn effective_thermal_voltage(&self) -> ElectricPotential {
+        ElectricPotential::from_base(self.u_t)
+    }
+
+    /// Subthreshold swing `S = n * U_{T,eff} * ln(10)` in V/decade at weak inversion (`V_P = 0`).
+    #[must_use]
+    pub fn subthreshold_swing_v_per_dec(&self) -> f64 {
+        let n0 = 1.0 + self.gamma / (2.0 * (self.phi + 4.0 * self.u_t).sqrt());
+        n0 * self.u_t * std::f64::consts::LN_10
+    }
+
+    /// Temperature-scaled transconductance parameter `beta(T)`.
+    #[must_use]
+    pub fn effective_gain(&self) -> ChannelGain {
+        ChannelGain::from_base(self.beta)
+    }
+
+    /// Specific current `I_S = 2 n beta U_T^2` at weak inversion.
+    #[must_use]
+    pub fn specific_current(&self) -> ElectricCurrent {
+        let n0 = 1.0 + self.gamma / (2.0 * (self.phi + 4.0 * self.u_t).sqrt());
+        ElectricCurrent::from_base(2.0 * n0 * self.beta * self.u_t * self.u_t)
+    }
+
+    /// Evaluate EKV 2.6 drain current and exact analytic conductances given terminal voltages
+    /// `[vgs, vds, vbs]` relative to the source terminal.
+    #[must_use]
+    pub fn at(
+        &self,
+        vgs: ElectricPotential,
+        vds: ElectricPotential,
+        vbs: ElectricPotential,
+    ) -> EkvPoint {
+        let raw = self.evaluate_raw([vgs.into_base(), vds.into_base(), vbs.into_base()]);
+        EkvPoint {
+            drain_current: ElectricCurrent::from_base(raw.id),
+            transconductance: ElectricConductance::from_base(raw.gm),
+            output_conductance: ElectricConductance::from_base(raw.gds),
+            bulk_transconductance: ElectricConductance::from_base(raw.gmb),
+            pinch_off: ElectricPotential::from_base(raw.vp),
+            slope_factor: Dimensionless::from_base(raw.n),
+            inversion_forward: Dimensionless::from_base(raw.if_norm),
+            inversion_reverse: Dimensionless::from_base(raw.ir_norm),
+        }
+    }
+
+    /// Internal raw evaluation returning `[I_D, dI/dV_G, dI/dV_D, dI/dV_B]` for `[vgs, vds, vbs]`.
+    pub(crate) fn evaluate_raw(&self, [vgs, vds, vbs]: [f64; 3]) -> EkvRaw {
+        let s = self.sign;
+        // Convert to bulk-referenced N-equivalent potentials:
+        // V_GB = s * (vgs - vbs), V_SB = s * (-vbs), V_DB = s * (vds - vbs).
+        let vg = s * (vgs - vbs);
+        let vs = s * (-vbs);
+        let vd = s * (vds - vbs);
+
+        // Smooth effective gate overdrive V_G' = V_G - V_{T0} + phi + gamma * sqrt(phi)
+        // Standard EKV 2.6 pinch-off equation:
+        // Let a = sqrt(phi) + gamma / 2, u = V_G - V_{T0} + phi + gamma * sqrt(phi) = V_G - V_{T0} + a^2 - gamma^2 / 4.
+        // Smooth clamp u_eff = 0.5 * (u + sqrt(u^2 + eps^2)) with eps = 4 U_T keeps V_P C^infinity everywhere!
+        let root_phi = self.phi.sqrt();
+        let eps_g = 4.0 * self.u_t;
+        let v_shift = vg - self.vt0 + self.phi + self.gamma * root_phi;
+        let sq_g = v_shift.hypot(eps_g);
+        let vg_prime = 0.5 * (v_shift + sq_g);
+        let dvgp_dvg = 0.5 * (1.0 + v_shift / sq_g);
+
+        // V_P = V_G' - phi - gamma * (sqrt(V_G' + (gamma/2)^2) - gamma/2)
+        let g2 = 0.5 * self.gamma;
+        let rad_p = (vg_prime + g2 * g2).sqrt();
+        let vp = vg_prime - self.phi - self.gamma * (rad_p - g2);
+        let dvp_dvgp = 1.0 - self.gamma / (2.0 * rad_p);
+        let dvp_dvg = dvp_dvgp * dvgp_dvg;
+
+        // Smooth slope factor n(V_P) = 1 + gamma / (2 sqrt(V_P_pos + phi + 4 U_T))
+        // where V_P_pos = 0.5 * (V_P + sqrt(V_P^2 + eps_g^2)).
+        let sq_p = vp.hypot(eps_g);
+        let vp_pos = 0.5 * (vp + sq_p);
+        let dvpp_dvp = 0.5 * (1.0 + vp / sq_p);
+        let rad_n = (vp_pos + self.phi + 4.0 * self.u_t).sqrt();
+        let n = 1.0 + self.gamma / (2.0 * rad_n);
+        let dn_dvp = -(self.gamma / (4.0 * rad_n * rad_n * rad_n)) * dvpp_dvp;
+        let dn_dvg = dn_dvp * dvp_dvg;
+
+        // Normalized forward and reverse inversion currents:
+        // q(x) = ln(1 + exp(x)), i(x) = q(x)^2, di/dx = 2 q(x) * sigmoid(x).
+        let inv_2ut = 1.0 / (2.0 * self.u_t);
+        let xf = (vp - vs) * inv_2ut;
+        let xr = (vp - vd) * inv_2ut;
+        let (if_norm, dif_dxf) = ekv_interp(xf);
+        let (ir_norm, dir_dxr) = ekv_interp(xr);
+
+        // Smooth channel-length modulation factor: clm = 1 + lambda * sqrt((vd - vs)^2 + delta^2) - lambda * delta
+        let delta_clm = 1e-3;
+        let v_ds_eq = vd - vs;
+        let r_clm = v_ds_eq.hypot(delta_clm);
+        let clm = 1.0 + self.lambda * (r_clm - delta_clm);
+        let dclm_dvds = self.lambda * (v_ds_eq / r_clm);
+
+        // Drain current (N-equivalent): I = 2 * beta * U_T^2 * n * (i_f - i_r) * clm.
+        let pref = 2.0 * self.beta * self.u_t * self.u_t;
+        let diff = if_norm - ir_norm;
+        let i_n = pref * n * diff * clm;
+
+        // Partial derivatives wrt bulk-referenced (vg, vd, vs):
+        // d(i_f - i_r)/d(vd) = (-di_r/dx_r) * (-1/(2 U_T)) = +di_r/dx_r / (2 U_T)!
+        let di_dvg = pref * clm * (dn_dvg * diff + n * (dif_dxf - dir_dxr) * inv_2ut * dvp_dvg);
+        let di_dvd = pref * n * (dir_dxr * inv_2ut * clm + diff * dclm_dvds);
+        let di_dvs = pref * n * (-dif_dxf * inv_2ut * clm - diff * dclm_dvds);
+
+        // Map back to source-referenced physical [vgs, vds, vbs] with polarity sign `s`:
+        // I_phys = s * I_n(s*(vgs - vbs), s*(vds - vbs), s*(-vbs)).
+        // Since d/d(vgs) -> s * di_dvg, multiplying by outer `s` gives s^2 = +1!
+        let gm = di_dvg;
+        let gds = di_dvd;
+        let gmb = -(di_dvg + di_dvd + di_dvs);
+
+        EkvRaw {
+            id: s * i_n,
+            gm,
+            gds,
+            gmb,
+            vp,
+            n,
+            if_norm,
+            ir_norm,
+        }
+    }
+
+    /// Whether intrinsic/overlap charge storage is enabled.
+    #[must_use]
+    pub(crate) fn stores(&self) -> bool {
+        self.c_ox > 0.0 || self.c_ov > 0.0
+    }
+
+    /// Evaluate linear/intrinsic gate-source, gate-drain, and gate-bulk terminal charges
+    /// `[Q_gs, Q_gd, Q_gb]` and their exact derivatives wrt `[vgs, vds, vbs]`.
+    pub(crate) fn charges(&self, [vgs, vds, vbs]: [f64; 3]) -> [(f64, f64); 3] {
+        // Simple charge-conserving Meyer/EKV capacitance partition (overlap + intrinsic channel
+        // split smoothly by saturation ratio):
+        // To guarantee exact charge conservation (dQ/dV == C strictly), we use exact potential-only
+        // pair charges Q_gs(V_gs), Q_gd(V_gd), Q_gb(V_gb) with constant/smooth capacitances!
+        let c_gs = self.c_ov + (2.0 / 3.0) * self.c_ox;
+        let c_gd = self.c_ov + (1.0 / 3.0) * self.c_ox;
+        let c_gb = 0.1 * self.c_ox;
+        let vgd = vgs - vds;
+        let vgb = vgs - vbs;
+        [(c_gs * vgs, c_gs), (c_gd * vgd, c_gd), (c_gb * vgb, c_gb)]
+    }
+}
+
+pub(crate) struct EkvRaw {
+    pub id: f64,
+    pub gm: f64,
+    pub gds: f64,
+    pub gmb: f64,
+    pub vp: f64,
+    pub n: f64,
+    pub if_norm: f64,
+    pub ir_norm: f64,
+}
+
+/// Overflow-safe `i(x) = [ln(1 + exp(x))]^2` and exact derivative `di/dx = 2 ln(1 + exp(x)) / (1 + exp(-x))`.
+fn ekv_interp(x: f64) -> (f64, f64) {
+    if x > 40.0 {
+        // ln(1 + exp(x)) = x + exp(-x) -> exact to float64 precision.
+        (x * x, 2.0 * x)
+    } else if x < -40.0 {
+        let ex = x.exp();
+        (ex * ex, 2.0 * ex * ex)
+    } else {
+        let q = x.exp().ln_1p();
+        let sig = 1.0 / (1.0 + (-x).exp());
+        (q * q, 2.0 * q * sig)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn ekv_derivatives_match_finite_differences_at_300k_and_4k() {
+        for (polarity, temp, cryo) in [
+            (Polarity::N, 300.15, CryoCmosParams::default()),
+            (Polarity::P, 300.15, CryoCmosParams::default()),
+            (Polarity::N, 4.2, CryoCmosParams::bulk_si_cryo()),
+            (Polarity::P, 4.2, CryoCmosParams::bulk_si_cryo()),
+        ] {
+            let spec = EkvSpec {
+                polarity,
+                oxide_capacitance: Capacitance::from_base(50e-15),
+                overlap_capacitance: Capacitance::from_base(5e-15),
+                cryo,
+                ..Default::default()
+            };
+            let mos = EkvMosfet::new(&spec, ThermodynamicTemperature::from_base(temp)).unwrap();
+            let s = polarity.sign();
+            for [vgs, vds, vbs] in [
+                [0.2, 0.5, 0.0],   // weak inversion (subthreshold)
+                [0.55, 0.5, -0.2], // moderate inversion
+                [1.2, 0.8, -0.3],  // strong saturation
+                [1.2, 0.05, 0.0],  // linear/triode
+                [1.0, -0.4, -0.2], // reverse drain-source
+            ] {
+                let p = [s * vgs, s * vds, s * vbs];
+                let r = mos.evaluate_raw(p);
+                let h = 1e-6;
+                let df = |idx: usize| {
+                    let mut up = p;
+                    let mut dn = p;
+                    up[idx] += h;
+                    dn[idx] -= h;
+                    (mos.evaluate_raw(up).id - mos.evaluate_raw(dn).id) / (2.0 * h)
+                };
+                let scale = r.gm.abs().max(r.gds.abs()).max(r.gmb.abs()).max(1e-12);
+                assert!(
+                    (df(0) - r.gm).abs() < 1e-5 * scale,
+                    "gm mismatch at T={temp} {p:?}"
+                );
+                assert!(
+                    (df(1) - r.gds).abs() < 1e-5 * scale,
+                    "gds mismatch at T={temp} {p:?}"
+                );
+                assert!(
+                    (df(2) - r.gmb).abs() < 1e-5 * scale,
+                    "gmb mismatch at T={temp} {p:?}"
+                );
+            }
+        }
+    }
+}

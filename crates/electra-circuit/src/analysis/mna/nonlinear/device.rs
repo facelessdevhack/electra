@@ -2,7 +2,7 @@
 //!
 //! Voltages are to the last terminal and in SI base units.
 use crate::ElectricPotential;
-use crate::semiconductor::{Bipolar, Channel, DiodeModel, Mosfet, PowerMosfet};
+use crate::semiconductor::{Bipolar, Channel, DiodeModel, EkvMosfet, Mosfet, PowerMosfet};
 
 /// Currents into the terminals and their derivatives, by terminal and then by voltage.
 #[derive(Clone, Copy)]
@@ -404,6 +404,48 @@ impl Model<4> for Mosfet {
                 v[2] = near + end;
             }
         }
+        v.map(|v| sign * v)
+    }
+}
+
+/// Drain, gate, bulk, source (EKV 2.6 + Cryo-CMOS).
+impl Model<4> for EkvMosfet {
+    const PATHS: &'static [[usize; 2]] = &[[0, 3], [2, 3], [2, 0]];
+    const JUNCTIONS: &'static [[usize; 2]] = &[[2, 3], [2, 0]];
+    const STORES: &'static [[usize; 2]] = &[[1, 3], [1, 0], [1, 2]];
+
+    fn load(&self, volts: &[f64; 4]) -> Option<Load<4>> {
+        let r = self.evaluate_raw([volts[1], volts[0], volts[2]]);
+        let mut load = Load::ZERO;
+        load.branch(
+            [0, 3],
+            r.id,
+            [([1, 3], r.gm), ([0, 3], r.gds), ([2, 3], r.gmb)],
+        );
+        load.is_finite().then_some(load)
+    }
+    fn stored(&self, volts: &[f64; 4]) -> Option<Stored<4>> {
+        let mut stored = Stored::ZERO;
+        if self.stores() {
+            let qs = self.charges([volts[1], volts[0], volts[2]]);
+            for (at, pair, (q, c)) in [(0, [1, 3], qs[0]), (1, [1, 0], qs[1]), (2, [1, 2], qs[2])] {
+                stored.pair(at, pair, q, [(pair, c)], volts);
+            }
+        }
+        stored.checked()
+    }
+    fn start(&self) -> [f64; 4] {
+        [0.; 4]
+    }
+    fn limit(&self, new: [f64; 4], old: &[f64; 4]) -> [f64; 4] {
+        let sign = self.sign();
+        let mut v = new.map(|v| sign * v);
+        let last = old.map(|v| sign * v);
+        [v[0], v[1]] = channel(
+            [v[0], v[1]],
+            [last[0], last[1]],
+            self.threshold().into_base(),
+        );
         v.map(|v| sign * v)
     }
 }

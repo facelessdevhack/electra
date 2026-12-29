@@ -11,7 +11,7 @@ use electra_network::CompactEntry;
 const LEAST: f64 = 1e-3;
 
 /// Matrix with a fixed pattern that collects additive stamps in a fixed order.
-pub(in crate::analysis) struct Pattern {
+pub(crate) struct Pattern {
     /// End of each row in `columns`, after a leading zero.
     ends: Vec<usize>,
     columns: Vec<u32>,
@@ -125,7 +125,7 @@ impl Pattern {
     }
 
     /// The entries that are not zero.
-    pub fn rows(&self) -> Result<Rows, MnaError> {
+    pub(in crate::analysis) fn rows(&self) -> Result<Rows, MnaError> {
         let order = self.ends.len() - 1;
         let mut ends = filled(order + 1, 0_usize)?;
         let mut entries = Vec::new();
@@ -143,7 +143,7 @@ impl Pattern {
 }
 
 /// `L` and `U` by rows in the order of elimination. An index counts eliminated columns.
-pub(in crate::analysis) struct Replay {
+pub(crate) struct Replay {
     /// Row and column of the matrix that each step eliminates.
     steps: Vec<[u32; 2]>,
     /// Step that eliminates each column.

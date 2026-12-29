@@ -1,0 +1,737 @@
+//! Pure-Rust GDSII Stream Format (v6.0) binary mask layout writer and reader.
+//!
+//! Supports zero-dependency, `#![forbid(unsafe_code)]` serialization and round-trip parsing of
+//! mask libraries for MEMS, CMUT/PMUT, photonic, and superconducting quantum chip fabrication:
+//! - Exact **IBM System/360 64-bit Excess-64 floating-point** (`REAL8`) encoding and decoding
+//!   for `UNITS`, `MAG`, and `ANGLE` records as mandated by the Calma GDSII specification.
+//! - Hierarchical cells (`BGNSTR` / `ENDSTR`), closed polygons (`BOUNDARY`), constant-width
+//!   polylines (`PATH` with `PATHTYPE`), cell references (`SREF` with reflection/magnification/angle),
+//!   and 2D stepped arrays (`AREF` with `COLROW`).
+//! - Direct conversion from [`Board`] tracks and pads into a [`GdsLibrary`] (`1 dbu = 1 nm`,
+//!   `1 user unit = 1 µm` by default).
+//!
+//! Reference: Calma Company, *GDSII Stream Format Manual*, Release 6.0 (1987).
+use crate::board::Board;
+use crate::geom::{Nm, Point};
+use std::error::Error;
+use std::fmt;
+
+// GDSII 2-byte record header codes (type << 8 | data_type).
+const REC_HEADER: u16 = 0x0002;
+const REC_BGNLIB: u16 = 0x0102;
+const REC_LIBNAME: u16 = 0x0206;
+const REC_UNITS: u16 = 0x0305;
+const REC_ENDLIB: u16 = 0x0400;
+const REC_BGNSTR: u16 = 0x0502;
+const REC_STRNAME: u16 = 0x0606;
+const REC_ENDSTR: u16 = 0x0700;
+const REC_BOUNDARY: u16 = 0x0800;
+const REC_PATH: u16 = 0x0900;
+const REC_SREF: u16 = 0x0A00;
+const REC_AREF: u16 = 0x0B00;
+const REC_LAYER: u16 = 0x0D02;
+const REC_DATATYPE: u16 = 0x0E02;
+const REC_WIDTH: u16 = 0x0F03;
+const REC_XY: u16 = 0x1003;
+const REC_ENDEL: u16 = 0x1100;
+const REC_SNAME: u16 = 0x1206;
+const REC_COLROW: u16 = 0x1302;
+const REC_STRANS: u16 = 0x1A01;
+const REC_MAG: u16 = 0x1B05;
+const REC_ANGLE: u16 = 0x1C05;
+const REC_PATHTYPE: u16 = 0x2102;
+
+/// Failure during GDSII encoding or decoding.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum GdsError {
+    /// Binary stream ended unexpectedly or had an invalid record length.
+    TruncatedRecord,
+    /// Encountered malformed structure, missing required record, or invalid coordinate range.
+    InvalidFormat(String),
+}
+
+impl fmt::Display for GdsError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::TruncatedRecord => f.write_str("truncated or invalid GDSII record length"),
+            Self::InvalidFormat(msg) => write!(f, "invalid GDSII stream: {msg}"),
+        }
+    }
+}
+
+impl Error for GdsError {}
+
+/// GDSII `PATH` end-cap style (`PATHTYPE`).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum GdsPathType {
+    /// Flush square ends stopping exactly at the endpoints (`0`).
+    #[default]
+    Flush = 0,
+    /// Round semicircular ends extending by half-width (`1`).
+    Round = 1,
+    /// Square ends extending past endpoints by half-width (`2`).
+    HalfWidthExtend = 2,
+}
+
+/// Transform applied to a cell reference (`SREF` or `AREF`).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct GdsTransform {
+    /// Reflect across the X-axis before rotation (`STRANS` bit 15).
+    pub reflect_x: bool,
+    /// Magnification factor (`1.0` for unscaled).
+    pub magnification: f64,
+    /// Counter-clockwise rotation angle in degrees.
+    pub angle_deg: f64,
+}
+
+impl Default for GdsTransform {
+    fn default() -> Self {
+        Self {
+            reflect_x: false,
+            magnification: 1.0,
+            angle_deg: 0.0,
+        }
+    }
+}
+
+/// One mask geometry or hierarchy element inside a [`GdsCell`].
+#[derive(Clone, Debug, PartialEq)]
+pub enum GdsElement {
+    /// Closed polygon (`BOUNDARY`). The writer automatically closes the ring if the last vertex
+    /// differs from the first.
+    Boundary {
+        /// GDSII layer number.
+        layer: i16,
+        /// GDSII datatype number.
+        datatype: i16,
+        /// Polygon vertices in database units (`1 dbu = 1 nm` by default).
+        points: Vec<(i32, i32)>,
+    },
+    /// Constant-width polyline (`PATH`).
+    Path {
+        /// GDSII layer number.
+        layer: i16,
+        /// GDSII datatype number.
+        datatype: i16,
+        /// Trace width in database units.
+        width: i32,
+        /// Path end-cap style.
+        path_type: GdsPathType,
+        /// Ordered centerline vertices in database units.
+        points: Vec<(i32, i32)>,
+    },
+    /// Single cell instance (`SREF`).
+    CellRef {
+        /// Name of the referenced cell.
+        cell_name: String,
+        /// Placement origin in database units.
+        origin: (i32, i32),
+        /// Placement transform.
+        transform: GdsTransform,
+    },
+    /// 2D stepped array of cell instances (`AREF`).
+    ArrayRef {
+        /// Name of the referenced cell.
+        cell_name: String,
+        /// Number of columns (`>= 1`).
+        columns: i16,
+        /// Number of rows (`>= 1`).
+        rows: i16,
+        /// Array origin `(x0, y0)`, column-extent point `(x_col, y_col)`, and row-extent point `(x_row, y_row)`.
+        reference_points: [(i32, i32); 3],
+        /// Array transform.
+        transform: GdsTransform,
+    },
+}
+
+/// Named GDSII cell (`STRUCTURE`) containing mask elements and child references.
+#[derive(Clone, Debug, PartialEq)]
+pub struct GdsCell {
+    /// Structure name (ASCII).
+    pub name: String,
+    /// Ordered elements in this cell.
+    pub elements: Vec<GdsElement>,
+}
+
+impl GdsCell {
+    /// Create a new empty GDSII cell.
+    #[must_use]
+    pub fn new(name: impl Into<String>) -> Self {
+        Self {
+            name: name.into(),
+            elements: Vec::new(),
+        }
+    }
+
+    /// Add an axis-aligned rectangle `(x0, y0) .. (x1, y1)` in database units as a `BOUNDARY`.
+    pub fn add_rect(&mut self, layer: i16, datatype: i16, x0: i32, y0: i32, x1: i32, y1: i32) {
+        self.elements.push(GdsElement::Boundary {
+            layer,
+            datatype,
+            points: vec![(x0, y0), (x1, y0), (x1, y1), (x0, y1), (x0, y0)],
+        });
+    }
+
+    /// Add a polyline from [`Point`] coordinates (nanometres) at `1 dbu = 1 nm`.
+    pub fn add_nm_path(
+        &mut self,
+        layer: i16,
+        datatype: i16,
+        width: Nm,
+        path_type: GdsPathType,
+        points: &[Point],
+    ) -> Result<(), GdsError> {
+        let width_i32 = i32::try_from(width.0)
+            .map_err(|_| GdsError::InvalidFormat("path width exceeds 32-bit GDSII dbu".into()))?;
+        let mut xy = Vec::with_capacity(points.len());
+        for p in points {
+            let x = i32::try_from(p.x.0).map_err(|_| {
+                GdsError::InvalidFormat("coordinate exceeds 32-bit GDSII dbu".into())
+            })?;
+            let y = i32::try_from(p.y.0).map_err(|_| {
+                GdsError::InvalidFormat("coordinate exceeds 32-bit GDSII dbu".into())
+            })?;
+            xy.push((x, y));
+        }
+        self.elements.push(GdsElement::Path {
+            layer,
+            datatype,
+            width: width_i32,
+            path_type,
+            points: xy,
+        });
+        Ok(())
+    }
+}
+
+/// Complete GDSII Stream Format v6.0 mask library.
+#[derive(Clone, Debug, PartialEq)]
+pub struct GdsLibrary {
+    /// Library name.
+    pub name: String,
+    /// Size of one database unit in user units (default `1e-3`, i.e. `1 nm` per `1 µm`).
+    pub dbu_in_user_units: f64,
+    /// Size of one database unit in meters (default `1e-9`, matching Electra's `Nm`).
+    pub dbu_in_meters: f64,
+    /// Cells belonging to this library.
+    pub cells: Vec<GdsCell>,
+}
+
+impl GdsLibrary {
+    /// Create a new GDSII library using `1 dbu = 1 nm` and `1 user unit = 1 µm`.
+    #[must_use]
+    pub fn new_nm(name: impl Into<String>) -> Self {
+        Self {
+            name: name.into(),
+            dbu_in_user_units: 1e-3,
+            dbu_in_meters: 1e-9,
+            cells: Vec::new(),
+        }
+    }
+
+    /// Build a single-cell GDSII library from all copper tracks, vias, and zones in an Electra [`Board`].
+    /// Copper layer `k` maps to GDSII layer `k as i16` (datatype `0` for tracks, `1` for vias, `2` for zones).
+    pub fn from_board<S>(name: impl Into<String>, board: &Board<S>) -> Result<Self, GdsError> {
+        let mut lib = Self::new_nm(name);
+        let mut top = GdsCell::new("TOP");
+        for track in &board.tracks {
+            top.add_nm_path(
+                track.layer.0 as i16,
+                0,
+                track.width,
+                GdsPathType::Round,
+                &[track.start, track.end],
+            )?;
+        }
+        for via in &board.vias {
+            let r = via.diameter.0 / 2;
+            let x0 = i32::try_from(via.pos.x.0 - r)
+                .map_err(|_| GdsError::InvalidFormat("via coordinate exceeds i32".into()))?;
+            let y0 = i32::try_from(via.pos.y.0 - r)
+                .map_err(|_| GdsError::InvalidFormat("via coordinate exceeds i32".into()))?;
+            let x1 = i32::try_from(via.pos.x.0 + r)
+                .map_err(|_| GdsError::InvalidFormat("via coordinate exceeds i32".into()))?;
+            let y1 = i32::try_from(via.pos.y.0 + r)
+                .map_err(|_| GdsError::InvalidFormat("via coordinate exceeds i32".into()))?;
+            let lo = via.from.0.min(via.to.0);
+            let hi = via.from.0.max(via.to.0);
+            for lyr in lo..=hi {
+                top.add_rect(lyr as i16, 1, x0, y0, x1, y1);
+            }
+        }
+        for zone in &board.zones {
+            if zone.polygon.len() >= 3 {
+                let mut pts = Vec::with_capacity(zone.polygon.len() + 1);
+                for p in &zone.polygon {
+                    let x = i32::try_from(p.x.0).map_err(|_| {
+                        GdsError::InvalidFormat("zone coordinate exceeds i32".into())
+                    })?;
+                    let y = i32::try_from(p.y.0).map_err(|_| {
+                        GdsError::InvalidFormat("zone coordinate exceeds i32".into())
+                    })?;
+                    pts.push((x, y));
+                }
+                top.elements.push(GdsElement::Boundary {
+                    layer: zone.layer.0 as i16,
+                    datatype: 2,
+                    points: pts,
+                });
+            }
+        }
+        lib.cells.push(top);
+        Ok(lib)
+    }
+
+    /// Serialize the library into GDSII v6.0 binary stream bytes.
+    pub fn to_bytes(&self) -> Result<Vec<u8>, GdsError> {
+        if !(self.dbu_in_user_units.is_finite()
+            && self.dbu_in_user_units > 0.0
+            && self.dbu_in_meters.is_finite()
+            && self.dbu_in_meters > 0.0)
+        {
+            return Err(GdsError::InvalidFormat(
+                "units must be positive and finite".into(),
+            ));
+        }
+        let mut buf = Vec::with_capacity(256);
+        // HEADER (version 600 = v6.0)
+        write_i16_rec(&mut buf, REC_HEADER, &[600]);
+        // BGNLIB (12 i16 timestamp fields: mod + acc Y/M/D/H/M/S)
+        write_i16_rec(
+            &mut buf,
+            REC_BGNLIB,
+            &[2026, 1, 1, 0, 0, 0, 2026, 1, 1, 0, 0, 0],
+        );
+        write_ascii_rec(&mut buf, REC_LIBNAME, &self.name)?;
+        write_real8_rec(
+            &mut buf,
+            REC_UNITS,
+            &[self.dbu_in_user_units, self.dbu_in_meters],
+        );
+
+        for cell in &self.cells {
+            write_i16_rec(
+                &mut buf,
+                REC_BGNSTR,
+                &[2026, 1, 1, 0, 0, 0, 2026, 1, 1, 0, 0, 0],
+            );
+            write_ascii_rec(&mut buf, REC_STRNAME, &cell.name)?;
+            for elem in &cell.elements {
+                match elem {
+                    GdsElement::Boundary {
+                        layer,
+                        datatype,
+                        points,
+                    } => {
+                        if points.len() < 3 {
+                            return Err(GdsError::InvalidFormat(
+                                "BOUNDARY requires >= 3 points".into(),
+                            ));
+                        }
+                        write_empty_rec(&mut buf, REC_BOUNDARY);
+                        write_i16_rec(&mut buf, REC_LAYER, &[*layer]);
+                        write_i16_rec(&mut buf, REC_DATATYPE, &[*datatype]);
+                        let mut ring = points.clone();
+                        if ring.first() != ring.last() {
+                            ring.push(ring[0]);
+                        }
+                        write_xy_rec(&mut buf, &ring)?;
+                        write_empty_rec(&mut buf, REC_ENDEL);
+                    }
+                    GdsElement::Path {
+                        layer,
+                        datatype,
+                        width,
+                        path_type,
+                        points,
+                    } => {
+                        if points.len() < 2 {
+                            return Err(GdsError::InvalidFormat(
+                                "PATH requires >= 2 points".into(),
+                            ));
+                        }
+                        write_empty_rec(&mut buf, REC_PATH);
+                        write_i16_rec(&mut buf, REC_LAYER, &[*layer]);
+                        write_i16_rec(&mut buf, REC_DATATYPE, &[*datatype]);
+                        write_i16_rec(&mut buf, REC_PATHTYPE, &[*path_type as i16]);
+                        write_i32_rec(&mut buf, REC_WIDTH, &[*width]);
+                        write_xy_rec(&mut buf, points)?;
+                        write_empty_rec(&mut buf, REC_ENDEL);
+                    }
+                    GdsElement::CellRef {
+                        cell_name,
+                        origin,
+                        transform,
+                    } => {
+                        write_empty_rec(&mut buf, REC_SREF);
+                        write_ascii_rec(&mut buf, REC_SNAME, cell_name)?;
+                        write_transform(&mut buf, *transform);
+                        write_xy_rec(&mut buf, &[*origin])?;
+                        write_empty_rec(&mut buf, REC_ENDEL);
+                    }
+                    GdsElement::ArrayRef {
+                        cell_name,
+                        columns,
+                        rows,
+                        reference_points,
+                        transform,
+                    } => {
+                        if *columns <= 0 || *rows <= 0 {
+                            return Err(GdsError::InvalidFormat(
+                                "AREF columns and rows must be > 0".into(),
+                            ));
+                        }
+                        write_empty_rec(&mut buf, REC_AREF);
+                        write_ascii_rec(&mut buf, REC_SNAME, cell_name)?;
+                        write_transform(&mut buf, *transform);
+                        write_i16_rec(&mut buf, REC_COLROW, &[*columns, *rows]);
+                        write_xy_rec(&mut buf, reference_points)?;
+                        write_empty_rec(&mut buf, REC_ENDEL);
+                    }
+                }
+            }
+            write_empty_rec(&mut buf, REC_ENDSTR);
+        }
+
+        write_empty_rec(&mut buf, REC_ENDLIB);
+        Ok(buf)
+    }
+
+    /// Parse a GDSII Stream Format binary buffer back into a [`GdsLibrary`].
+    pub fn from_bytes(bytes: &[u8]) -> Result<Self, GdsError> {
+        let mut cursor = 0usize;
+        let mut lib_name = String::new();
+        let mut dbu_user = 1e-3;
+        let mut dbu_m = 1e-9;
+        let mut cells = Vec::new();
+        let mut seen_header = false;
+        let mut seen_endlib = false;
+
+        let mut cur_cell: Option<GdsCell> = None;
+
+        while cursor < bytes.len() {
+            let (code, payload) = read_record(bytes, &mut cursor)?;
+            match code {
+                REC_HEADER => {
+                    seen_header = true;
+                }
+                REC_BGNLIB => {}
+                REC_LIBNAME => {
+                    lib_name = read_ascii(payload);
+                }
+                REC_UNITS => {
+                    if payload.len() != 16 {
+                        return Err(GdsError::InvalidFormat("UNITS must be 16 bytes".into()));
+                    }
+                    dbu_user = decode_ibm_real8(payload[0..8].try_into().unwrap());
+                    dbu_m = decode_ibm_real8(payload[8..16].try_into().unwrap());
+                }
+                REC_BGNSTR => {
+                    if cur_cell.is_some() {
+                        return Err(GdsError::InvalidFormat("nested BGNSTR".into()));
+                    }
+                    cur_cell = Some(GdsCell::new(""));
+                }
+                REC_STRNAME => {
+                    let cell = cur_cell.as_mut().ok_or_else(|| {
+                        GdsError::InvalidFormat("STRNAME outside structure".into())
+                    })?;
+                    cell.name = read_ascii(payload);
+                }
+                REC_ENDSTR => {
+                    let cell = cur_cell
+                        .take()
+                        .ok_or_else(|| GdsError::InvalidFormat("ENDSTR without BGNSTR".into()))?;
+                    cells.push(cell);
+                }
+                REC_BOUNDARY | REC_PATH | REC_SREF | REC_AREF => {
+                    let cell = cur_cell.as_mut().ok_or_else(|| {
+                        GdsError::InvalidFormat("element outside structure".into())
+                    })?;
+                    let elem = read_element(code, bytes, &mut cursor)?;
+                    cell.elements.push(elem);
+                }
+                REC_ENDLIB => {
+                    seen_endlib = true;
+                    break;
+                }
+                _ => {
+                    // Gracefully skip unrecognized optional metadata records.
+                }
+            }
+        }
+
+        if !seen_header || !seen_endlib {
+            return Err(GdsError::InvalidFormat("missing HEADER or ENDLIB".into()));
+        }
+        Ok(Self {
+            name: lib_name,
+            dbu_in_user_units: dbu_user,
+            dbu_in_meters: dbu_m,
+            cells,
+        })
+    }
+}
+
+fn read_record<'a>(bytes: &'a [u8], cursor: &mut usize) -> Result<(u16, &'a [u8]), GdsError> {
+    if *cursor + 4 > bytes.len() {
+        return Err(GdsError::TruncatedRecord);
+    }
+    let len = u16::from_be_bytes([bytes[*cursor], bytes[*cursor + 1]]) as usize;
+    if len < 4 || *cursor + len > bytes.len() {
+        return Err(GdsError::TruncatedRecord);
+    }
+    let code = u16::from_be_bytes([bytes[*cursor + 2], bytes[*cursor + 3]]);
+    let payload = &bytes[*cursor + 4..*cursor + len];
+    *cursor += len;
+    Ok((code, payload))
+}
+
+fn read_element(kind: u16, bytes: &[u8], cursor: &mut usize) -> Result<GdsElement, GdsError> {
+    let mut layer = 0_i16;
+    let mut datatype = 0_i16;
+    let mut width = 0_i32;
+    let mut path_type = GdsPathType::Flush;
+    let mut sname = String::new();
+    let mut colrow = (1_i16, 1_i16);
+    let mut transform = GdsTransform::default();
+    let mut points = Vec::new();
+
+    loop {
+        let (code, payload) = read_record(bytes, cursor)?;
+        match code {
+            REC_LAYER if payload.len() == 2 => {
+                layer = i16::from_be_bytes([payload[0], payload[1]]);
+            }
+            REC_DATATYPE if payload.len() == 2 => {
+                datatype = i16::from_be_bytes([payload[0], payload[1]]);
+            }
+            REC_WIDTH if payload.len() == 4 => {
+                width = i32::from_be_bytes([payload[0], payload[1], payload[2], payload[3]]);
+            }
+            REC_PATHTYPE if payload.len() == 2 => {
+                path_type = match i16::from_be_bytes([payload[0], payload[1]]) {
+                    1 => GdsPathType::Round,
+                    2 => GdsPathType::HalfWidthExtend,
+                    _ => GdsPathType::Flush,
+                };
+            }
+            REC_SNAME => {
+                sname = read_ascii(payload);
+            }
+            REC_COLROW if payload.len() == 4 => {
+                colrow = (
+                    i16::from_be_bytes([payload[0], payload[1]]),
+                    i16::from_be_bytes([payload[2], payload[3]]),
+                );
+            }
+            REC_STRANS if payload.len() == 2 => {
+                let flags = u16::from_be_bytes([payload[0], payload[1]]);
+                transform.reflect_x = (flags & 0x8000) != 0;
+            }
+            REC_MAG if payload.len() == 8 => {
+                transform.magnification = decode_ibm_real8(payload.try_into().unwrap());
+            }
+            REC_ANGLE if payload.len() == 8 => {
+                transform.angle_deg = decode_ibm_real8(payload.try_into().unwrap());
+            }
+            REC_XY => {
+                if payload.len() % 8 != 0 {
+                    return Err(GdsError::InvalidFormat(
+                        "XY byte length must be a multiple of 8".into(),
+                    ));
+                }
+                for chunk in payload.chunks_exact(8) {
+                    let x = i32::from_be_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]);
+                    let y = i32::from_be_bytes([chunk[4], chunk[5], chunk[6], chunk[7]]);
+                    points.push((x, y));
+                }
+            }
+            REC_ENDEL => break,
+            _ => {}
+        }
+    }
+
+    match kind {
+        REC_BOUNDARY => Ok(GdsElement::Boundary {
+            layer,
+            datatype,
+            points,
+        }),
+        REC_PATH => Ok(GdsElement::Path {
+            layer,
+            datatype,
+            width,
+            path_type,
+            points,
+        }),
+        REC_SREF => {
+            let origin = *points
+                .first()
+                .ok_or_else(|| GdsError::InvalidFormat("SREF missing XY origin".into()))?;
+            Ok(GdsElement::CellRef {
+                cell_name: sname,
+                origin,
+                transform,
+            })
+        }
+        REC_AREF => {
+            if points.len() != 3 {
+                return Err(GdsError::InvalidFormat(
+                    "AREF requires 3 XY reference points".into(),
+                ));
+            }
+            Ok(GdsElement::ArrayRef {
+                cell_name: sname,
+                columns: colrow.0,
+                rows: colrow.1,
+                reference_points: [points[0], points[1], points[2]],
+                transform,
+            })
+        }
+        _ => unreachable!(),
+    }
+}
+
+fn write_empty_rec(buf: &mut Vec<u8>, code: u16) {
+    buf.extend_from_slice(&4_u16.to_be_bytes());
+    buf.extend_from_slice(&code.to_be_bytes());
+}
+
+fn write_i16_rec(buf: &mut Vec<u8>, code: u16, vals: &[i16]) {
+    let len = (4 + 2 * vals.len()) as u16;
+    buf.extend_from_slice(&len.to_be_bytes());
+    buf.extend_from_slice(&code.to_be_bytes());
+    for &v in vals {
+        buf.extend_from_slice(&v.to_be_bytes());
+    }
+}
+
+fn write_i32_rec(buf: &mut Vec<u8>, code: u16, vals: &[i32]) {
+    let len = (4 + 4 * vals.len()) as u16;
+    buf.extend_from_slice(&len.to_be_bytes());
+    buf.extend_from_slice(&code.to_be_bytes());
+    for &v in vals {
+        buf.extend_from_slice(&v.to_be_bytes());
+    }
+}
+
+fn write_ascii_rec(buf: &mut Vec<u8>, code: u16, text: &str) -> Result<(), GdsError> {
+    let raw = text.as_bytes();
+    let padded_len = raw.len() + (raw.len() & 1);
+    let rec_len = u16::try_from(4 + padded_len)
+        .map_err(|_| GdsError::InvalidFormat("ASCII string too long for GDSII record".into()))?;
+    buf.extend_from_slice(&rec_len.to_be_bytes());
+    buf.extend_from_slice(&code.to_be_bytes());
+    buf.extend_from_slice(raw);
+    if raw.len() & 1 == 1 {
+        buf.push(0);
+    }
+    Ok(())
+}
+
+fn read_ascii(payload: &[u8]) -> String {
+    let trimmed = match payload.last() {
+        Some(0) => &payload[..payload.len() - 1],
+        _ => payload,
+    };
+    String::from_utf8_lossy(trimmed).into_owned()
+}
+
+fn write_real8_rec(buf: &mut Vec<u8>, code: u16, vals: &[f64]) {
+    let len = (4 + 8 * vals.len()) as u16;
+    buf.extend_from_slice(&len.to_be_bytes());
+    buf.extend_from_slice(&code.to_be_bytes());
+    for &v in vals {
+        buf.extend_from_slice(&encode_ibm_real8(v));
+    }
+}
+
+fn write_xy_rec(buf: &mut Vec<u8>, pts: &[(i32, i32)]) -> Result<(), GdsError> {
+    let rec_len = u16::try_from(4 + 8 * pts.len()).map_err(|_| {
+        GdsError::InvalidFormat("XY vertex count exceeds GDSII 64 KB record limit".into())
+    })?;
+    buf.extend_from_slice(&rec_len.to_be_bytes());
+    buf.extend_from_slice(&REC_XY.to_be_bytes());
+    for &(x, y) in pts {
+        buf.extend_from_slice(&x.to_be_bytes());
+        buf.extend_from_slice(&y.to_be_bytes());
+    }
+    Ok(())
+}
+
+fn write_transform(buf: &mut Vec<u8>, tr: GdsTransform) {
+    let needs =
+        tr.reflect_x || (tr.magnification - 1.0).abs() > 1e-12 || tr.angle_deg.abs() > 1e-12;
+    if !needs {
+        return;
+    }
+    let flags: u16 = if tr.reflect_x { 0x8000 } else { 0 };
+    buf.extend_from_slice(&6_u16.to_be_bytes());
+    buf.extend_from_slice(&REC_STRANS.to_be_bytes());
+    buf.extend_from_slice(&flags.to_be_bytes());
+    if (tr.magnification - 1.0).abs() > 1e-12 {
+        write_real8_rec(buf, REC_MAG, &[tr.magnification]);
+    }
+    if tr.angle_deg.abs() > 1e-12 {
+        write_real8_rec(buf, REC_ANGLE, &[tr.angle_deg]);
+    }
+}
+
+/// Encode an IEEE-754 `f64` into Calma GDSII IBM System/360 64-bit Excess-64 floating point:
+/// `(-1)^sign * (mantissa / 2^56) * 16^(exponent - 64)`, with normalized mantissa in `[1/16, 1)`.
+#[must_use]
+pub fn encode_ibm_real8(value: f64) -> [u8; 8] {
+    if value == 0.0 || !value.is_finite() {
+        return [0u8; 8];
+    }
+    let sign: u8 = if value.is_sign_negative() { 0x80 } else { 0x00 };
+    let mut abs_v = value.abs();
+    // Find base-16 exponent e such that 1/16 <= abs_v / 16^e < 1.
+    let mut exp16 = (abs_v.log2() / 4.0).floor() as i32 + 1;
+    abs_v /= 16.0_f64.powi(exp16);
+    while abs_v >= 1.0 {
+        abs_v /= 16.0;
+        exp16 += 1;
+    }
+    while abs_v < 1.0 / 16.0 {
+        abs_v *= 16.0;
+        exp16 -= 1;
+    }
+    let biased_exp = (exp16 + 64).clamp(0, 127) as u8;
+    let frac = (abs_v * (1u64 << 56) as f64).round() as u64;
+    let (biased_exp, frac) = if frac >= (1u64 << 56) {
+        (biased_exp.saturating_add(1).min(127), frac >> 4)
+    } else {
+        (biased_exp, frac)
+    };
+    let mut out = [0u8; 8];
+    out[0] = sign | (biased_exp & 0x7F);
+    out[1] = ((frac >> 48) & 0xFF) as u8;
+    out[2] = ((frac >> 40) & 0xFF) as u8;
+    out[3] = ((frac >> 32) & 0xFF) as u8;
+    out[4] = ((frac >> 24) & 0xFF) as u8;
+    out[5] = ((frac >> 16) & 0xFF) as u8;
+    out[6] = ((frac >> 8) & 0xFF) as u8;
+    out[7] = (frac & 0xFF) as u8;
+    out
+}
+
+/// Decode a GDSII IBM System/360 64-bit Excess-64 floating point number back to IEEE-754 `f64`.
+#[must_use]
+pub fn decode_ibm_real8(bytes: [u8; 8]) -> f64 {
+    if bytes == [0u8; 8] {
+        return 0.0;
+    }
+    let negative = (bytes[0] & 0x80) != 0;
+    let exp16 = (bytes[0] & 0x7F) as i32 - 64;
+    let frac: u64 = ((bytes[1] as u64) << 48)
+        | ((bytes[2] as u64) << 40)
+        | ((bytes[3] as u64) << 32)
+        | ((bytes[4] as u64) << 24)
+        | ((bytes[5] as u64) << 16)
+        | ((bytes[6] as u64) << 8)
+        | (bytes[7] as u64);
+    let val = (frac as f64 / (1u64 << 56) as f64) * 16.0_f64.powi(exp16);
+    if negative { -val } else { val }
+}

@@ -646,6 +646,7 @@ impl Equations<'_, '_> {
             collector.devices(&self.open.diodes)?;
             collector.devices(&self.open.bipolars)?;
             collector.devices(&self.open.mosfets)?;
+            collector.devices(&self.open.ekv_mosfets)?;
             collector.devices(&self.open.power_mosfets)?;
             for source in &self.open.behaviorals {
                 let controls: Vec<f64> = source.controls.iter().map(|node| volts[*node]).collect();
@@ -959,6 +960,7 @@ impl<const D: usize> Problem<D> {
         let mut order: Vec<[usize; 2]> = couplings(&open.diodes)
             .chain(couplings(&open.bipolars))
             .chain(couplings(&open.mosfets))
+            .chain(couplings(&open.ekv_mosfets))
             .chain(couplings(&open.power_mosfets))
             .collect();
         for source in &open.behaviorals {

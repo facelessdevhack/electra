@@ -1,6 +1,7 @@
 //! Physics- and DFM-guided component placement, footprint definitions, and rigid rotations.
 
 pub mod anneal;
+pub mod array_floorplan;
 pub mod component;
 pub mod energy;
 pub mod footprint;

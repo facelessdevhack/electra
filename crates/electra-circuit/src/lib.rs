@@ -5,8 +5,11 @@
 mod analysis;
 mod constraints;
 mod device;
+pub mod mems;
 mod names;
 mod netlist;
+pub mod optimize;
+pub mod quantum;
 pub mod raw;
 pub mod semiconductor;
 pub mod tolerance;

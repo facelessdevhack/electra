@@ -1,0 +1,231 @@
+//! Circuit-coupled MNA, transient, AC, and harmonic-balance stamps for MEMS, CMUT, and PMUT devices.
+//!
+//! Bridges the electromechanical port models in [`electra_ac::mems`] directly into
+//! [`NonlinearCircuit`]:
+//! - [`stamp_bvd`]: Multi-mode Butterworth–Van Dyke (`BvdLoad<N>`) electrical port stamp.
+//! - [`stamp_pmut`]: Fluid-loaded 2D clamped [`PmutMembrane`] BVD circuit stamp.
+//! - [`stamp_cmut_linearized`]: Small-signal linearized [`CmutCell`] BVD stamp around a DC bias.
+//! - [`stamp_cmut_nonlinear`]: Full nonlinear electromechanical [`CmutCell`] DAE stamp
+//!   (`m w'' + b w' + k_1 w + k_3 w^3 = eps_0 A V^2 / (2 (g_eff - w)^2)` and
+//!   `I = d/dt [eps_0 A V / (g_eff - w)]`) with exact analytic Jacobians across DC pull-in,
+//!   small-signal AC spring softening, large-signal transient, and harmonic balance.
+use crate::nonlinear::{NonlinearCircuit, NonlinearError};
+use crate::{
+    BehavioralExpr, Capacitance, Dimensionless, ElectricConductance, ElectricPotential,
+    ElectricalImpedance,
+};
+use aequitas::systems::si::constants::VACUUM_PERMITTIVITY;
+use aequitas::systems::si::quantities::{DampingCoefficient, Length, Mass};
+use electra_ac::mems::{CmutCell, CmutOperatingPoint, PmutFluidLoad, PmutMembrane};
+use electra_ac::piezo::BvdLoad;
+
+const EPS_0: f64 = *VACUUM_PERMITTIVITY.as_base();
+
+/// Node handles created by [`stamp_cmut_nonlinear`] for reading back mechanical state from
+/// DC operating points, transients, or harmonic-balance solutions.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct NonlinearCmutNodes {
+    /// Auxiliary node whose voltage equals normalized deflection `u = w / g_eff`.
+    pub normalized_displacement_node: String,
+    /// Auxiliary node whose voltage equals normalized velocity `du/dt = (dw/dt) / g_eff` (`1/s`).
+    pub normalized_velocity_node: String,
+    /// Effective dielectric gap `g_eff` (in meters) used to convert `V(u)` back to physical displacement.
+    effective_gap_m: u64,
+}
+
+impl NonlinearCmutNodes {
+    /// Convert a solved voltage at [`Self::normalized_displacement_node`] into physical
+    /// membrane displacement `w = u * g_eff`.
+    #[must_use]
+    pub fn displacement_from_voltage(&self, v_u: ElectricPotential) -> Length {
+        Length::from_base(v_u.into_base() * f64::from_bits(self.effective_gap_m))
+    }
+}
+
+/// Stamp a `MODES`-branch Butterworth–Van Dyke [`BvdLoad`] between electrical terminals
+/// `[pos, neg]` of a [`NonlinearCircuit`].
+pub fn stamp_bvd<const MODES: usize>(
+    circuit: &mut NonlinearCircuit<'_>,
+    name: &str,
+    [pos, neg]: [&str; 2],
+    bvd: &BvdLoad<MODES>,
+) -> Result<(), NonlinearError> {
+    circuit.add_capacitor(&format!("{name}_C0"), [pos, neg], bvd.clamped())?;
+    for (idx, mode) in bvd.modes().iter().enumerate() {
+        let n_rl = format!("{name}_m{idx}_rl");
+        let n_lc = format!("{name}_m{idx}_lc");
+        let r_val = mode.resistance.into_base();
+        if r_val > 0.0 {
+            circuit.add_resistor(&format!("{name}_Rm{idx}"), [pos, &n_rl], mode.resistance)?;
+            circuit.add_inductor(&format!("{name}_Lm{idx}"), [&n_rl, &n_lc], mode.inductance)?;
+        } else {
+            circuit.add_inductor(&format!("{name}_Lm{idx}"), [pos, &n_lc], mode.inductance)?;
+        }
+        circuit.add_capacitor(&format!("{name}_Cm{idx}"), [&n_lc, neg], mode.capacitance)?;
+    }
+    Ok(())
+}
+
+/// Stamp a fluid-loaded [`PmutMembrane`] BVD equivalent port between `[pos, neg]`.
+pub fn stamp_pmut(
+    circuit: &mut NonlinearCircuit<'_>,
+    name: &str,
+    terminals: [&str; 2],
+    pmut: &PmutMembrane,
+    fluid: PmutFluidLoad,
+) -> Result<(), NonlinearError> {
+    let bvd = pmut
+        .to_bvd(fluid)
+        .map_err(|e| NonlinearError::Source(format!("PMUT BVD conversion failed: {e}")))?;
+    stamp_bvd(circuit, name, terminals, &bvd)
+}
+
+/// Stamp a linearized [`CmutCell`] BVD equivalent port around `op` with constant radiation
+/// damping `r_rad` and added fluid mass `m_rad`.
+pub fn stamp_cmut_linearized(
+    circuit: &mut NonlinearCircuit<'_>,
+    name: &str,
+    terminals: [&str; 2],
+    cmut: &CmutCell,
+    op: &CmutOperatingPoint,
+    r_rad: DampingCoefficient,
+    m_rad: Mass,
+) -> Result<(), NonlinearError> {
+    let bvd = cmut
+        .to_bvd(op, r_rad, m_rad)
+        .map_err(|e| NonlinearError::Source(format!("CMUT BVD conversion failed: {e}")))?;
+    stamp_bvd(circuit, name, terminals, &bvd)
+}
+
+/// Stamp a full nonlinear electromechanical [`CmutCell`] between `[pos, neg]` in a
+/// [`NonlinearCircuit`], including optional external acoustic radiation damping `r_rad` and
+/// added fluid mass `m_rad`.
+///
+/// The stamp introduces two normalized mechanical state nodes:
+/// - `{name}_u`: normalized displacement `u = w / g_eff` (`0 <= u < 1`),
+/// - `{name}_vel`: normalized velocity `v = du/dt` (`1/s`),
+///
+/// satisfying:
+/// - `du/dt = v`
+/// - `((m_eff + m_rad) / k_1) dv/dt + ((b_m + r_rad) / k_1) v + u + (k_3 g_eff^2 / k_1) u^3
+///    = (eps_0 A / (2 k_1 g_eff^3)) * V(pos, neg)^2 / (1 - u)^2`
+/// - `I(pos -> neg) = d/dt [ C_0(0) * V(pos, neg) / (1 - u) ]`
+///
+/// Works seamlessly across DC operating point / pull-in sweep, small-signal AC (reproducing
+/// exact spring softening and Mason impedance), large-signal transient, and harmonic balance.
+pub fn stamp_cmut_nonlinear(
+    circuit: &mut NonlinearCircuit<'_>,
+    name: &str,
+    [pos, neg]: [&str; 2],
+    cmut: &CmutCell,
+    r_rad: DampingCoefficient,
+    m_rad: Mass,
+) -> Result<NonlinearCmutNodes, NonlinearError> {
+    let spec = cmut.spec();
+    let g_eff = cmut.effective_gap().into_base();
+    let a = spec.area.into_base();
+    let k1 = spec.linear_stiffness.into_base();
+    let k3 = spec.cubic_stiffness_n_per_m3;
+    let m_tot = spec.effective_mass.into_base() + m_rad.into_base();
+    let b_tot = spec.mechanical_damping.into_base() + r_rad.into_base();
+    if !(m_tot.is_finite() && m_tot > 0.0 && b_tot.is_finite() && b_tot >= 0.0) {
+        return Err(NonlinearError::Source(
+            "CMUT total mass must be positive and damping nonnegative".into(),
+        ));
+    }
+
+    let u_node = format!("{name}_u");
+    let vel_node = format!("{name}_vel");
+    let q_node = format!("{name}_q");
+    let qs_node = format!("{name}_qs");
+
+    // 1. Kinematic integrator: C_u = 1 F on `u` driven by +1 S * V(vel) => du/dt = vel.
+    circuit.add_capacitor(
+        &format!("{name}_Cu"),
+        [&u_node, "0"],
+        Capacitance::from_base(1.0),
+    )?;
+    circuit.add_vccs(
+        &format!("{name}_Gkin"),
+        ["0", &u_node],
+        [&vel_node, "0"],
+        ElectricConductance::from_base(1.0),
+    )?;
+
+    // 2. Normalized mechanical force balance on `vel`:
+    //    (m_tot / k1) d(vel)/dt + (b_tot / k1) vel + 1.0 * u + alpha_k3 * u^3
+    //      - alpha_es * V(pos, neg)^2 / (1 - u)^2 = 0.
+    circuit.add_capacitor(
+        &format!("{name}_Cm"),
+        [&vel_node, "0"],
+        Capacitance::from_base(m_tot / k1),
+    )?;
+    if b_tot > 0.0 {
+        // Suffix `#load` excludes this scaled mechanical damper from spurious unscaled
+        // electrical resistor thermal noise in `SmallSignal::noise_sweep`.
+        circuit.add_resistor(
+            &format!("{name}_b#load"),
+            [&vel_node, "0"],
+            ElectricalImpedance::from_base(k1 / b_tot),
+        )?;
+    }
+    circuit.add_vccs(
+        &format!("{name}_Gk1"),
+        [&vel_node, "0"],
+        [&u_node, "0"],
+        ElectricConductance::from_base(1.0),
+    )?;
+
+    let alpha_es = (EPS_0 * a) / (2.0 * k1 * g_eff.powi(3));
+    let alpha_k3 = (k3 * g_eff * g_eff) / k1;
+    let v_term = format_voltage_diff(pos, neg);
+    let force_src = if alpha_k3 > 0.0 {
+        format!(
+            "{alpha_es:.17e} * ({v_term}) * ({v_term}) / ((1 - V({u_node})) * (1 - V({u_node}))) - {alpha_k3:.17e} * V({u_node}) * V({u_node}) * V({u_node})"
+        )
+    } else {
+        format!(
+            "{alpha_es:.17e} * ({v_term}) * ({v_term}) / ((1 - V({u_node})) * (1 - V({u_node})))"
+        )
+    };
+    let force_expr = BehavioralExpr::parse(&force_src).map_err(NonlinearError::Source)?;
+    // Inject +F_net from ground into `vel`.
+    circuit.behavioral_current(&format!("{name}_Bes"), ["0", &vel_node], force_expr)?;
+
+    // 3. Exact nonlinear electrical charge-differentiator:
+    //    V(q) = V(pos, neg) / (1 - u); C0_zero from `q` to `qs`; 0 V sense source `qs` -> 0;
+    //    unity CCCS from `pos` to `neg` mirrors I(sense) = d/dt [C0_zero * V(pos, neg) / (1 - u)].
+    let q_src = format!("({v_term}) / (1 - V({u_node}))");
+    let q_expr = BehavioralExpr::parse(&q_src).map_err(NonlinearError::Source)?;
+    circuit.behavioral_voltage(&format!("{name}_Bq"), [&q_node, "0"], q_expr)?;
+    let c0_zero = cmut.zero_bias_capacitance();
+    circuit.add_capacitor(&format!("{name}_C0z"), [&q_node, &qs_node], c0_zero)?;
+    let sense_idx = circuit.add_voltage_source(
+        &format!("{name}_Vsense"),
+        [&qs_node, "0"],
+        ElectricPotential::from_base(0.0),
+    )?;
+    circuit.add_cccs(
+        &format!("{name}_Fchg"),
+        [pos, neg],
+        sense_idx,
+        Dimensionless::from_base(1.0),
+    )?;
+
+    Ok(NonlinearCmutNodes {
+        normalized_displacement_node: u_node,
+        normalized_velocity_node: vel_node,
+        effective_gap_m: g_eff.to_bits(),
+    })
+}
+
+fn format_voltage_diff(pos: &str, neg: &str) -> String {
+    let p_gnd = pos == "0" || pos.eq_ignore_ascii_case("gnd");
+    let n_gnd = neg == "0" || neg.eq_ignore_ascii_case("gnd");
+    match (p_gnd, n_gnd) {
+        (true, true) => "0".to_owned(),
+        (false, true) => format!("V({pos})"),
+        (true, false) => format!("(-V({neg}))"),
+        (false, false) => format!("V({pos}, {neg})"),
+    }
+}
