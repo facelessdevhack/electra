@@ -12,7 +12,7 @@ resolver = "3"
 [dependencies]
 electra-ac = { path = "../../crates/electra-ac" }
 electra-schematic = { path = "../../crates/electra-schematic" }
-iris = { package = "iris-viz", version = "0.4.0", default-features = false }
+iris = { package = "iris-viz", version = "0.4.2", default-features = false }
 
 [lints.rust]
 missing_docs = "deny"
