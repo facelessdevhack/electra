@@ -763,3 +763,108 @@ fn adjoint_dc_sensitivities_for_active_ekv_and_mosfet_beta_and_hb_sizing() {
         hb_sized.best_params[0]
     );
 }
+
+#[test]
+fn ekv_deep_accumulation_zero_gamma_pmos_adjoint_and_level55_multiplier() {
+    use electra_circuit::optimize::adjoint_dc_sensitivities;
+    use electra_circuit::semiconductor::{ChannelGain, Polarity};
+
+    // 1. gamma == 0.0 at extreme deep accumulation (V_GS = -1e8 V @ 4.2 K) must remain finite
+    //    without catastrophic cancellation or 0/0 NaNs!
+    let spec_g0 = EkvSpec {
+        polarity: Polarity::N,
+        body_gamma_sqrt_v: 0.0,
+        oxide_capacitance: Capacitance::from_base(50e-15),
+        overlap_capacitance: Capacitance::from_base(5e-15),
+        ..Default::default()
+    };
+    let mos_g0 = EkvMosfet::new(&spec_g0, ThermodynamicTemperature::from_base(4.2)).unwrap();
+    let pt = mos_g0.at(
+        ElectricPotential::from_base(-1e8),
+        ElectricPotential::from_base(1.0),
+        ElectricPotential::from_base(0.0),
+    );
+    assert!(pt.drain_current.into_base().is_finite());
+    assert!(pt.transconductance.into_base().is_finite());
+    assert!(pt.bulk_transconductance.into_base().is_finite());
+    assert!((pt.pinch_off.into_base() + 0.7).abs() < 1e-12);
+
+    // 2. Active PMOS EkvMosfet DC adjoint sensitivity dV_d / d(beta) vs central finite difference!
+    let beta_p = 8e-4;
+    let eval_pmos_vd = |beta: f64| -> f64 {
+        let spec = EkvSpec {
+            polarity: Polarity::P,
+            gain: ChannelGain::from_base(beta),
+            ..Default::default()
+        };
+        let pmos = EkvMosfet::new(&spec, ThermodynamicTemperature::from_base(300.15)).unwrap();
+        let mut ckt = NonlinearCircuit::new(
+            parse("VDD vdd 0 1.8\nVG g 0 0.8\nRL d 0 2k\nRS vdd s 300\n").unwrap(),
+        );
+        ckt.ekv_mosfet("MP1", ["d", "g", "s", "vdd"], &pmos)
+            .unwrap();
+        ckt.operating_point(NewtonOptions::default())
+            .unwrap()
+            .voltage("d")
+            .unwrap()
+            .into_base()
+    };
+    let spec_p0 = EkvSpec {
+        polarity: Polarity::P,
+        gain: ChannelGain::from_base(beta_p),
+        ..Default::default()
+    };
+    let pmos0 = EkvMosfet::new(&spec_p0, ThermodynamicTemperature::from_base(300.15)).unwrap();
+    let mut ckt_p = NonlinearCircuit::new(
+        parse("VDD vdd 0 1.8\nVG g 0 0.8\nRL d 0 2k\nRS vdd s 300\n").unwrap(),
+    );
+    ckt_p
+        .ekv_mosfet("MP1", ["d", "g", "s", "vdd"], &pmos0)
+        .unwrap();
+    let ss_p = ckt_p.small_signal(NewtonOptions::default()).unwrap();
+    let sens_p = adjoint_dc_sensitivities(&ss_p, "d", None).unwrap();
+    let adj_p = sens_p
+        .iter()
+        .find(|s| s.part_name.eq_ignore_ascii_case("MP1"))
+        .expect("MP1 PMOS sensitivity missing")
+        .dmag_dvalue;
+    let h_p = 1e-6 * beta_p;
+    let fd_p = (eval_pmos_vd(beta_p + h_p) - eval_pmos_vd(beta_p - h_p)) / (2.0 * h_p);
+    assert!(
+        (adj_p - fd_p).abs() / fd_p.abs() < 1e-6,
+        "PMOS EkvMosfet dV_d/dbeta mismatch: adj={adj_p} fd={fd_p}"
+    );
+
+    // 3. LEVEL=55 parallel multiplier M=4 with LD and RSH/NRD/NRS scales I_D by exactly 4x!
+    let deck_m1 = "\
+.model n55 NMOS (LEVEL=55 VTO=0.45 KP=200u TOX=10n LD=0.05u RSH=50)
+VDD vdd 0 1.5
+VG g 0 1.0
+M1 vdd g 0 0 n55 W=10u L=1u NRD=2 NRS=2 M=1
+.end
+";
+    let deck_m4 = "\
+.model n55 NMOS (LEVEL=55 VTO=0.45 KP=200u TOX=10n LD=0.05u RSH=50)
+VDD vdd 0 1.5
+VG g 0 1.0
+M1 vdd g 0 0 n55 W=10u L=1u NRD=2 NRS=2 M=4
+.end
+";
+    let p1 = electra_circuit::parse_nonlinear(deck_m1).unwrap();
+    let p4 = electra_circuit::parse_nonlinear(deck_m4).unwrap();
+    let i1 = p1
+        .operating_point(NewtonOptions::default())
+        .unwrap()
+        .amperes[0]
+        .1
+        .into_base()
+        .abs();
+    let i4 = p4
+        .operating_point(NewtonOptions::default())
+        .unwrap()
+        .amperes[0]
+        .1
+        .into_base()
+        .abs();
+    assert!((i4 / i1 - 4.0).abs() < 1e-6, "M=4 ratio={}", i4 / i1);
+}

@@ -904,33 +904,25 @@ fn solve_square_clamped_galerkin_lambda4(tau: f64) -> Result<f64, PmutError> {
     }
 
     // 4. Symmetric cyclic Jacobi eigenvalue solver to extract minimum eigenvalue lambda^4.
-    let scale = h_mat
-        .iter()
-        .flatten()
-        .map(|v| v.abs())
-        .fold(0.0_f64, f64::max)
-        .max(1.0);
-    let tol = 1e-13 * scale;
-    for _sweep in 0..40 {
-        let mut max_off = 0.0_f64;
+    for _sweep in 0..50 {
+        let mut converged = true;
         for p in 0..N {
             for q in (p + 1)..N {
                 let apq = h_mat[p][q];
-                if apq.abs() > max_off {
-                    max_off = apq.abs();
-                }
-                if apq.abs() <= tol {
-                    continue;
-                }
                 let app = h_mat[p][p];
                 let aqq = h_mat[q][q];
+                let pair_tol = 1e-14 * (app.abs() + aqq.abs()).max(1e-12);
+                if apq.abs() <= pair_tol {
+                    continue;
+                }
+                converged = false;
                 let tau_j = (aqq - app) / (2.0 * apq);
                 let t = if tau_j >= 0.0 {
-                    1.0 / (tau_j + (1.0 + tau_j * tau_j).sqrt())
+                    1.0 / (tau_j + tau_j.hypot(1.0))
                 } else {
-                    -1.0 / (-tau_j + (1.0 + tau_j * tau_j).sqrt())
+                    -1.0 / (-tau_j + tau_j.hypot(1.0))
                 };
-                let c = 1.0 / (1.0 + t * t).sqrt();
+                let c = 1.0 / t.hypot(1.0);
                 let s = t * c;
                 let rho = s / (1.0 + c);
 
@@ -953,7 +945,7 @@ fn solve_square_clamped_galerkin_lambda4(tau: f64) -> Result<f64, PmutError> {
                 }
             }
         }
-        if max_off <= tol {
+        if converged {
             break;
         }
     }

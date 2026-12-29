@@ -102,14 +102,15 @@ pub fn check_mask_drc(cell: &GdsCell, rules: &MaskDesignRules) -> Vec<MaskViolat
                 GdsElement::Path {
                     layer: l, width, ..
                 } if *l == layer => {
-                    if (*width as i64) < min_w.0 {
+                    let abs_w = (*width as i64).abs();
+                    if abs_w < min_w.0 {
                         violations.push(MaskViolation {
                             kind: MaskViolationKind::MinWidth,
                             layer,
-                            measured: length_from_nm(*width as f64).into_base(),
+                            measured: length_from_nm(abs_w as f64).into_base(),
                             required: req_m,
                             message: format!(
-                                "path #{idx} on layer {layer} width {width} nm < {} nm",
+                                "path #{idx} on layer {layer} width {abs_w} nm < {} nm",
                                 min_w.0
                             ),
                         });
@@ -220,8 +221,15 @@ pub fn check_mask_drc(cell: &GdsCell, rules: &MaskDesignRules) -> Vec<MaskViolat
             };
             let inner_pts = element_sample_points_with_midpoints(elem);
             let inner_segs = element_edge_segments(elem);
+            let inner_ring = match elem {
+                GdsElement::Boundary { points, .. } => {
+                    let r = strip_closing_vertex(points);
+                    (r.len() >= 3).then_some(r)
+                }
+                _ => None,
+            };
             let inner_hw = match elem {
-                GdsElement::Path { width, .. } => 0.5 * (*width as f64),
+                GdsElement::Path { width, .. } => 0.5 * (*width as f64).abs(),
                 _ => 0.0,
             };
             let mut best_margin = f64::NEG_INFINITY;
@@ -258,6 +266,28 @@ pub fn check_mask_drc(cell: &GdsCell, rules: &MaskDesignRules) -> Vec<MaskViolat
                                     let margin = seg_d - inner_hw;
                                     if margin < worst {
                                         worst = margin;
+                                    }
+                                }
+                            }
+                            // Also check if any concave outer vertex or edge midpoint penetrates
+                            // strictly inside the inner polygon (catches zero-margin enclosure
+                            // violations where an outer notch pokes into the inner region without
+                            // touching any inner vertex or edge midpoint!).
+                            if let Some(in_ring) = inner_ring {
+                                for e in 0..n_out {
+                                    let oa = (ring[e].0 as f64, ring[e].1 as f64);
+                                    let ob_f = (
+                                        ring[(e + 1) % n_out].0 as f64,
+                                        ring[(e + 1) % n_out].1 as f64,
+                                    );
+                                    let omid = (0.5 * (oa.0 + ob_f.0), 0.5 * (oa.1 + ob_f.1));
+                                    for pt in [oa, omid] {
+                                        if point_in_polygon(pt, in_ring) {
+                                            let pen = dist_point_polygon_boundary_nm(pt, in_ring);
+                                            if pen > 0.5 && -pen < worst {
+                                                worst = -pen;
+                                            }
+                                        }
                                     }
                                 }
                             }
@@ -314,8 +344,20 @@ pub fn check_mask_drc(cell: &GdsCell, rules: &MaskDesignRules) -> Vec<MaskViolat
             };
             let bw_x = (mb[2] - mb[0]).max(0) as f64;
             let bw_y = (mb[3] - mb[1]).max(0) as f64;
-            let nx = ((bw_x / step_target).ceil() as usize).clamp(16, 128);
-            let ny = ((bw_y / step_target).ceil() as usize).clamp(16, 128);
+            // Adaptive aspect-ratio-aware grid: aim for `0.25 * max_undercut` spacing per axis
+            // with minimum 16 divisions and total budget <= 16,384 cells so even 100:1 thin beams
+            // resolve every narrow under-etched gap without excessive work.
+            let nx_want = ((bw_x / step_target).ceil() as usize).clamp(16, 1024);
+            let ny_want = ((bw_y / step_target).ceil() as usize).clamp(16, 1024);
+            let (nx, ny) = if nx_want * ny_want <= 16_384 {
+                (nx_want, ny_want)
+            } else {
+                let scale = (16_384.0 / (nx_want as f64 * ny_want as f64)).sqrt();
+                (
+                    ((nx_want as f64 * scale).floor() as usize).clamp(16, 1024),
+                    ((ny_want as f64 * scale).floor() as usize).clamp(16, 1024),
+                )
+            };
             let mut sample_pts: Vec<(f64, f64)> = Vec::with_capacity((nx + 1) * (ny + 1));
             if let Some(ring) = mem_ring {
                 let rn = ring.len();
@@ -687,7 +729,7 @@ fn element_bbox(elem: &GdsElement, target_layer: i16) -> Option<[i64; 4]> {
             width,
             points,
             ..
-        } if *layer == target_layer => (points.as_slice(), (*width as i64) / 2),
+        } if *layer == target_layer => (points.as_slice(), (*width as i64).abs() / 2),
         _ => return None,
     };
     if pts.is_empty() {
@@ -733,7 +775,7 @@ fn element_segments_and_halfwidth(
                 .iter()
                 .map(|&(x, y)| Point::new(Nm(x as i64), Nm(y as i64)))
                 .collect();
-            Some((v, 0.5 * (*width as f64)))
+            Some((v, 0.5 * (*width as f64).abs()))
         }
         _ => None,
     }

@@ -92,7 +92,16 @@ pub fn review_mask(cell: &GdsCell, rules: &MaskDesignRules) -> Report {
                         measured_len.into_base() * 1e9
                     )
                 } else {
-                    "measured geometry: infinite (no releasing etch holes found)".into()
+                    match v.kind {
+                        MaskViolationKind::MinEnclosure => {
+                            "measured geometry: none (no enclosing outer-layer feature found)"
+                                .into()
+                        }
+                        MaskViolationKind::EtchUndercutExceeded => {
+                            "measured geometry: infinite (no releasing etch holes found)".into()
+                        }
+                        _ => "measured geometry: unbounded".into(),
+                    }
                 };
                 evidence.push(Evidence {
                     what: measured_desc,

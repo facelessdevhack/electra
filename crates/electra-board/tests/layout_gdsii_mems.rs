@@ -835,3 +835,162 @@ fn independent_strict_calma_gdsii_v6_binary_grammar_verifier_and_validation() {
     short_bnd.extend_from_slice(&[0x00, 0x04, 0x04, 0x00]); // ENDLIB
     assert!(GdsLibrary::from_bytes(&short_bnd).is_err());
 }
+
+#[test]
+fn cpw_partial_tail_shallow_bump_bounds_high_aspect_etch_concave_zero_enclosure_and_gds_strict() {
+    use electra_board::route::meander::{MeanderError, MeanderSide, synthesize_meander_sided};
+
+    // 1. CPW resonator partial-turn tail (avail_edge < rem < len90) hits target length to < 100 nm
+    //    and stays strictly inside [origin.x, origin.x + box_width] for both Circular and Euler!
+    let origin = Point::new(Nm(0), Nm(0));
+    let box_w = Nm(1_000_000);
+    let r = Nm(100_000);
+    for (style, target_um, coup_um) in [
+        (BendStyle::Circular, 534.159, 100.0),
+        (BendStyle::Euler, 1168.318, 260.0),
+    ] {
+        let cpw = synthesize_cpw_resonator(
+            origin,
+            Length::from_base(target_um * 1e-6),
+            Length::from_base(coup_um * 1e-6),
+            box_w,
+            r,
+            style,
+            Nm(100),
+        )
+        .unwrap();
+        assert!(
+            cpw.length_error.into_base().abs() < 1e-6,
+            "CPW {style:?} partial-turn overshoot: {} m",
+            cpw.length_error.into_base()
+        );
+        for p in &cpw.points {
+            assert!(
+                p.x.0 >= 0 && p.x.0 <= box_w.0,
+                "CPW {style:?} vertex {p:?} outside [0, {}]",
+                box_w.0
+            );
+        }
+    }
+
+    // 2. Excessively long CPW exceeding 256 folds must return Err(CannotFitLength), not truncate!
+    let too_long = synthesize_cpw_resonator(
+        origin,
+        Length::from_base(500e-3), // 500 mm in a 1 mm box -> > 400 folds
+        Length::from_base(200e-6),
+        box_w,
+        r,
+        BendStyle::Circular,
+        Nm(100),
+    );
+    assert_eq!(too_long.unwrap_err(), MeanderError::CannotFitLength);
+
+    // 3. Shallow bump exceeding usable_span must return Err(CannotFitLength), never overflow!
+    let short_meander = synthesize_meander_sided(
+        MeanderSpec {
+            start: Point::new(Nm(0), Nm(0)),
+            end: Point::new(Nm(200_000), Nm(0)),
+            target_length: Length::from_base(350e-6),
+            bend_radius: Nm(100_000),
+            max_amplitude: Nm(300_000),
+            lead_margin: Nm(0),
+            bend_style: BendStyle::Circular,
+            chord_error: Nm(100),
+        },
+        MeanderSide::Left,
+    );
+    assert_eq!(short_meander.unwrap_err(), MeanderError::CannotFitLength);
+
+    // 4. Ultra-high-aspect-ratio (500:1) MEMS beam (1000 um x 2 um) with max_undercut = 5 um
+    //    and a single 12 um gap between etch holes -> adaptive aspect-aware grid MUST catch it!
+    let mut ultra_beam = GdsCell::new("BEAM_500_1");
+    ultra_beam.add_rect(10, 0, 0, 0, 1_000_000, 2_000);
+    let mut hx = 0_i32;
+    while hx <= 1_000_000 {
+        ultra_beam.add_rect(12, 0, hx - 500, 500, hx + 500, 1_500);
+        hx += if hx == 496_000 { 12_000 } else { 8_000 };
+    }
+    let v_ultra = check_mask_drc(
+        &ultra_beam,
+        &MaskDesignRules {
+            etch_release: Some(EtchReleaseRule {
+                membrane_layer: 10,
+                etch_hole_layer: 12,
+                max_undercut: Nm(5_000),
+            }),
+            ..Default::default()
+        },
+    );
+    assert!(
+        v_ultra
+            .iter()
+            .any(|v| v.kind == MaskViolationKind::EtchUndercutExceeded),
+        "500:1 beam tight gap missed: {v_ultra:?}"
+    );
+
+    // 5. Concave outer spike penetrating inner polygon with min_enclosure = 0 MUST report negative margin!
+    let mut spike_cell = GdsCell::new("SPIKE");
+    spike_cell.elements.push(GdsElement::Boundary {
+        layer: 10,
+        datatype: 0,
+        points: vec![
+            (0, 0),
+            (40_000, 0),
+            (40_000, 20_000),
+            (12_000, 20_000),
+            (11_000, 8_000),
+            (10_000, 20_000),
+            (0, 20_000),
+            (0, 0),
+        ],
+    });
+    spike_cell.add_rect(11, 0, 2_000, 2_000, 38_000, 12_000);
+    let v_spike = check_mask_drc(
+        &spike_cell,
+        &MaskDesignRules {
+            enclosures: vec![EnclosureRule {
+                outer_layer: 10,
+                inner_layer: 11,
+                min_enclosure: Nm(0),
+            }],
+            ..Default::default()
+        },
+    );
+    assert!(
+        v_spike
+            .iter()
+            .any(|v| v.kind == MaskViolationKind::MinEnclosure && v.measured < -3.5e-6),
+        "concave spike with min_enclosure=0 missed: {v_spike:?}"
+    );
+
+    // 6. Strict GDSII decoder rejects SREF with 2 XY points, truncated MAG (4 bytes), and 0 UNITS!
+    let mut bad_sref = Vec::new();
+    bad_sref.extend_from_slice(&[0x00, 0x06, 0x00, 0x02, 0x02, 0x58]); // HEADER 600
+    bad_sref.extend_from_slice(&[0x00, 0x04, 0x05, 0x02]); // BGNSTR
+    bad_sref.extend_from_slice(&[0x00, 0x04, 0x0A, 0x00]); // SREF
+    bad_sref.extend_from_slice(&[0x00, 0x06, 0x12, 0x06, b'A', 0]); // SNAME
+    bad_sref.extend_from_slice(&[0x00, 0x14, 0x10, 0x03]); // XY (2 pts -> invalid for SREF!)
+    bad_sref.extend_from_slice(&[0u8; 16]);
+    bad_sref.extend_from_slice(&[0x00, 0x04, 0x11, 0x00]); // ENDEL
+    bad_sref.extend_from_slice(&[0x00, 0x04, 0x07, 0x00]); // ENDSTR
+    bad_sref.extend_from_slice(&[0x00, 0x04, 0x04, 0x00]); // ENDLIB
+    assert!(GdsLibrary::from_bytes(&bad_sref).is_err());
+
+    let mut bad_mag = Vec::new();
+    bad_mag.extend_from_slice(&[0x00, 0x06, 0x00, 0x02, 0x02, 0x58]);
+    bad_mag.extend_from_slice(&[0x00, 0x04, 0x05, 0x02]);
+    bad_mag.extend_from_slice(&[0x00, 0x04, 0x0A, 0x00]); // SREF
+    bad_mag.extend_from_slice(&[0x00, 0x08, 0x1B, 0x05, 0, 0, 0, 0]); // MAG with 4 bytes (must be 8!)
+    bad_mag.extend_from_slice(&[0x00, 0x0C, 0x10, 0x03, 0, 0, 0, 0, 0, 0, 0, 0]);
+    bad_mag.extend_from_slice(&[0x00, 0x04, 0x11, 0x00]);
+    bad_mag.extend_from_slice(&[0x00, 0x04, 0x07, 0x00]);
+    bad_mag.extend_from_slice(&[0x00, 0x04, 0x04, 0x00]);
+    assert!(GdsLibrary::from_bytes(&bad_mag).is_err());
+
+    let mut bad_units = Vec::new();
+    bad_units.extend_from_slice(&[0x00, 0x06, 0x00, 0x02, 0x02, 0x58]);
+    bad_units.extend_from_slice(&[0x00, 0x14, 0x03, 0x05]); // UNITS = (0.0, 0.0)
+    bad_units.extend_from_slice(&[0u8; 16]);
+    bad_units.extend_from_slice(&[0x00, 0x04, 0x04, 0x00]);
+    assert!(GdsLibrary::from_bytes(&bad_units).is_err());
+}

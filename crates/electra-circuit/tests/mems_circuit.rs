@@ -322,9 +322,9 @@ fn nonlinear_cmut_collapse_mode_dc_landing_and_transient_pull_in_snapback_hyster
     let v_pi_v = v_pi.into_base();
     let g0 = cmut.spec().cavity_gap.into_base();
 
-    // 1. Biasing strictly above V_pi (1.25 * V_pi and 1.6 * V_pi) lands smoothly on the insulator
-    //    contact stop (w ≈ g_0) without any 1/(1-u) singularity!
-    for mult in [1.25, 1.6] {
+    // 1. Biasing strictly above V_pi (1.25 * V_pi, 1.6 * V_pi, and 3.0 * V_pi overdrive) lands
+    //    smoothly on the insulator contact stop (w ≈ g_0) without any 1/(1-u) singularity!
+    for mult in [1.25, 1.6, 3.0] {
         let v_hi = mult * v_pi_v;
         let deck = format!("Vbias src 0 {v_hi:.12}\nRsrc src port 100\n");
         let mut ckt = NonlinearCircuit::new(parse(&deck).unwrap());

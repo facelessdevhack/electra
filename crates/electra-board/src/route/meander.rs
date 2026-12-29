@@ -181,15 +181,33 @@ pub fn synthesize_meander_sided(
             MeanderSide::Alternating | MeanderSide::Left => 1.0,
             MeanderSide::Right => -1.0,
         };
+        // First find the maximum feasible turn angle theta_max in (0, pi/2] that fits strictly
+        // inside both `usable_span` and `max_amp`.
+        let mut tmax_lo = 0.0_f64;
+        let mut tmax_hi = FRAC_PI_2;
+        for _ in 0..50 {
+            let mid = 0.5 * (tmax_lo + tmax_hi);
+            let (w_b, y_b, _) = shallow_bump_metrics(spec.bend_radius, spec.bend_style, mid);
+            if w_b <= usable_span && y_b <= max_amp {
+                tmax_lo = mid;
+            } else {
+                tmax_hi = mid;
+            }
+        }
+        let theta_max = tmax_lo;
+        if theta_max <= 1e-4 {
+            return Err(MeanderError::CannotFitLength);
+        }
+        let (_, _, dl_max) = shallow_bump_metrics(spec.bend_radius, spec.bend_style, theta_max);
+        if dl_max + 5.0 < extra_needed {
+            return Err(MeanderError::CannotFitLength);
+        }
+
         let mut lo = 1e-4_f64;
-        let mut hi = FRAC_PI_2;
+        let mut hi = theta_max;
         for _ in 0..50 {
             let mid = 0.5 * (lo + hi);
-            let (w_b, _, dl_b) = shallow_bump_metrics(spec.bend_radius, spec.bend_style, mid);
-            if w_b > usable_span {
-                hi = mid;
-                continue;
-            }
+            let (_, _, dl_b) = shallow_bump_metrics(spec.bend_radius, spec.bend_style, mid);
             if dl_b < extra_needed {
                 lo = mid;
             } else {
@@ -224,7 +242,7 @@ pub fn synthesize_meander_sided(
             let dl_p = shallow_bump_metrics(
                 spec.bend_radius,
                 spec.bend_style,
-                (theta + d_th).min(FRAC_PI_2),
+                (theta + d_th).min(theta_max),
             )
             .2;
             let dl_m =
@@ -233,7 +251,7 @@ pub fn synthesize_meander_sided(
             if deriv.abs() < 1e-6 {
                 break;
             }
-            theta = (theta + err / deriv).clamp(1e-4, FRAC_PI_2);
+            theta = (theta + err / deriv).clamp(1e-4, theta_max);
             pts = build_bump(theta);
         }
         let achieved = polyline_length_nm(&pts);
@@ -644,8 +662,8 @@ pub fn synthesize_cpw_resonator(
         return Err(MeanderError::InvalidGeometry);
     }
 
-    let (_, _, _, _, len180) = turn_metrics(bend_radius, bend_style);
-    let turn_ext_x = match bend_style {
+    let (dx90, _, len90, _, len180) = turn_metrics(bend_radius, bend_style);
+    let turn_ext_180 = match bend_style {
         BendStyle::Circular => bend_radius.0 as f64,
         BendStyle::Euler => {
             let b = EulerBend::new(
@@ -658,6 +676,7 @@ pub fn synthesize_cpw_resonator(
             (b.point_at(0.5).x.0 as f64).abs()
         }
     };
+    let turn_ext_x = turn_ext_180.max(dx90);
     let x_min = origin.x.0 as f64;
     let x_max = x_min + bw;
     let x_left_turn = x_min + turn_ext_x;
@@ -747,14 +766,26 @@ pub fn synthesize_cpw_resonator(
         }
 
         if rem < len180 {
-            // Cannot fit another 180-deg fold without overshooting target length, yet straight run
-            // would exit the box: terminate with a 90-deg turn downward into -y + vertical tail.
-            let turn90 = if dir > 0.0 { -FRAC_PI_2 } else { FRAC_PI_2 };
+            // Cannot fit another 180-deg fold without overshooting target length, yet a straight
+            // run would exit the box: terminate with a downward tangent turn (full 90-deg +
+            // vertical tail when `rem >= len90`, or exact partial arc `theta < pi/2` when
+            // `rem < len90` so we neither overshoot `target_length` nor exit `[x_min, x_max]`).
+            let turn_sign = if dir > 0.0 { -1.0 } else { 1.0 };
+            let turn_angle = if rem >= len90 {
+                turn_sign * FRAC_PI_2
+            } else {
+                let r_nm = bend_radius.0 as f64;
+                let theta = match bend_style {
+                    BendStyle::Circular => (rem / r_nm).clamp(1e-5, FRAC_PI_2),
+                    BendStyle::Euler => (rem / (2.0 * r_nm)).clamp(1e-5, FRAC_PI_2),
+                };
+                turn_sign * theta
+            };
             let sampled = match bend_style {
                 BendStyle::Circular => CircularArc::tangent_turn(
                     cur,
                     Angle::from_base(heading),
-                    Angle::from_base(turn90),
+                    Angle::from_base(turn_angle),
                     bend_radius,
                 )
                 .unwrap()
@@ -762,7 +793,7 @@ pub fn synthesize_cpw_resonator(
                 BendStyle::Euler => EulerBend::new(
                     cur,
                     Angle::from_base(heading),
-                    Angle::from_base(turn90),
+                    Angle::from_base(turn_angle),
                     bend_radius,
                 )
                 .unwrap()
@@ -774,7 +805,10 @@ pub fn synthesize_cpw_resonator(
             }
             let rem_tail = target_nm - polyline_length_nm(&pts);
             if rem_tail > 1.0 {
-                cur = Point::new(cur.x, Nm(cur.y.0 - rem_tail.round() as i64));
+                let exit_heading = heading + turn_angle;
+                let nx = (cur.x.0 as f64 + rem_tail * exit_heading.cos()).clamp(x_min, x_max);
+                let ny = cur.y.0 as f64 + rem_tail * exit_heading.sin();
+                cur = Point::new(Nm(nx.round() as i64), Nm(ny.round() as i64));
                 pts.push(cur);
             }
             break;
@@ -796,6 +830,9 @@ pub fn synthesize_cpw_resonator(
     }
 
     let achieved = polyline_length_nm(&pts);
+    if (target_nm - achieved) > 100.0 {
+        return Err(MeanderError::CannotFitLength);
+    }
     Ok(SynthesizedMeander {
         points: pts,
         lobes: folds,

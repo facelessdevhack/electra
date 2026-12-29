@@ -312,3 +312,123 @@ fn hanger_resonator_uncalibrated_vna_fit_recovers_delay_gain_phase_and_asymmetri
         fit.rms_residual
     );
 }
+
+#[test]
+fn hanger_resonator_uncalibrated_vna_fit_handles_high_q_cryo_attenuation_narrow_span_and_noise() {
+    use aequitas::systems::si::quantities::Time;
+    use electra_ac::quantum::fit_hanger_s21_with_background;
+
+    // 1. High-Q superconducting resonators with -60 dB and -80 dB cryogenic feedline attenuation:
+    for &(qi, qc, gain_db) in &[
+        (2_000_000.0, 1_000_000.0, -60.0_f64),
+        (10_000_000.0, 5_000_000.0, -80.0_f64),
+    ] {
+        let gain = 10.0_f64.powf(gain_db / 20.0);
+        let fr_true = 6.0e9;
+        let res = HangerResonator {
+            resonant_frequency: Frequency::from_base(fr_true),
+            internal_q: qi,
+            coupling_q_mag: qc,
+            mismatch_phase_rad: 0.15,
+            feedline_gain: gain,
+            feedline_phase_rad: -0.9,
+            electrical_delay: Time::from_base(60e-9),
+        };
+        let bw = res.linewidth().into_base();
+        let samples: Vec<(Frequency, Complex64)> = (-40..=40)
+            .map(|k| {
+                let f = Frequency::from_base(fr_true + (k as f64 / 40.0) * 5.0 * bw);
+                (f, res.s21(f))
+            })
+            .collect();
+        let fit = fit_hanger_s21_with_background(&samples)
+            .expect("high-Q cryo-attenuated VNA fit must succeed");
+        assert!(
+            (fit.internal_q - qi).abs() / qi < 1e-6,
+            "Q_i mismatch at {gain_db} dB: fit={} true={qi}",
+            fit.internal_q
+        );
+        assert!(
+            (fit.coupling_q_mag - qc).abs() / qc < 1e-6,
+            "|Q_c| mismatch at {gain_db} dB: fit={} true={qc}",
+            fit.coupling_q_mag
+        );
+    }
+
+    // 2. Narrow span (+/- 1.5 linewidths) with nonzero delay and overcoupled resonator:
+    {
+        let fr_true = 6.25e9;
+        let qi_true = 180_000.0;
+        let qc_true = 35_000.0;
+        let tau_true = 47.3e-9;
+        let res = HangerResonator {
+            resonant_frequency: Frequency::from_base(fr_true),
+            internal_q: qi_true,
+            coupling_q_mag: qc_true,
+            mismatch_phase_rad: -0.25,
+            feedline_gain: 0.42,
+            feedline_phase_rad: 1.15,
+            electrical_delay: Time::from_base(tau_true),
+        };
+        let bw = res.linewidth().into_base();
+        let samples: Vec<(Frequency, Complex64)> = (-30..=30)
+            .map(|k| {
+                let f = Frequency::from_base(fr_true + (k as f64 / 30.0) * 1.5 * bw);
+                (f, res.s21(f))
+            })
+            .collect();
+        let fit = fit_hanger_s21_with_background(&samples).expect("narrow span fit failed");
+        assert!(
+            (fit.internal_q - qi_true).abs() / qi_true < 1e-6,
+            "narrow span Q_i mismatch: fit={} true={qi_true}",
+            fit.internal_q
+        );
+    }
+
+    // 3. Noisy VNA sweeps (SNR = 20 dB) across undercoupled, critical, and overcoupled regimes
+    //    plus negative cable delay and background phase near the +/- pi branch cut:
+    let mut seed: u64 = 0x1234_5678_9abc_def0;
+    let mut next_u = || -> f64 {
+        seed = seed
+            .wrapping_mul(6364136223846793005)
+            .wrapping_add(1442695040888963407);
+        ((seed >> 11) as f64 + 0.5) / ((1u64 << 53) as f64)
+    };
+    let mut next_gauss = || -> (f64, f64) {
+        let u1 = next_u().max(1e-12);
+        let u2 = next_u();
+        let r = (-2.0 * u1.ln()).sqrt();
+        (r * (TAU * u2).cos(), r * (TAU * u2).sin())
+    };
+    for &(label, qi_true, qc_true, tau_true, snr_db) in &[
+        ("undercoupled_20dB", 50_000.0, 150_000.0, 35.0e-9, 20.0_f64),
+        ("critical_20dB", 80_000.0, 80_000.0, -18.5e-9, 20.0_f64),
+        ("overcoupled_20dB", 200_000.0, 40_000.0, 35.0e-9, 20.0_f64),
+    ] {
+        let fr_true = 5.5e9;
+        let gain_true = 0.25;
+        let res = HangerResonator {
+            resonant_frequency: Frequency::from_base(fr_true),
+            internal_q: qi_true,
+            coupling_q_mag: qc_true,
+            mismatch_phase_rad: 0.2,
+            feedline_gain: gain_true,
+            feedline_phase_rad: 2.9,
+            electrical_delay: Time::from_base(tau_true),
+        };
+        let bw = res.linewidth().into_base();
+        let sigma = gain_true * 10.0_f64.powf(-snr_db / 20.0) / std::f64::consts::SQRT_2;
+        let samples: Vec<(Frequency, Complex64)> = (-100..=100)
+            .map(|k| {
+                let f = Frequency::from_base(fr_true + (k as f64 / 100.0) * 5.0 * bw);
+                let (nr, ni) = next_gauss();
+                (f, res.s21(f) + Complex64::new(sigma * nr, sigma * ni))
+            })
+            .collect();
+        let fit = fit_hanger_s21_with_background(&samples).expect("noisy VNA fit failed");
+        let qi_err = (fit.internal_q - qi_true).abs() / qi_true;
+        let qc_err = (fit.coupling_q_mag - qc_true).abs() / qc_true;
+        assert!(qi_err < 0.12, "{label}: Q_i err {qi_err}");
+        assert!(qc_err < 0.12, "{label}: Q_c err {qc_err}");
+    }
+}

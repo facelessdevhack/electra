@@ -428,6 +428,12 @@ impl GdsLibrary {
                     }
                     dbu_user = decode_ibm_real8(payload[0..8].try_into().unwrap());
                     dbu_m = decode_ibm_real8(payload[8..16].try_into().unwrap());
+                    if !(dbu_user.is_finite() && dbu_user > 0.0 && dbu_m.is_finite() && dbu_m > 0.0)
+                    {
+                        return Err(GdsError::InvalidFormat(
+                            "UNITS values must be positive and finite".into(),
+                        ));
+                    }
                 }
                 REC_BGNSTR => {
                     if cur_cell.is_some() {
@@ -508,16 +514,28 @@ fn read_element(kind: u16, bytes: &[u8], cursor: &mut usize) -> Result<GdsElemen
     loop {
         let (code, payload) = read_record(bytes, cursor)?;
         match code {
-            REC_LAYER if payload.len() == 2 => {
+            REC_LAYER => {
+                if payload.len() != 2 {
+                    return Err(GdsError::InvalidFormat("LAYER must be 2 bytes".into()));
+                }
                 layer = i16::from_be_bytes([payload[0], payload[1]]);
             }
-            REC_DATATYPE if payload.len() == 2 => {
+            REC_DATATYPE => {
+                if payload.len() != 2 {
+                    return Err(GdsError::InvalidFormat("DATATYPE must be 2 bytes".into()));
+                }
                 datatype = i16::from_be_bytes([payload[0], payload[1]]);
             }
-            REC_WIDTH if payload.len() == 4 => {
+            REC_WIDTH => {
+                if payload.len() != 4 {
+                    return Err(GdsError::InvalidFormat("WIDTH must be 4 bytes".into()));
+                }
                 width = i32::from_be_bytes([payload[0], payload[1], payload[2], payload[3]]);
             }
-            REC_PATHTYPE if payload.len() == 2 => {
+            REC_PATHTYPE => {
+                if payload.len() != 2 {
+                    return Err(GdsError::InvalidFormat("PATHTYPE must be 2 bytes".into()));
+                }
                 path_type = match i16::from_be_bytes([payload[0], payload[1]]) {
                     1 => GdsPathType::Round,
                     2 => GdsPathType::HalfWidthExtend,
@@ -527,20 +545,32 @@ fn read_element(kind: u16, bytes: &[u8], cursor: &mut usize) -> Result<GdsElemen
             REC_SNAME => {
                 sname = read_ascii(payload);
             }
-            REC_COLROW if payload.len() == 4 => {
+            REC_COLROW => {
+                if payload.len() != 4 {
+                    return Err(GdsError::InvalidFormat("COLROW must be 4 bytes".into()));
+                }
                 colrow = (
                     i16::from_be_bytes([payload[0], payload[1]]),
                     i16::from_be_bytes([payload[2], payload[3]]),
                 );
             }
-            REC_STRANS if payload.len() == 2 => {
+            REC_STRANS => {
+                if payload.len() != 2 {
+                    return Err(GdsError::InvalidFormat("STRANS must be 2 bytes".into()));
+                }
                 let flags = u16::from_be_bytes([payload[0], payload[1]]);
                 transform.reflect_x = (flags & 0x8000) != 0;
             }
-            REC_MAG if payload.len() == 8 => {
+            REC_MAG => {
+                if payload.len() != 8 {
+                    return Err(GdsError::InvalidFormat("MAG must be 8 bytes".into()));
+                }
                 transform.magnification = decode_ibm_real8(payload.try_into().unwrap());
             }
-            REC_ANGLE if payload.len() == 8 => {
+            REC_ANGLE => {
+                if payload.len() != 8 {
+                    return Err(GdsError::InvalidFormat("ANGLE must be 8 bytes".into()));
+                }
                 transform.angle_deg = decode_ibm_real8(payload.try_into().unwrap());
             }
             REC_XY => {
@@ -595,12 +625,14 @@ fn read_element(kind: u16, bytes: &[u8], cursor: &mut usize) -> Result<GdsElemen
         }
         REC_SREF => {
             validate_transform(transform)?;
-            let origin = *points
-                .first()
-                .ok_or_else(|| GdsError::InvalidFormat("SREF missing XY origin".into()))?;
+            if points.len() != 1 {
+                return Err(GdsError::InvalidFormat(
+                    "SREF requires exactly 1 XY origin point".into(),
+                ));
+            }
             Ok(GdsElement::CellRef {
                 cell_name: sname,
-                origin,
+                origin: points[0],
                 transform,
             })
         }

@@ -293,32 +293,30 @@ impl EkvMosfet {
         let vd = s * (vds - vbs);
 
         // Smooth effective gate overdrive V_G' = V_G - V_{T0} + phi + gamma * sqrt(phi)
-        // Standard EKV 2.6 pinch-off equation:
-        // Let a = sqrt(phi) + gamma / 2, u = V_G - V_{T0} + phi + gamma * sqrt(phi) = V_G - V_{T0} + a^2 - gamma^2 / 4.
-        // Smooth clamp u_eff = 0.5 * (u + sqrt(u^2 + eps^2)) with eps = 4 U_T keeps V_P C^infinity everywhere!
+        // Standard EKV 2.6 pinch-off equation with cancellation-free smooth positive clamp:
         let root_phi = self.phi.sqrt();
         let eps_g = 4.0 * self.u_t;
         let v_shift = vg - self.vt0 + self.phi + self.gamma * root_phi;
-        let sq_g = v_shift.hypot(eps_g);
-        let vg_prime = 0.5 * (v_shift + sq_g);
-        let dvgp_dvg = 0.5 * (1.0 + v_shift / sq_g);
+        let (vg_prime, dvgp_dvg) = smooth_pos(v_shift, eps_g);
 
         // V_P = V_G' - phi - gamma * (sqrt(V_G' + (gamma/2)^2) - gamma/2)
-        let g2 = 0.5 * self.gamma;
-        let rad_p = (vg_prime + g2 * g2).sqrt();
-        let vp = vg_prime - self.phi - self.gamma * (rad_p - g2);
-        let dvp_dvgp = 1.0 - self.gamma / (2.0 * rad_p);
-        let dvp_dvg = dvp_dvgp * dvgp_dvg;
+        let (vp, dvp_dvg, n, dn_dvg) = if self.gamma == 0.0 {
+            (vg_prime - self.phi, dvgp_dvg, 1.0, 0.0)
+        } else {
+            let g2 = 0.5 * self.gamma;
+            let rad_p = (vg_prime + g2 * g2).sqrt();
+            let vp = vg_prime - self.phi - self.gamma * (rad_p - g2);
+            let dvp_dvgp = 1.0 - self.gamma / (2.0 * rad_p);
+            let dvp_dvg = dvp_dvgp * dvgp_dvg;
 
-        // Smooth slope factor n(V_P) = 1 + gamma / (2 sqrt(V_P_pos + phi + 4 U_T))
-        // where V_P_pos = 0.5 * (V_P + sqrt(V_P^2 + eps_g^2)).
-        let sq_p = vp.hypot(eps_g);
-        let vp_pos = 0.5 * (vp + sq_p);
-        let dvpp_dvp = 0.5 * (1.0 + vp / sq_p);
-        let rad_n = (vp_pos + self.phi + 4.0 * self.u_t).sqrt();
-        let n = 1.0 + self.gamma / (2.0 * rad_n);
-        let dn_dvp = -(self.gamma / (4.0 * rad_n * rad_n * rad_n)) * dvpp_dvp;
-        let dn_dvg = dn_dvp * dvp_dvg;
+            // Smooth slope factor n(V_P) = 1 + gamma / (2 sqrt(V_P_pos + phi + 4 U_T))
+            let (vp_pos, dvpp_dvp) = smooth_pos(vp, eps_g);
+            let rad_n = (vp_pos + self.phi + 4.0 * self.u_t).sqrt();
+            let n = 1.0 + self.gamma / (2.0 * rad_n);
+            let dn_dvp = -(self.gamma / (4.0 * rad_n * rad_n * rad_n)) * dvpp_dvp;
+            let dn_dvg = dn_dvp * dvp_dvg;
+            (vp, dvp_dvg, n, dn_dvg)
+        };
 
         // Normalized forward and reverse inversion currents:
         // q(x) = ln(1 + exp(x)), i(x) = q(x)^2, di/dx = 2 q(x) * sigmoid(x).
@@ -398,21 +396,22 @@ impl EkvMosfet {
             let root_phi = self.phi.sqrt();
             let eps_g = 4.0 * self.u_t;
             let v_shift = vg - self.vt0 + self.phi + self.gamma * root_phi;
-            let sq_g = v_shift.hypot(eps_g);
-            let vg_prime = 0.5 * (v_shift + sq_g);
-            let dvgp_dvg = 0.5 * (1.0 + v_shift / sq_g);
+            let (vg_prime, dvgp_dvg) = smooth_pos(v_shift, eps_g);
 
-            let g2 = 0.5 * self.gamma;
-            let rad_p = (vg_prime + g2 * g2).sqrt();
-            let vp = vg_prime - self.phi - self.gamma * (rad_p - g2);
-            let dvp_dvg = (1.0 - self.gamma / (2.0 * rad_p)) * dvgp_dvg;
+            let (vp, dvp_dvg, n, dn_dvg) = if self.gamma == 0.0 {
+                (vg_prime - self.phi, dvgp_dvg, 1.0, 0.0)
+            } else {
+                let g2 = 0.5 * self.gamma;
+                let rad_p = (vg_prime + g2 * g2).sqrt();
+                let vp = vg_prime - self.phi - self.gamma * (rad_p - g2);
+                let dvp_dvg = (1.0 - self.gamma / (2.0 * rad_p)) * dvgp_dvg;
 
-            let sq_p = vp.hypot(eps_g);
-            let vp_pos = 0.5 * (vp + sq_p);
-            let dvpp_dvp = 0.5 * (1.0 + vp / sq_p);
-            let rad_n = (vp_pos + self.phi + 4.0 * self.u_t).sqrt();
-            let n = 1.0 + self.gamma / (2.0 * rad_n);
-            let dn_dvg = -(self.gamma / (4.0 * rad_n * rad_n * rad_n)) * dvpp_dvp * dvp_dvg;
+                let (vp_pos, dvpp_dvp) = smooth_pos(vp, eps_g);
+                let rad_n = (vp_pos + self.phi + 4.0 * self.u_t).sqrt();
+                let n = 1.0 + self.gamma / (2.0 * rad_n);
+                let dn_dvg = -(self.gamma / (4.0 * rad_n * rad_n * rad_n)) * dvpp_dvp * dvp_dvg;
+                (vp, dvp_dvg, n, dn_dvg)
+            };
 
             let inv_2ut = 1.0 / (2.0 * self.u_t);
             let (if_norm, dif_duf) = ekv_interp((vp - vs) * inv_2ut);
@@ -532,6 +531,17 @@ pub(crate) struct EkvRaw {
     pub n: f64,
     pub if_norm: f64,
     pub ir_norm: f64,
+}
+
+/// Cancellation-free smooth positive clamp `0.5 * (x + sqrt(x^2 + eps^2))` and its exact derivative.
+fn smooth_pos(x: f64, eps: f64) -> (f64, f64) {
+    let sq = x.hypot(eps);
+    if x >= 0.0 {
+        (0.5 * (x + sq), 0.5 * (1.0 + x / sq))
+    } else {
+        let val = 0.5 * (eps * eps) / (sq - x);
+        (val, val / sq)
+    }
 }
 
 /// Overflow-safe `i(x) = [ln(1 + exp(x))]^2` and exact derivative `di/dx = 2 ln(1 + exp(x)) / (1 + exp(-x))`.

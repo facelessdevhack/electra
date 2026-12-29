@@ -108,3 +108,27 @@ fn review_mask_returns_empty_report_for_clean_mems_mask() {
     );
     assert_eq!(report.parts, good.elements.len());
 }
+
+#[test]
+fn review_mask_reports_missing_outer_enclosure_without_etch_hole_message() {
+    let mut cell = GdsCell::new("NO_OUTER");
+    cell.add_rect(11, 0, 1_000, 1_000, 5_000, 5_000);
+    let rules = MaskDesignRules {
+        enclosures: vec![EnclosureRule {
+            outer_layer: 10,
+            inner_layer: 11,
+            min_enclosure: Nm(2_000),
+        }],
+        ..Default::default()
+    };
+    let report = review_mask(&cell, &rules);
+    let txt = report.to_text();
+    assert!(
+        txt.contains("no enclosing outer-layer feature found"),
+        "expected missing-outer explanation:\n{txt}"
+    );
+    assert!(
+        !txt.contains("etch holes"),
+        "MinEnclosure must not be mislabeled as etch holes:\n{txt}"
+    );
+}

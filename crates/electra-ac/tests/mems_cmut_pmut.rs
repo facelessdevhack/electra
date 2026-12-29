@@ -513,4 +513,15 @@ fn square_pmut_2d_galerkin_matches_leissa_buckling_intermediate_and_membrane_lim
         (ratio - exact_mem).abs() / exact_mem < 0.025,
         "high-tension membrane limit ratio={ratio} vs 2*pi^2={exact_mem}"
     );
+
+    // 5. Extreme tension and very close to buckling remain finite and well-conditioned:
+    let lam4_tiny = lambda4_of(-52.34);
+    assert!(lam4_tiny > 0.0 && lam4_tiny < 1.0);
+    for &tau_ext in &[1e6, 1e8, 1e10] {
+        let r_ext = lambda4_of(tau_ext) / tau_ext;
+        assert!(
+            (r_ext - exact_mem).abs() / exact_mem < 0.02,
+            "extreme tension tau={tau_ext:.1e} ratio={r_ext} vs {exact_mem}"
+        );
+    }
 }

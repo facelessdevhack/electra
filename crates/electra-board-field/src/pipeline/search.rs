@@ -403,7 +403,7 @@ pub fn cooptimize_pareto_with_audit<D: DomainAudit>(
     let dominates = |a: [f64; 4], b: [f64; 4]| -> bool {
         let mut strict = false;
         for (ai, bi) in a.into_iter().zip(b) {
-            if ai > bi + 1e-12 {
+            if !ai.is_finite() || !bi.is_finite() || ai > bi + 1e-12 {
                 return false;
             }
             if ai + 1e-12 < bi {
