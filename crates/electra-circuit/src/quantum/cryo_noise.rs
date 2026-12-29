@@ -11,7 +11,7 @@
 //!   coaxial passive conductive heat load, RF attenuator dissipation, per-stage cooling margin,
 //!   and readout amplifier chain noise temperature.
 use crate::nonlinear::{
-    InputNoise, NoisePoint, NoiseSpec, NoiseSummary, NonlinearError, SmallSignal,
+    AddedNoise, InputNoise, NoisePoint, NoiseSpec, NoiseSummary, NonlinearError, SmallSignal,
 };
 use crate::semiconductor::ThermodynamicTemperature;
 use crate::{ElectricConductance, ElectricalImpedance, Frequency};
@@ -137,13 +137,15 @@ impl CallenWeltonNoise {
 
     /// Quantum-corrected small-signal noise sweep over a [`SmallSignal`] linear passive/active
     /// network, scaling every thermal noise contribution by the exact Callen–Welton factor
-    /// `T_eff(f, T) / T = (h f / (2 k_B T)) * coth(h f / (2 k_B T))`.
+    /// `T_eff(f, T) / T = (h f / (2 k_B T)) * coth(h f / (2 k_B T))`. Shot and flicker noise and
+    /// the noise of generators stay as they are.
     pub fn quantum_noise_sweep(
         small_signal: &SmallSignal<'_, '_>,
         spec: &NoiseSpec,
+        added: &AddedNoise<'_>,
         frequencies: &[Frequency],
     ) -> Result<NoiseSummary, NonlinearError> {
-        let classical = small_signal.noise_sweep(spec, frequencies)?;
+        let classical = small_signal.noise_sweep_with(spec, added, frequencies)?;
         let t = spec.temperature.into_base();
         let mut points = Vec::with_capacity(classical.points.len());
         for pt in classical.points {

@@ -147,7 +147,8 @@ struct NoiseSource {
     /// Unknowns whose difference in the adjoint solution is the gain to the output.
     a: usize,
     b: usize,
-    white_psd_a2_hz: f64,
+    /// White density, V²/Hz in series with a source and A²/Hz between nodes.
+    white: f64,
     flicker_num: f64,
 }
 
@@ -268,24 +269,23 @@ impl SmallSignal<'_, '_> {
                         label,
                         a: part.positive,
                         b: part.negative,
-                        white_psd_a2_hz: four_kt * g,
+                        white: four_kt * g,
                         flicker_num: 0.,
                     });
                 }
             }
         }
-        let mut add =
-            |at: usize, what: &str, [a, b]: [usize; 2], white_psd_a2_hz: f64, flicker_num: f64| {
-                if (white_psd_a2_hz > 0. || flicker_num > 0.) && a != b {
-                    sources.push(NoiseSource {
-                        label: format!("{}:{what}", name(at)),
-                        a,
-                        b,
-                        white_psd_a2_hz,
-                        flicker_num,
-                    });
-                }
-            };
+        let mut add = |at: usize, what: &str, [a, b]: [usize; 2], white: f64, flicker_num: f64| {
+            if (white > 0. || flicker_num > 0.) && a != b {
+                sources.push(NoiseSource {
+                    label: format!("{}:{what}", name(at)),
+                    a,
+                    b,
+                    white,
+                    flicker_num,
+                });
+            }
+        };
         // 2. Diodes (shot noise 2 q |I_d| + optional 1/f flicker KF * |I_d|^AF / f).
         let places = closed.diodes.iter().map(|d| d.at).chain(power());
         for (d, at) in open.diodes.iter().zip(places) {
@@ -387,22 +387,37 @@ impl SmallSignal<'_, '_> {
                         .ok_or_else(|| {
                             NonlinearError::Source(format!("{source}: no such voltage source"))
                         })?;
-                    (source, self.nodes + branch, 0, density.into_base())
+                    (
+                        source,
+                        self.nodes + branch,
+                        0,
+                        density.squared().into_base(),
+                    )
                 }
                 NoiseGenerator::Current {
                     name,
                     nodes: [a, b],
                     density,
-                } => (name, find_node(a)?, find_node(b)?, density.into_base()),
+                } => (
+                    name,
+                    find_node(a)?,
+                    find_node(b)?,
+                    density.squared().into_base(),
+                ),
             };
-            if !(density.is_finite() && density >= 0.) {
+            // A negative amplitude is a mistake that its square would hide.
+            let amplitude = match generator {
+                NoiseGenerator::Voltage { density, .. } => density.into_base(),
+                NoiseGenerator::Current { density, .. } => density.into_base(),
+            };
+            if !(density.is_finite() && amplitude >= 0.) {
                 return Err(MnaError::InvalidOptions.into());
             }
             sources.push(NoiseSource {
                 label: format!("{label}:added"),
                 a,
                 b,
-                white_psd_a2_hz: density * density,
+                white: density,
                 flicker_num: 0.,
             });
         }
@@ -464,9 +479,9 @@ impl SmallSignal<'_, '_> {
             for ns in &sources {
                 let dz = z[ns.a] - z[ns.b];
                 let psd = if f_hz > 0. {
-                    ns.white_psd_a2_hz + ns.flicker_num / f_hz
+                    ns.white + ns.flicker_num / f_hz
                 } else {
-                    ns.white_psd_a2_hz
+                    ns.white
                 };
                 let out_c = psd * (dz.re * dz.re + dz.im * dz.im);
                 total += out_c;

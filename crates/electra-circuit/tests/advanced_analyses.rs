@@ -880,6 +880,10 @@ fn an_amplifier_adds_the_noise_of_its_data_sheet() {
             source: "VN",
             density: VoltageAmplitudeSpectralDensity::from_base(-en),
         },
+        NoiseGenerator::Voltage {
+            source: "VN",
+            density: VoltageAmplitudeSpectralDensity::from_base(1e200),
+        },
     ] {
         let added = AddedNoise {
             flicker: &[],
