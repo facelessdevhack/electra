@@ -93,3 +93,7 @@ The error is the difference from a run with 1e-8. Both programs take about the s
 - `parse_nonlinear` uses, skips as harmless, or refuses each statement of a deck by name. A model parameter that only stores charge leaves DC analyses available and refuses the others.
 - The command line keeps the linear reader and its `--solver` choice for a deck without devices, `.temp`, `.options`, `.ac`, `.noise`, `.pz`, `.ic` and arithmetic.
 - Transient initial conditions are supported via `.ic V(node)=val` / `I(inductor)=val` and `NonlinearCircuit::transient_with_ic`; programmatic DC operating-point initial guesses are not yet exposed.
+
+## Noise of parts from data sheets
+
+An amplifier that stands in a circuit as a controlled source has no noise of its own there. `SmallSignal::noise_sweep_with` adds what the data sheet states: `NoiseGenerator::Voltage` in series with a voltage source, which may be one of 0 V at the input, and `NoiseGenerator::Current` between two nodes. Both take amplitude densities of `aequitas` in V/√Hz and A/√Hz. The generators are white and independent. Their contributions carry the suffix `:added`.
