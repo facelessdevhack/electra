@@ -464,6 +464,13 @@ fn single_faults_show_what_the_nominal_run_does_not() {
     let faults = guarded.single_faults([ns(0.), ns(1000.)], &[ns(-7.), ns(7.)]);
     // Four edges with two shifts, and four faults for each of the two pulses.
     assert_eq!(faults.len(), 4 * 2 + 2 * 4);
+    // Those after the end of a shorter run are left out, so that it takes the whole list.
+    let short = Campaign {
+        length: ns(1100.),
+        ..guarded
+    };
+    let list = short.single_faults([ns(0.), ns(2000.)], &[ns(3.)]);
+    assert!(short.run(start, list).is_ok());
     let report = guarded.run(start, faults).unwrap();
     for (case, _) in report.beyond(&buck.devices) {
         // A failed transistor shows nothing at its gate, so the interlock does not help, and a

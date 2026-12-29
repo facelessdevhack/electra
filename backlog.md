@@ -11,7 +11,7 @@ Electra Circuit gains `transient::Pattern`, which finds the durations of a switc
 
 Next release of Electra Circuit (0.16.0) and Electra Review:
 
-- Circuit and review: faults of the load and of a gate driver in a campaign (`Fault::Bridged`, `Broken`, `Dropped`), the charge through each part, open findings for kinds of faults that no run contains, and `review_supply_range`, which asks for a campaign at both ends of a supply range. [Switching review guide](docs/switching-review.md) Breaking: `Stress` has a new field and is `#[non_exhaustive]`.
+- Circuit and review: faults of the load and of a gate driver in a campaign (`Fault::Bridged`, `Broken`, `Dropped`), the charge through each part, open findings for kinds of faults that no run contains, and `review_supply_range`, which asks for a campaign at both ends of a supply range. [Switching review guide](docs/switching-review.md) Breaking: `Stress` has a new field and is `#[non_exhaustive]`; `Campaign::run` refuses a stuck or shorted switch that starts after the end of the run, and a stuck switch of another netlist.
 
 Electra Circuit 0.15.0, AC 0.12.4, Network 0.12.1, Board 0.10.0, Board Field 0.13.0 and Schematic 0.9.22 add detail to the models and release the reviews of all crates.
 

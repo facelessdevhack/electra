@@ -329,7 +329,8 @@ impl Campaign<'_> {
     pub fn single_faults(&self, span: [Time; 2], shifts: &[Time]) -> Vec<Fault> {
         let mut faults = Vec::new();
         for (edge, e) in self.gates.edges().iter().enumerate() {
-            if !(span[0] <= e.at && e.at < span[1]) {
+            // An edge after the end of the run does nothing in it.
+            if !(span[0] <= e.at && e.at < span[1].min(self.length)) {
                 continue;
             }
             faults.extend(shifts.iter().map(|&by| Fault::Shift { edge, by }));
@@ -417,6 +418,10 @@ impl Campaign<'_> {
     /// Run every fault from the same state at time zero, usually that of
     /// [`SwitchedCircuit::periodic`] with [`Timeline::steps`]. Give parts of a long list to
     /// several threads and join the reports.
+    ///
+    /// A fault that starts at an instant of its own, such as [`Fault::Shorted`], has to start
+    /// before the end of the run and name parts of this netlist. Anything else is an error, since
+    /// it would pass for a fault without effect.
     pub fn run<const STATES: usize>(
         &self,
         start: [f64; STATES],
