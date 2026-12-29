@@ -49,8 +49,13 @@ pub struct TimedOrbit<'a, const STATES: usize, const U: usize> {
 /// Newton steps, and restarts from the periodic state of the times found so far.
 const STEPS: usize = 60;
 const RESTARTS: usize = 3;
-/// Shortest part of a step that is tried.
-const SHORTEST: f64 = 1e-3;
+/// Number of parts of a step that are tried, each half of the one before.
+const HALVINGS: usize = 11;
+/// Miss with which a search that rounding has stopped counts as solved.
+const NEAR: f64 = 100. * CLOSED;
+/// Change of a state over a period, in units of the largest value that its energy allows, that
+/// is only rounding.
+const SILENT: f64 = 1e-13;
 /// Pivot of the scaled equations that counts as zero.
 const PIVOT: f64 = 1e-12;
 
@@ -71,6 +76,11 @@ struct Trial<'a, const N: usize, const U: usize> {
 }
 
 impl<const N: usize, const U: usize> Trial<'_, N, U> {
+    /// Largest of the misses of the aims and of the period from `start`.
+    fn missed_by(&self, start: &[f64; N]) -> f64 {
+        self.missed().max(self.lap.gap(start))
+    }
+
     fn missed(&self) -> f64 {
         self.aims.iter().fold(0., |a, aim| a.max(aim.1.abs()))
     }
@@ -105,6 +115,16 @@ impl<const N: usize, const U: usize> Trial<'_, N, U> {
                 row[N + U] = -value;
             }
         }
+        // Each row gets the size of its own equation. A row of the period that holds only the
+        // rounding of the states, as of a capacitor without a path, says nothing.
+        for (i, row) in rows.chunks_exact_mut(width).enumerate() {
+            let size = row[..N + U].iter().fold(0_f64, |a, v| a.max(v.abs()));
+            if i < N && size <= SILENT {
+                row.fill(0.);
+            } else if size > 0. {
+                row.iter_mut().for_each(|v| *v /= size);
+            }
+        }
         let y = eliminate(&mut rows, N + U);
         (
             std::array::from_fn(|i| y[i] * unit[i]),
@@ -117,13 +137,6 @@ impl<const N: usize, const U: usize> Trial<'_, N, U> {
 /// the voltage of a capacitor without a path, stays where it is.
 fn eliminate(rows: &mut [f64], n: usize) -> Vec<f64> {
     let width = n + 1;
-    // Rows of one size, so that a pivot is judged by its own equation.
-    for row in rows.chunks_exact_mut(width) {
-        let size = row[..n].iter().fold(0_f64, |a, v| a.max(v.abs()));
-        if size > 0. {
-            row.iter_mut().for_each(|v| *v /= size);
-        }
-    }
     let mut order: Vec<usize> = (0..n).collect();
     let mut rank = 0;
     while rank < n {
@@ -163,15 +176,20 @@ fn eliminate(rows: &mut [f64], n: usize) -> Vec<f64> {
 }
 
 impl<const U: usize> Search<'_, U> {
-    fn duration(&self, step: usize, unknowns: &[f64; U]) -> f64 {
-        let shares = self.shares[step].iter().zip(unknowns);
-        self.pattern[step].1.into_base() + shares.map(|(s, u)| s * u).sum::<f64>()
+    /// Duration of a step. One that is negative by no more than the rounding of its terms is
+    /// zero; one that ends before it begins is nothing.
+    fn duration(&self, step: usize, unknowns: &[f64; U]) -> Option<f64> {
+        let constant = self.pattern[step].1.into_base();
+        let (mut sum, mut size) = (constant, constant.abs());
+        for (share, unknown) in self.shares[step].iter().zip(unknowns) {
+            sum += share * unknown;
+            size = size.max((share * unknown).abs());
+        }
+        (sum >= -64. * f64::EPSILON * size).then(|| sum.max(0.))
     }
 
-    fn period(&self, unknowns: &[f64; U]) -> f64 {
-        (0..self.pattern.len())
-            .map(|k| self.duration(k, unknowns))
-            .sum()
+    fn period(&self, unknowns: &[f64; U]) -> Option<f64> {
+        (0..self.pattern.len()).try_fold(0., |sum, k| Some(sum + self.duration(k, unknowns)?))
     }
 
     fn is_valid(&self) -> bool {
@@ -187,18 +205,23 @@ impl<const U: usize> Search<'_, U> {
                 .aims
                 .iter()
                 .all(|aim| (1..=self.pattern.len()).contains(&aim.after))
-            && (0..self.pattern.len())
-                .all(|k| self.duration(k, &self.guess.map(Time::into_base)) >= 0.)
+            && self
+                .period(&self.guess.map(Time::into_base))
+                .is_some_and(|period| period > 0.)
     }
 
-    /// The pattern with these unknowns, or nothing if a step would end before it begins.
-    fn steps(&self, unknowns: &[f64; U]) -> Option<Vec<(Conduction, Time)>> {
-        (0..self.pattern.len())
-            .map(|k| {
-                let time = self.duration(k, unknowns);
-                (time >= 0.).then(|| (self.pattern[k].0.clone(), Time::from_base(time)))
-            })
-            .collect()
+    /// Give the steps the durations of these unknowns. False if a step would end before it
+    /// begins or no time is left.
+    fn set(&self, unknowns: &[f64; U], steps: &mut [(Conduction, Time)]) -> bool {
+        let mut period = 0.;
+        for (k, step) in steps.iter_mut().enumerate() {
+            let Some(time) = self.duration(k, unknowns) else {
+                return false;
+            };
+            step.1 = Time::from_base(time);
+            period += time;
+        }
+        period > 0.
     }
 }
 
@@ -219,8 +242,8 @@ impl<'a, const STATES: usize> Run<'a, STATES> {
     ///
     /// Newton's method solves for the start state and the durations together, so one pass
     /// through the period is enough for each step. The slopes are exact: they contain the
-    /// shift of every diode, current limit and curved part, and the change of the state with
-    /// the end of each step. A resonant circuit can meet the same aims with several sets of
+    /// shift of every diode, current limit and curved part that does not only graze its limit,
+    /// and the change of the state with the end of each step. A resonant circuit can meet the same aims with several sets of
     /// times. The result follows from the guess, so check it, and take the guess from the
     /// lossless ring or from a neighboring solution.
     ///
@@ -236,92 +259,87 @@ impl<'a, const STATES: usize> Run<'a, STATES> {
         }
         let mut u = search.guess.map(Time::into_base);
         let mut x = start;
-        let mut best: Option<Trial<'a, STATES, U>> = self.trial(search, &x, &u).ok();
+        let mut steps = search.pattern.to_vec();
+        let mut best = self.trial(search, &mut steps, &x, &u).ok();
         let mut restarts = 0;
         for _ in 0..STEPS {
-            let Some(trial) = &best else {
-                // The guess does not run from this state: start from its periodic state.
-                if restarts == RESTARTS {
+            if let Some(trial) = &best {
+                if trial.missed_by(&x) <= CLOSED {
                     break;
                 }
-                restarts += 1;
-                x = self.settle_at(search, &u, x)?;
-                best = Some(self.trial(search, &x, &u)?);
-                continue;
-            };
-            if trial.lap.gap(&x) <= CLOSED && trial.missed() <= CLOSED {
-                break;
-            }
-            let (dx, du) = trial.step(&x, search.aims, search.period(&u));
-            let largest = du.iter().fold(0_f64, |a, v| a.max(v.abs()));
-            let mut part = if largest > 0. {
-                (search.reach.into_base() / largest).min(1.)
-            } else {
-                1.
-            };
-            let floor = part * SHORTEST;
-            let mut next = None;
-            while part >= floor {
-                let y: [f64; STATES] = std::array::from_fn(|i| x[i] + part * dx[i]);
-                let v: [f64; U] = std::array::from_fn(|j| u[j] + part * du[j]);
-                if let Ok(new) = self.trial(search, &y, &v)
-                    && new.merit < (1. - 0.1 * part) * trial.merit
-                {
-                    next = Some((y, v, new));
+                if let Some((y, v, new)) = self.improved(search, &mut steps, trial, &x, &u) {
+                    (x, u, best) = (y, v, Some(new));
+                    continue;
+                }
+                // Rounding can stop the search just above its goal.
+                if trial.missed_by(&x) <= NEAR {
                     break;
                 }
-                part *= 0.5;
             }
-            if let Some((y, v, new)) = next {
-                (x, u, best) = (y, v, Some(new));
-            } else if restarts < RESTARTS {
-                // Far from the orbit the events change from pass to pass.
-                restarts += 1;
-                x = self.settle_at(search, &u, x)?;
-                best = Some(self.trial(search, &x, &u)?);
-            } else {
+            // The guess does not run from this state, or the events change from pass to pass:
+            // go on from the periodic state of these times.
+            if restarts == RESTARTS || !search.set(&u, &mut steps) {
                 break;
             }
+            restarts += 1;
+            let orbit = self.periodic(&steps, x).map_err(|_| CircuitError::Times)?;
+            x = orbit.intervals().first().map_or(x, |i| i.start);
+            best = self.trial(search, &mut steps, &x, &u).ok();
         }
         let trial = best.ok_or(CircuitError::Times)?;
-        // Rounding can stop the search just above its goal.
-        let near = 100. * CLOSED;
-        if trial.lap.gap(&x) > near || trial.missed() > near {
+        if trial.missed_by(&x) > NEAR || !search.set(&u, &mut steps) {
             return Err(CircuitError::Times);
         }
-        let durations = (0..search.pattern.len()).map(|k| Time::from_base(search.duration(k, &u)));
+        let period = steps.iter().fold(Time::default(), |sum, step| sum + step.1);
         Ok(TimedOrbit {
             unknowns: u.map(Time::from_base),
-            durations: durations.collect(),
+            durations: steps.into_iter().map(|step| step.1).collect(),
             residual: trial.missed(),
-            orbit: trial.lap.into_orbit(&x, Time::from_base(search.period(&u))),
+            orbit: trial.lap.into_orbit(&x, period),
         })
     }
 
-    fn settle_at<const U: usize>(
+    /// The first part of Newton's step that comes closer to the goal.
+    fn improved<const U: usize>(
         &mut self,
         search: &Search<'_, U>,
-        unknowns: &[f64; U],
-        start: [f64; STATES],
-    ) -> Result<[f64; STATES], CircuitError> {
-        let pattern = search.steps(unknowns).ok_or(CircuitError::Times)?;
-        let orbit = self.periodic(&pattern, start)?;
-        Ok(orbit.intervals().first().map_or(start, |i| i.start))
+        steps: &mut [(Conduction, Time)],
+        trial: &Trial<'a, STATES, U>,
+        x: &[f64; STATES],
+        u: &[f64; U],
+    ) -> Option<([f64; STATES], [f64; U], Trial<'a, STATES, U>)> {
+        let (dx, du) = trial.step(x, search.aims, search.period(u)?);
+        let largest = du.iter().fold(0_f64, |a, v| a.max(v.abs()));
+        let mut part = (search.reach.into_base() / largest).min(1.);
+        for _ in 0..HALVINGS {
+            let y: [f64; STATES] = std::array::from_fn(|i| x[i] + part * dx[i]);
+            let v: [f64; U] = std::array::from_fn(|j| u[j] + part * du[j]);
+            if let Ok(new) = self.trial(search, steps, &y, &v)
+                && new.merit < (1. - 0.1 * part) * trial.merit
+            {
+                return Some((y, v, new));
+            }
+            part *= 0.5;
+        }
+        None
     }
 
     /// One period from `start` with these unknowns, and what it misses.
     fn trial<const U: usize>(
         &mut self,
         search: &Search<'_, U>,
+        steps: &mut [(Conduction, Time)],
         start: &[f64; STATES],
         unknowns: &[f64; U],
     ) -> Result<Trial<'a, STATES, U>, CircuitError> {
-        let pattern = search.steps(unknowns).ok_or(CircuitError::Times)?;
-        let mut stops: Vec<Stop<STATES, U>> = Vec::with_capacity(pattern.len());
+        if !search.set(unknowns, steps) {
+            return Err(CircuitError::Times);
+        }
+        let mut stops: Vec<Stop<STATES, U>> = Vec::with_capacity(steps.len());
         let mut columns = [[0.; STATES]; U];
         let mut outputs = [None; U];
         let mut failed = None;
-        let lap = self.lap_with(&pattern, *start, |map, interval, delta| {
+        let lap = self.lap_with(steps, *start, |map, interval, delta| {
             if let Some(map) = map {
                 for column in &mut columns {
                     let old = *column;

@@ -170,3 +170,100 @@ fn parts_of_a_search_must_fit() {
     assert_eq!(search(1, 0., &[[1.]]), Some(CircuitError::Aims));
     assert_eq!(search(1, f64::NAN, shares), Some(CircuitError::Aims));
 }
+
+/// Capacitor of 1 nF that charges from 10 V through 1 kOhm and discharges through 2 kOhm.
+fn charger() -> (SwitchedCircuit<1>, [Conduction; 2], Node) {
+    let mut net = SwitchedNetlist::new();
+    let [bus, out] = std::array::from_fn(|_| net.node());
+    net.voltage(bus, GROUND, volt(10.)).unwrap();
+    let charge = net.switch(bus, out, ohm(1e3)).unwrap();
+    net.resistor(out, GROUND, ohm(2e3)).unwrap();
+    net.capacitor(out, GROUND, Capacitance::from_base(1e-9))
+        .unwrap();
+    let circuit = net.prepare::<1>().unwrap();
+    let gates = [circuit.gates(&[charge]), circuit.gates(&[])];
+    (circuit, gates, out)
+}
+
+#[test]
+fn hold_that_fills_a_period_takes_the_rest() {
+    let (circuit, [charge, rest], out) = charger();
+    // 2 us in all. The share of 0.5 splits the unknown between two steps with the same gates.
+    let pattern = [
+        (charge.clone(), ns(0.)),
+        (charge, ns(0.)),
+        (rest, ns(2000.)),
+    ];
+    let aims = [Aim {
+        after: 2,
+        level: Level::Voltage(out, GROUND, volt(4.)),
+    }];
+    let search = Search {
+        pattern: &pattern,
+        shares: &[[0.5], [0.5], [-1.]],
+        aims: &aims,
+        guess: [ns(100.)],
+        reach: ns(200.),
+    };
+    let found = circuit.timed(&search, circuit.rest()).unwrap();
+    // Charge towards 20/3 V with 2/3 us, discharge to zero with 2 us.
+    let end = 20. / 3.;
+    let time = found.unknowns[0].into_base() * 1e6;
+    let low = 4. * (-(2. - time) / 2.).exp();
+    assert!((end + (low - end) * (-time * 1.5).exp() - 4.).abs() < 1e-7);
+    assert!((found.orbit.period().into_base() - 2e-6).abs() < 1e-18);
+    assert!((found.durations[2].into_base() * 1e6 + time - 2.).abs() < 1e-12);
+}
+
+#[test]
+fn step_of_zero_length_up_to_rounding_is_allowed() {
+    let (circuit, [charge, rest], out) = charger();
+    let aims = [Aim {
+        after: 2,
+        level: Level::Voltage(out, GROUND, volt(3.)),
+    }];
+    for k in 1..200 {
+        // The guess leaves nothing for the last step but the rounding of the sum.
+        let (a, b) = (0.1 * f64::from(k), 700.3 + f64::from(k) / 3.);
+        let pattern = [
+            (rest.clone(), ns(a)),
+            (charge.clone(), ns(0.)),
+            (rest.clone(), Time::from_base((a + b) * 1e-9 - a * 1e-9)),
+        ];
+        let search = Search {
+            pattern: &pattern,
+            shares: &[[0.], [1.], [-1.]],
+            aims: &aims,
+            guess: [ns(b)],
+            reach: ns(100.),
+        };
+        let found = circuit.timed(&search, circuit.rest());
+        assert!(!matches!(found, Err(CircuitError::Aims)), "{k}");
+    }
+}
+
+#[test]
+fn pattern_without_time_is_refused() {
+    let (circuit, [charge, _], out) = charger();
+    let search = Search {
+        pattern: &[(charge, ns(0.))],
+        shares: &[[1.]],
+        aims: &[Aim {
+            after: 1,
+            level: Level::Voltage(out, GROUND, volt(5.)),
+        }],
+        guess: [ns(0.)],
+        reach: ns(100.),
+    };
+    let found = circuit.timed(&search, circuit.rest());
+    assert_eq!(found.err(), Some(CircuitError::Aims));
+    let none: Search<'_, 0> = Search {
+        pattern: &[],
+        shares: &[],
+        aims: &[],
+        guess: [],
+        reach: ns(1.),
+    };
+    let found = circuit.timed(&none, circuit.rest());
+    assert_eq!(found.err(), Some(CircuitError::Aims));
+}
