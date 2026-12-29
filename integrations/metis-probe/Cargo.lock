@@ -485,7 +485,7 @@ dependencies = [
 
 [[package]]
 name = "electra-ac"
-version = "0.12.5"
+version = "0.12.6"
 dependencies = [
  "aequitas 0.14.0",
  "electra-network",
@@ -495,7 +495,7 @@ dependencies = [
 
 [[package]]
 name = "electra-board"
-version = "0.10.1"
+version = "0.11.0"
 dependencies = [
  "aequitas 0.14.0",
  "tyche-core",
@@ -503,7 +503,7 @@ dependencies = [
 
 [[package]]
 name = "electra-board-field"
-version = "0.13.1"
+version = "0.14.0"
 dependencies = [
  "aequitas 0.14.0",
  "electra-ac",
@@ -514,7 +514,7 @@ dependencies = [
 
 [[package]]
 name = "electra-circuit"
-version = "0.15.1"
+version = "0.16.0"
 dependencies = [
  "aequitas 0.14.0",
  "athena-core",
