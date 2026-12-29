@@ -1,0 +1,449 @@
+//! Specialized diodes (PIN, varactor, TVS, Esaki tunnel NDR, Gunn NDR), optoelectronics
+//! (LED, laser diode, PN/PIN/APD photodiode, solar cell with MPP), and 4-layer thyristors
+//! (SCR, TRIAC, DIAC, GTO, IGCT, MCT, LASCR, Shockley, SCS).
+use super::vdiff;
+use crate::nonlinear::{NonlinearCircuit, NonlinearError};
+use crate::{
+    BehavioralExpr, Capacitance, Dimensionless, ElectricCurrent, ElectricPotential,
+    ElectricalImpedance,
+};
+
+/// RF PIN diode attenuator / switch with forward-bias intrinsic resistance `R_s(I_f)`.
+#[derive(Clone, Copy, Debug)]
+pub struct PinDiode {
+    /// Off-state depletion capacitance `C_j`.
+    pub off_capacitance: Capacitance,
+    /// Residual contact resistance `R_min`.
+    pub r_min: ElectricalImpedance,
+    /// Charge-control factor `W^2 / (2 mu tau)` (`Ohm * A`).
+    pub charge_factor_ohm_a: f64,
+}
+
+impl PinDiode {
+    /// Intrinsic series RF resistance at forward bias current `i_f`.
+    #[must_use]
+    pub fn rf_resistance(&self, i_f: ElectricCurrent) -> ElectricalImpedance {
+        let i = i_f.into_base().max(1e-9);
+        ElectricalImpedance::from_base(self.r_min.into_base() + self.charge_factor_ohm_a / i)
+    }
+}
+
+/// Unidirectional or bidirectional Transient Voltage Suppression (TVS) diode.
+#[derive(Clone, Copy, Debug)]
+pub struct TvsDiode {
+    /// Breakdown / clamping voltage `V_br`.
+    pub breakdown_voltage: ElectricPotential,
+    /// Dynamic clamp resistance `R_dyn`.
+    pub dynamic_resistance: ElectricalImpedance,
+    /// True for bidirectional TVS, false for unidirectional (conducts forward at 0.7 V).
+    pub bidirectional: bool,
+    /// Junction parasitic capacitance `C_j`.
+    pub capacitance: Capacitance,
+}
+
+impl TvsDiode {
+    /// Stamp the TVS clamp between `[anode, cathode]`.
+    pub fn stamp(
+        &self,
+        circuit: &mut NonlinearCircuit<'_>,
+        name: &str,
+        [anode, cathode]: [&str; 2],
+    ) -> Result<(), NonlinearError> {
+        let v = vdiff(anode, cathode);
+        let vbr = self.breakdown_voltage.into_base().max(1.0);
+        let g = self.dynamic_resistance.into_base().max(1e-3).recip();
+        let expr_str = if self.bidirectional {
+            // Smooth clamp above +V_br and below -V_br.
+            format!(
+                "{g:.17e} * (0.5 * (({v} - {vbr:.17e}) + sqrt(({v} - {vbr:.17e})*({v} - {vbr:.17e}) + 0.04)) - 0.5 * ((-({v}) - {vbr:.17e}) + sqrt((-({v}) - {vbr:.17e})*(-({v}) - {vbr:.17e}) + 0.04)))"
+            )
+        } else {
+            format!(
+                "{g:.17e} * (0.5 * (({v} - 0.7) + sqrt(({v} - 0.7)*({v} - 0.7) + 0.01)) - 0.5 * ((-({v}) - {vbr:.17e}) + sqrt((-({v}) - {vbr:.17e})*(-({v}) - {vbr:.17e}) + 0.04)))"
+            )
+        };
+        let expr = BehavioralExpr::parse(&expr_str).map_err(NonlinearError::Source)?;
+        circuit.behavioral_current(&format!("{name}_Btvs"), [anode, cathode], expr)?;
+        if self.capacitance.into_base() > 0.0 {
+            circuit.add_capacitor(&format!("{name}_Cj"), [anode, cathode], self.capacitance)?;
+        }
+        Ok(())
+    }
+}
+
+/// Esaki Tunnel Diode exhibiting genuine negative differential resistance (NDR) between `V_p` and `V_v`.
+#[derive(Clone, Copy, Debug)]
+pub struct TunnelDiode {
+    /// Peak tunneling current `I_p`.
+    pub i_peak: ElectricCurrent,
+    /// Peak voltage `V_p`.
+    pub v_peak: ElectricPotential,
+    /// Valley excess current `I_v`.
+    pub i_valley: ElectricCurrent,
+    /// Valley voltage `V_v > V_p`.
+    pub v_valley: ElectricPotential,
+    /// Excess-current exponential slope `A_2` (`1/V`).
+    pub excess_slope_per_v: f64,
+    /// Forward diffusion saturation current `I_s`.
+    pub i_s: ElectricCurrent,
+    /// Diffusion thermal voltage scale `eta * V_T`.
+    pub v_th_eff: f64,
+}
+
+impl Default for TunnelDiode {
+    fn default() -> Self {
+        Self {
+            i_peak: ElectricCurrent::from_base(10e-3),
+            v_peak: ElectricPotential::from_base(0.065),
+            i_valley: ElectricCurrent::from_base(1.0e-3),
+            v_valley: ElectricPotential::from_base(0.35),
+            excess_slope_per_v: 6.0,
+            i_s: ElectricCurrent::from_base(1e-9),
+            v_th_eff: 0.035,
+        }
+    }
+}
+
+impl TunnelDiode {
+    /// Evaluate tunnel-diode current `I(V)` spanning tunneling peak, NDR valley, and diffusion.
+    #[must_use]
+    pub fn current(&self, voltage: ElectricPotential) -> ElectricCurrent {
+        let v = voltage.into_base();
+        let vp = self.v_peak.into_base().max(1e-4);
+        let vv = self.v_valley.into_base();
+        let i_tun = self.i_peak.into_base() * (v / vp) * (1.0 - v / vp).clamp(-30.0, 20.0).exp();
+        let i_exc = self.i_valley.into_base()
+            * (self.excess_slope_per_v * (v - vv))
+                .clamp(-30.0, 20.0)
+                .exp();
+        let i_dif = self.i_s.into_base() * ((v / self.v_th_eff).clamp(-30.0, 30.0).exp() - 1.0);
+        ElectricCurrent::from_base(i_tun + i_exc + i_dif)
+    }
+
+    /// Stamp the Esaki tunnel diode between `[anode, cathode]`.
+    pub fn stamp(
+        &self,
+        circuit: &mut NonlinearCircuit<'_>,
+        name: &str,
+        [anode, cathode]: [&str; 2],
+    ) -> Result<(), NonlinearError> {
+        let v = vdiff(anode, cathode);
+        let vp = self.v_peak.into_base().max(1e-4);
+        let vv = self.v_valley.into_base();
+        let expr_str = format!(
+            "{:.17e} * ({v} / {vp:.17e}) * exp(min(max(1 - {v} / {vp:.17e}, -40), 40)) + {:.17e} * exp(min(max({:.17e} * ({v} - {vv:.17e}), -40), 40)) + {:.17e} * (exp(min(max({v} / {:.17e}, -40), 40)) - 1)",
+            self.i_peak.into_base(),
+            self.i_valley.into_base(),
+            self.excess_slope_per_v,
+            self.i_s.into_base(),
+            self.v_th_eff
+        );
+        let expr = BehavioralExpr::parse(&expr_str).map_err(NonlinearError::Source)?;
+        circuit.behavioral_current(&format!("{name}_Btd"), [anode, cathode], expr)
+    }
+}
+
+/// Transferred-electron Gunn microwave NDR diode.
+#[derive(Clone, Copy, Debug)]
+pub struct GunnDiode {
+    /// Low-field conductance `G_0`.
+    pub g0: f64,
+    /// Threshold field voltage `V_th`.
+    pub v_th: f64,
+    /// High-field saturated drift current `I_sat`.
+    pub i_sat: f64,
+}
+
+impl GunnDiode {
+    /// Velocity-field drift current `I(V) = (G_0 V + I_sat (V/V_th)^4) / (1 + (V/V_th)^4)`.
+    #[must_use]
+    pub fn current(&self, voltage: ElectricPotential) -> ElectricCurrent {
+        let v = voltage.into_base();
+        let r4 = (v / self.v_th.max(1e-3)).powi(4);
+        ElectricCurrent::from_base((self.g0 * v + self.i_sat * v.signum() * r4) / (1.0 + r4))
+    }
+}
+
+/// Light-emitting diode (`LED` / OLED / MicroLED) optoelectronic model.
+#[derive(Clone, Copy, Debug)]
+pub struct Led {
+    /// Forward turn-on voltage `V_f`.
+    pub forward_voltage: ElectricPotential,
+    /// External quantum / luminous efficiency (`W_opt / W_elec`).
+    pub wall_plug_efficiency: Dimensionless,
+}
+
+impl Led {
+    /// Emitted optical power at drive current `i_f`.
+    #[must_use]
+    pub fn optical_power_w(&self, i_f: ElectricCurrent) -> f64 {
+        (i_f.into_base().max(0.0)
+            * self.forward_voltage.into_base()
+            * self.wall_plug_efficiency.into_base())
+        .max(0.0)
+    }
+}
+
+/// Semiconductor laser diode (edge-emitting / VCSEL) L-I-V model.
+#[derive(Clone, Copy, Debug)]
+pub struct LaserDiode {
+    /// Lasing threshold current `I_th`.
+    pub threshold_current: ElectricCurrent,
+    /// Differential slope efficiency `eta_slope` (`W / A`).
+    pub slope_efficiency_w_per_a: f64,
+}
+
+impl LaserDiode {
+    /// Optical output power above threshold (`0` below `I_th`).
+    #[must_use]
+    pub fn optical_power_w(&self, drive_current: ElectricCurrent) -> f64 {
+        (drive_current.into_base() - self.threshold_current.into_base()).max(0.0)
+            * self.slope_efficiency_w_per_a
+    }
+}
+
+/// Photodiode architecture.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PhotodiodeKind {
+    /// Standard PN photodiode (`M = 1`).
+    Pn,
+    /// Wide-intrinsic PIN photodiode (`M = 1`).
+    Pin,
+    /// Avalanche Photodiode (APD) with bias-dependent gain `M(V)`.
+    Apd,
+}
+
+/// Photodiode optoelectronic model (`PN`, `PIN`, `APD`).
+#[derive(Clone, Copy, Debug)]
+pub struct Photodiode {
+    /// Photodiode family.
+    pub kind: PhotodiodeKind,
+    /// Primary responsivity (`A / W`).
+    pub responsivity_a_per_w: f64,
+    /// Dark current `I_dark`.
+    pub dark_current: ElectricCurrent,
+    /// Breakdown voltage `V_br` (used for APD avalanche gain).
+    pub breakdown_voltage: ElectricPotential,
+    /// Miller exponent `n` (used for APD).
+    pub miller_n: f64,
+}
+
+impl Photodiode {
+    /// Reverse-bias avalanche multiplication gain `M(V_rev)` (`1.0` for PN/PIN).
+    #[must_use]
+    pub fn gain(&self, v_reverse: ElectricPotential) -> f64 {
+        if self.kind != PhotodiodeKind::Apd {
+            return 1.0;
+        }
+        let r =
+            (v_reverse.into_base() / self.breakdown_voltage.into_base().max(1.0)).clamp(0.0, 0.99);
+        1.0 / (1.0 - r.powf(self.miller_n)).max(1e-3)
+    }
+
+    /// Total reverse photocurrent + dark current under `optical_power_w`.
+    #[must_use]
+    pub fn photocurrent(
+        &self,
+        optical_power_w: f64,
+        v_reverse: ElectricPotential,
+    ) -> ElectricCurrent {
+        let m = self.gain(v_reverse);
+        ElectricCurrent::from_base(
+            m * self.responsivity_a_per_w * optical_power_w.max(0.0)
+                + self.dark_current.into_base(),
+        )
+    }
+}
+
+/// Maximum Power Point (MPP) summary of a photovoltaic / solar cell.
+#[derive(Clone, Copy, Debug)]
+pub struct SolarMpp {
+    /// Voltage at maximum power point `V_mpp`.
+    pub v_mpp: ElectricPotential,
+    /// Current at maximum power point `I_mpp`.
+    pub i_mpp: ElectricCurrent,
+    /// Maximum extracted electrical power `P_max`.
+    pub p_max_w: f64,
+    /// Open-circuit voltage `V_oc`.
+    pub v_oc: ElectricPotential,
+    /// Fill factor `FF = P_max / (V_oc * I_sc)`.
+    pub fill_factor: Dimensionless,
+}
+
+/// Single-diode photovoltaic / solar cell model with series & shunt resistance.
+#[derive(Clone, Copy, Debug)]
+pub struct SolarCell {
+    /// Light-generated photocurrent `I_ph`.
+    pub photocurrent: ElectricCurrent,
+    /// Diode saturation current `I_s`.
+    pub i_s: ElectricCurrent,
+    /// Effective ideality thermal voltage `n * V_T`.
+    pub v_th_eff: f64,
+    /// Series resistance `R_s`.
+    pub r_s: ElectricalImpedance,
+    /// Parallel shunt resistance `R_sh`.
+    pub r_sh: ElectricalImpedance,
+}
+
+impl SolarCell {
+    /// Solve terminal current `I(V)` at cell voltage `v` via damped Newton iteration.
+    #[must_use]
+    pub fn current_at(&self, voltage: ElectricPotential) -> ElectricCurrent {
+        let v = voltage.into_base();
+        let iph = self.photocurrent.into_base();
+        let is = self.i_s.into_base();
+        let rs = self.r_s.into_base();
+        let gsh = self.r_sh.into_base().max(1.0).recip();
+        let mut i = iph - v * gsh;
+        for _ in 0..30 {
+            let vd = v + i * rs;
+            let ex = (vd / self.v_th_eff).clamp(-40.0, 40.0).exp();
+            let f = iph - is * (ex - 1.0) - vd * gsh - i;
+            let df = -(is * rs / self.v_th_eff) * ex - rs * gsh - 1.0;
+            let step = f / df;
+            i -= step;
+            if step.abs() < 1e-12 * iph.max(1e-6) {
+                break;
+            }
+        }
+        ElectricCurrent::from_base(i)
+    }
+
+    /// Compute exact maximum power point `(V_mpp, I_mpp, P_max, V_oc, FF)`.
+    #[must_use]
+    pub fn maximum_power_point(&self) -> SolarMpp {
+        let iph = self.photocurrent.into_base();
+        let is = self.i_s.into_base();
+        let voc_est = self.v_th_eff * (iph / is.max(1e-30) + 1.0).ln();
+        let mut best_v = 0.0;
+        let mut best_i = 0.0;
+        let mut best_p = 0.0;
+        let steps = 400;
+        for k in 0..=steps {
+            let v = voc_est * (k as f64 / steps as f64);
+            let i = self
+                .current_at(ElectricPotential::from_base(v))
+                .into_base()
+                .max(0.0);
+            let p = v * i;
+            if p > best_p {
+                best_p = p;
+                best_v = v;
+                best_i = i;
+            }
+        }
+        let isc = self
+            .current_at(ElectricPotential::from_base(0.0))
+            .into_base()
+            .max(1e-12);
+        let ff = (best_p / (voc_est * isc).max(1e-12)).clamp(0.0, 1.0);
+        SolarMpp {
+            v_mpp: ElectricPotential::from_base(best_v),
+            i_mpp: ElectricCurrent::from_base(best_i),
+            p_max_w: best_p,
+            v_oc: ElectricPotential::from_base(voc_est),
+            fill_factor: Dimensionless::from_base(ff),
+        }
+    }
+
+    /// Stamp the solar cell between `[pos, neg]` (output current flows out of `pos`).
+    pub fn stamp(
+        &self,
+        circuit: &mut NonlinearCircuit<'_>,
+        name: &str,
+        [pos, neg]: [&str; 2],
+    ) -> Result<(), NonlinearError> {
+        let inner = format!("{name}_int");
+        circuit.add_resistor(&format!("{name}_Rs"), [pos, &inner], self.r_s)?;
+        circuit.add_resistor(&format!("{name}_Rsh"), [&inner, neg], self.r_sh)?;
+        let v = vdiff(&inner, neg);
+        let expr_str = format!(
+            "{:.17e} * (exp(min(max(({v}) / {:.17e}, -40), 40)) - 1) - {:.17e}",
+            self.i_s.into_base(),
+            self.v_th_eff,
+            self.photocurrent.into_base()
+        );
+        let expr = BehavioralExpr::parse(&expr_str).map_err(NonlinearError::Source)?;
+        circuit.behavioral_current(&format!("{name}_Bpv"), [&inner, neg], expr)
+    }
+}
+
+/// 4-layer PNPN thyristor family.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ThyristorKind {
+    /// Silicon-Controlled Rectifier (SCR).
+    Scr,
+    /// Bidirectional TRIAC.
+    Triac,
+    /// Trigger DIAC.
+    Diac,
+    /// Gate Turn-Off thyristor (GTO).
+    Gto,
+    /// Integrated Gate-Commutated Thyristor (IGCT).
+    Igct,
+    /// MOS-Controlled Thyristor (MCT).
+    Mct,
+    /// Light-Activated SCR (LASCR).
+    Lascr,
+    /// Two-terminal Shockley diode.
+    Shockley,
+    /// Four-terminal Silicon-Controlled Switch (SCS).
+    Scs,
+}
+
+/// Smooth regenerative 4-layer thyristor (`SCR`/`TRIAC`/`DIAC`/`GTO`/`IGCT`).
+#[derive(Clone, Copy, Debug)]
+pub struct Thyristor {
+    /// Thyristor family.
+    pub kind: ThyristorKind,
+    /// Forward breakover voltage `V_BO`.
+    pub breakover_voltage: ElectricPotential,
+    /// Gate trigger current `I_GT`.
+    pub gate_trigger_current: ElectricCurrent,
+    /// Holding current `I_H`.
+    pub holding_current: ElectricCurrent,
+    /// On-state slope resistance `R_on`.
+    pub r_on: ElectricalImpedance,
+    /// Off-state leakage resistance `R_off`.
+    pub r_off: ElectricalImpedance,
+    /// Forward on-state knee voltage `V_on` (`~1.0–1.5 V`).
+    pub v_on: ElectricPotential,
+}
+
+impl Thyristor {
+    /// True if bidirectional conduction is enabled (`TRIAC` / `DIAC`).
+    #[must_use]
+    pub const fn is_bidirectional(&self) -> bool {
+        matches!(self.kind, ThyristorKind::Triac | ThyristorKind::Diac)
+    }
+
+    /// Stamp a smooth latching thyristor between `[mt2_anode, gate, mt1_cathode]`.
+    pub fn stamp(
+        &self,
+        circuit: &mut NonlinearCircuit<'_>,
+        name: &str,
+        [anode, gate, cathode]: [&str; 3],
+    ) -> Result<(), NonlinearError> {
+        let v_ak = vdiff(anode, cathode);
+        let v_gk = vdiff(gate, cathode);
+        let g_on = self.r_on.into_base().max(1e-3).recip();
+        let g_off = self.r_off.into_base().max(1.0).recip();
+        let vbo = self.breakover_voltage.into_base().max(1.0);
+        let von = self.v_on.into_base().max(0.2);
+        let trig_v = 0.7;
+        // Effective smooth latch drive from either gate trigger or anode breakover.
+        let gate_act = format!("(0.5 + 0.5 * tanh(10 * ({v_gk} - {trig_v:.17e})))");
+        let expr_str = if self.is_bidirectional() {
+            let break_act = format!("(0.5 + 0.5 * tanh(0.5 * (abs({v_ak}) - {vbo:.17e})))");
+            let drive = format!("min(1, {gate_act} + {break_act})");
+            format!("({g_off:.17e} + ({g_on:.17e} - {g_off:.17e}) * {drive}) * ({v_ak})")
+        } else {
+            let break_act = format!("(0.5 + 0.5 * tanh(0.5 * ({v_ak} - {vbo:.17e})))");
+            let fwd = format!("(0.5 + 0.5 * tanh(8 * ({v_ak} - {von:.17e})))");
+            let drive = format!("min(1, {gate_act} + {break_act}) * {fwd}");
+            format!("({g_off:.17e} + ({g_on:.17e} - {g_off:.17e}) * {drive}) * ({v_ak})")
+        };
+        let expr = BehavioralExpr::parse(&expr_str).map_err(NonlinearError::Source)?;
+        circuit.behavioral_current(&format!("{name}_Bthy"), [anode, cathode], expr)
+    }
+}

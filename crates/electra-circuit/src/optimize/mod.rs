@@ -13,6 +13,13 @@
 //!   multi-objective optimizer initialized via [`tyche_core::LatinHypercube`] over a validated
 //!   [`tyche_core::ParameterSpace`] and driven by [`tyche_core::SplitMix64`] for reproducible
 //!   Pareto fronts (e.g., power vs bandwidth vs noise).
+//! - **Single-component & component-group optimization** ([`component_group`]): IEC 60063
+//!   E-series snapping, catalog technology ranking, constrained mixed-variable NSGA-II
+//!   Pareto co-optimization (Deb's dominance), and canonical optimizers for power stages,
+//!   analog front-ends, RF matching stages, and mixed-technology PDN capacitor banks.
+pub mod component_group;
+pub use component_group::*;
+
 use crate::analysis::mna::direct::sparse::{Pattern, Replay};
 use crate::nonlinear::{AcExcitation, NonlinearError, SmallSignal};
 use crate::{Element, Frequency};

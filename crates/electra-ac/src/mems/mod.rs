@@ -9,7 +9,10 @@
 
 pub mod array;
 pub mod cmut;
+pub mod inertial;
+pub mod optical_env;
 pub mod pmut;
+pub mod rf_mems;
 mod special;
 
 pub use array::{AcousticMedium, ArrayElement, ArrayError, ArrayPortMatrix, TransducerArray};
@@ -17,7 +20,19 @@ pub use cmut::{
     CmutCell, CmutError, CmutOperatingPoint, CmutRegime, CmutSpec, SqueezeFilmGas,
     SqueezeFilmResponse,
 };
+pub use inertial::{
+    AccelerometerKind, CoriolisGyroscope, GyroscopeKind, ImuSummary, InertialMemsError,
+    LorentzMagnetometer, MemsAccelerometer, MemsMicroSpeaker, MemsMicrophone,
+};
+pub use optical_env::{
+    FabryPerotMems, MemsPressureSensor, MicroHotplate, MicroTeg, MicrofluidicActuator,
+    PressureMode, ScanningMicromirror, VibrationHarvester,
+};
 pub use pmut::{
     BimorphWiring, PiezoLayerSpec, PmutError, PmutFluidLoad, PmutGeometry, PmutLayer, PmutMembrane,
     PmutModalSummary,
+};
+pub use rf_mems::{
+    AcousticResonator, AcousticResonatorKind, LadderAcousticFilter, RfMemsError, RfMemsSwitch,
+    RfMemsSwitchKind, TunableMemsCapacitor,
 };
