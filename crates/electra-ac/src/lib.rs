@@ -12,6 +12,7 @@
 //! # Ok::<(), electra_ac::AcError>(())
 //! ```
 mod angular;
+pub mod components;
 pub mod conductor;
 pub mod dielectric;
 mod error;
