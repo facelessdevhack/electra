@@ -375,6 +375,12 @@ fn describe(fault: &Fault, subject: &SwitchingSubject<'_>) -> String {
             format!("with {} stuck {way}", (subject.name)(*switch))
         }
         Fault::Shorted { switch, .. } => format!("with {} shorted", (subject.name)(*switch)),
+        Fault::Bridged { from, .. } => format!("with two nodes joined from {}", time(*from)),
+        Fault::Broken { from, .. } => format!("with a connection open from {}", time(*from)),
+        Fault::Dropped { switches, from } => {
+            let names: Vec<_> = switches.iter().map(|s| (subject.name)(*s)).collect();
+            format!("with {} dropped from {}", names.join(", "), time(*from))
+        }
         Fault::Stop { at } => format!("with a stop at {}", time(*at)),
         _ => format!("with {fault:?}"),
     }
@@ -385,7 +391,8 @@ fn faults(subject: &SwitchingSubject<'_>, out: &mut Vec<Finding>) {
         say(
             finding("no-fault-run", Level::Warning, Verdict::Open, Vec::new()),
             format!("No run shows the circuit {what}."),
-            "Run `Campaign::single_faults` and `Campaign::stops`.",
+            "Run `Campaign::single_faults`, `Campaign::stops`, and `Fault::Bridged`, `Broken` and \
+             `Dropped` at instants over a period.",
         )
     };
     let Some(campaign) = subject.faults else {
@@ -405,6 +412,18 @@ fn faults(subject: &SwitchingSubject<'_>, out: &mut Vec<Finding>) {
             "with a shorted transistor",
         ),
         (|f| matches!(f, Fault::Stop { .. }), "after a stop"),
+        (
+            |f| matches!(f, Fault::Bridged { .. }),
+            "with two nodes shorted, such as those of its load",
+        ),
+        (
+            |f| matches!(f, Fault::Broken { .. }),
+            "with a connection open, such as that of its load",
+        ),
+        (
+            |f| matches!(f, Fault::Dropped { .. }),
+            "with a gate driver that has lost its supply",
+        ),
     ] {
         if !has(kind) {
             out.push(missing(what));
@@ -466,5 +485,115 @@ fn faults(subject: &SwitchingSubject<'_>, out: &mut Vec<Finding>) {
                 Basis::Simulated,
             ),
         );
+    }
+}
+
+/// One supply voltage at which the circuit ran.
+#[derive(Clone, Copy, Debug)]
+pub struct OperatingPoint<'a> {
+    /// Voltage between the supply levels.
+    pub supply: electra_circuit::ElectricPotential,
+    /// Parts with their ratings at this point.
+    pub devices: &'a [Device],
+    /// Runs with faults at this supply.
+    pub faults: Option<&'a Campaign>,
+}
+
+/// Share of the supply by which a run may miss an end of the stated range.
+const NEAR: f64 = 0.01;
+
+/// Check a stated range of supply voltages against the points that ran.
+///
+/// Stresses under a fault do not follow from another supply by proportion: drops of diodes stay
+/// the same, output capacitances change with the voltage, and channels saturate. Both ends of
+/// the range need runs with faults of their own. No part may exceed its rating, and no run may
+/// end early, at any point within the range.
+#[must_use]
+pub fn review_supply_range(
+    range: [electra_circuit::ElectricPotential; 2],
+    points: &[OperatingPoint<'_>],
+) -> Report {
+    let mut findings = Vec::new();
+    let [low, high] = range.map(|v| v.into_base());
+    let [low, high] = [low.min(high), low.max(high)];
+    let near = |end: f64, v: f64| (v - end).abs() <= NEAR * end.abs();
+    let ran = |p: &&OperatingPoint<'_>| {
+        let faults = |c: &Campaign| c.cases.iter().any(|c| c.fault != Fault::None);
+        p.faults.is_some_and(faults)
+    };
+    let ends = [low, high];
+    for &end in &ends[..if low == high { 1 } else { 2 }] {
+        let runs = |p: &OperatingPoint<'_>| near(end, p.supply.into_base());
+        if !points.iter().filter(ran).any(runs) {
+            findings.push(
+                say(
+                    finding("supply-range", Level::Warning, Verdict::Open, Vec::new()),
+                    "No run with faults at an end of the stated supply range.",
+                    "Run the campaign there. Do not scale the values of another supply.",
+                )
+                .because(
+                    "supply without a run",
+                    electra_circuit::ElectricPotential::from_base(end),
+                    Basis::Conditions,
+                ),
+            );
+        }
+    }
+    for point in points {
+        let supply = point.supply.into_base();
+        let within = low <= supply && supply <= high || near(low, supply) || near(high, supply);
+        let Some(campaign) = point.faults.filter(|_| within) else {
+            continue;
+        };
+        let early = campaign.cases.iter().filter(|c| c.error.is_some()).count();
+        if early > 0 {
+            findings.push(
+                say(
+                    finding("supply-range", Level::Error, Verdict::Found, Vec::new()),
+                    format!("{early} runs within the supply range end early."),
+                    "Give the current a path, or model what the parts do there.",
+                )
+                .because("supply", point.supply, Basis::Conditions),
+            );
+        }
+        let beyond = campaign.beyond(point.devices);
+        for (k, device) in point.devices.iter().enumerate() {
+            let own: Vec<_> = beyond.iter().filter(|b| b.1 == k).map(|b| b.0).collect();
+            let stress = own.iter().map(|&case| &campaign.cases[case].stress[k]);
+            // The largest voltage and the largest current can come from different faults.
+            let Some((voltage, current)) = stress
+                .map(|s| (s.voltage, s.current))
+                .reduce(|a, b| (a.0.max(b.0), a.1.max(b.1)))
+            else {
+                continue;
+            };
+            findings.push(
+                say(
+                    finding(
+                        "supply-range",
+                        Level::Error,
+                        Verdict::Found,
+                        vec![device.name.clone()],
+                    ),
+                    format!(
+                        "{} exceeds a rating within the supply range in {} cases.",
+                        device.name,
+                        own.len()
+                    ),
+                    "Take a part with a higher rating or narrow the range.",
+                )
+                .because("supply", point.supply, Basis::Conditions)
+                .because("largest voltage", voltage, Basis::Simulated)
+                .because("voltage limit", device.rating.voltage, Basis::Conditions)
+                .because("largest current", current, Basis::Simulated)
+                .because("current limit", device.rating.current, Basis::Conditions),
+            );
+        }
+    }
+    debug_assert!(findings.iter().all(Finding::honest));
+    Report {
+        findings,
+        parts: points.first().map_or(0, |p| p.devices.len()),
+        ..Report::default()
     }
 }

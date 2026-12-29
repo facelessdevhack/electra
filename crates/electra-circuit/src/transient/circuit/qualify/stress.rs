@@ -5,7 +5,7 @@ use super::super::{
     phase::{Row, value},
 };
 use crate::{ElectricCurrent, ElectricPotential, ElectricalImpedance, transient::Time};
-use aequitas::systems::si::quantities::Energy;
+use aequitas::systems::si::quantities::{ElectricCharge, Energy};
 
 /// Limits of a device that a design allows, both as magnitudes.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -81,6 +81,7 @@ impl Device {
 
 /// Largest values on one device.
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
+#[non_exhaustive]
 pub struct Stress {
     /// Largest magnitude of the voltage.
     pub voltage: ElectricPotential,
@@ -90,6 +91,11 @@ pub struct Stress {
     pub over: Time,
     /// Energy turned into heat.
     pub heat: Energy,
+    /// Charge that passed since time zero, in either direction, by the net current of all parts
+    /// of the device. A junction diode gives back at most what passed it, so for a device that
+    /// is one diode this times the reverse voltage bounds the loss of its recovery, which the
+    /// model of a switched circuit leaves out.
+    pub charge: ElectricCharge,
 }
 impl Stress {
     /// Whether both values are within a rating.
@@ -265,6 +271,30 @@ impl Piece {
         values.fold(ends, |[low, high], y| [low.min(y), high.max(y)])
     }
 
+    /// Integral of the magnitude of the cubic over its length.
+    fn passed(&self) -> f64 {
+        let ([y, _], [a, b, c]) = (self.ends, self.slope());
+        let sum = |t: f64| t * (y + t * (0.5 * c + t * (b / 6. + t * a / 12.)));
+        // The cubic crosses zero at most once between two turns.
+        let turns = self.turns();
+        let parts = turns.windows(2).map(|w| {
+            let up = self.at(w[0]) > 0.;
+            let [mut low, mut high] = [w[0], w[1]];
+            if up != (self.at(high) > 0.) {
+                for _ in 0..40 {
+                    let middle = 0.5 * (low + high);
+                    *(if (self.at(middle) > 0.) == up {
+                        &mut low
+                    } else {
+                        &mut high
+                    }) = middle;
+                }
+            }
+            (sum(high) - sum(w[0])).abs() + (sum(w[1]) - sum(high)).abs()
+        });
+        self.length * parts.sum::<f64>()
+    }
+
     /// Time for which the magnitude of the cubic is above a limit.
     fn above(&self, limit: f64) -> f64 {
         // The cubic crosses a level at most once between two turns.
@@ -433,6 +463,7 @@ impl<'a> Watch<'a> {
                 return;
             }
             stress.current = stress.current.max(ElectricCurrent::from_base(most));
+            stress.charge += ElectricCharge::from_base(piece.passed());
             let limit = devices[n / 2].rating.current.into_base();
             if most > limit {
                 stress.over += Time::from_base(piece.above(limit));

@@ -4,12 +4,13 @@ use electra_circuit::transient::circuit::qualify::{
     Window, Wiring,
 };
 use electra_circuit::transient::circuit::{
-    CapacitanceCurve, GROUND, Inductor, Node, Switch, SwitchedNetlist,
+    CapacitanceCurve, GROUND, Inductor, Node, Resistor, Switch, SwitchedNetlist,
 };
 use electra_circuit::transient::{Capacitance, Inductance, Time};
 use electra_circuit::{ElectricCurrent, ElectricPotential, ElectricalImpedance};
 use electra_review::{
-    Basis, Input, Level, Report, SwitchingSubject, Verdict, review_inputs, review_switching,
+    Basis, Input, Level, OperatingPoint, Report, SwitchingSubject, Verdict, review_inputs,
+    review_supply_range, review_switching,
 };
 
 fn volt(v: f64) -> ElectricPotential {
@@ -35,6 +36,8 @@ struct Example {
     coil: Inductor,
     gates: Timeline,
     devices: Vec<Device>,
+    out: Node,
+    load: Resistor,
 }
 
 fn example(gap: f64, clamp: bool) -> Example {
@@ -56,7 +59,8 @@ fn example(gap: f64, clamp: bool) -> Example {
         .unwrap();
     net.capacitor(out, GROUND, Capacitance::from_base(2e-6))
         .unwrap();
-    net.resistor(out, GROUND, ElectricalImpedance::from_base(6.))
+    let load = net
+        .resistor(out, GROUND, ElectricalImpedance::from_base(6.))
         .unwrap();
     if clamp {
         let on = ElectricalImpedance::from_base(0.5);
@@ -93,6 +97,8 @@ fn example(gap: f64, clamp: bool) -> Example {
         coil,
         gates,
         devices: devices.to_vec(),
+        out,
+        load,
     }
 }
 
@@ -160,6 +166,21 @@ fn a_driver_error_a_missing_path_and_a_fault_are_errors() {
     let mut faults = vec![Fault::None];
     faults.extend(campaign.single_faults([ns(0.), ns(1000.)], &[ns(-3.4), ns(3.4)]));
     faults.extend(campaign.stops([ns(0.), ns(1000.)], 10));
+    let switches = campaign.run(start, faults.clone()).unwrap();
+    let from = ns(100.);
+    faults.push(Fault::Bridged {
+        nodes: [e.out, GROUND],
+        through: ElectricalImpedance::from_base(0.05),
+        from,
+    });
+    faults.push(Fault::Broken {
+        resistor: e.load,
+        from,
+    });
+    faults.push(Fault::Dropped {
+        switches: pair.to_vec(),
+        from,
+    });
     let result = campaign.run(start, faults).unwrap();
     let subject = SwitchingSubject {
         net: &e.net,
@@ -198,6 +219,50 @@ fn a_driver_error_a_missing_path_and_a_fault_are_errors() {
     let q3 = stress.iter().find(|f| f.parts == ["Q3"]).unwrap();
     assert!(q3.evidence[0].value.unwrap().value() > 100., "{q3:?}");
     assert!(of("no-fault-run").is_empty(), "{:?}", rules(&report));
+    // Faults of the switches alone leave the load and the supply of the driver open.
+    let partial = review_switching(&SwitchingSubject {
+        faults: Some(&switches),
+        ..subject
+    });
+    let open = partial.findings.iter().filter(|f| f.rule == "no-fault-run");
+    let open: Vec<_> = open.map(|f| f.message.as_str()).collect();
+    assert_eq!(open.len(), 3, "{open:?}");
+    assert!(open[0].contains("nodes shorted"));
+    assert!(open[1].contains("connection open"));
+    assert!(open[2].contains("lost its supply"));
+    // The ends of a range of supplies need runs of their own.
+    let volts = |v: f64| ElectricPotential::from_base(v);
+    let point = OperatingPoint {
+        supply: volts(48.),
+        devices: &e.devices,
+        faults: Some(&result),
+    };
+    let one = review_supply_range([volts(48.), volts(48.)], &[point]);
+    assert!(one.findings.iter().any(|f| f.parts == ["Q3"]));
+    assert!(one.findings.iter().all(|f| f.verdict == Verdict::Found));
+    // A run without a fault does not count for an end, and points inside the range do count.
+    let nominal = campaign.run(start, [Fault::None]).unwrap();
+    let calm = |supply| OperatingPoint {
+        supply: volts(supply),
+        devices: &e.devices,
+        faults: Some(&nominal),
+    };
+    let wide = review_supply_range([volts(40.), volts(60.)], &[calm(40.), point, calm(60.)]);
+    let count = |v: Verdict| wide.findings.iter().filter(|f| f.verdict == v).count();
+    assert_eq!(count(Verdict::Open), 2);
+    assert!(wide.findings.iter().any(|f| f.parts == ["Q3"]));
+    let outside = review_supply_range([volts(60.), volts(80.)], &[point]);
+    assert!(outside.findings.iter().all(|f| f.verdict == Verdict::Open));
+    let higher = OperatingPoint {
+        supply: volts(60.),
+        faults: None,
+        ..point
+    };
+    let range = review_supply_range([volts(48.), volts(60.)], &[point, higher]);
+    let open = range.findings.iter().filter(|f| f.verdict == Verdict::Open);
+    let open: Vec<_> = open.collect();
+    assert_eq!(open.len(), 1);
+    assert_eq!(open[0].evidence[0].value.unwrap().to_string(), "60 V");
     // With logic that keeps the pair apart the margin is only a warning, and the pair is no
     // finding any more. A clamp gives the coil its path.
     let clamped = example(1., true);
