@@ -6,7 +6,7 @@ use electra_circuit::transient::circuit::qualify::{
 use electra_circuit::transient::circuit::{
     CapacitanceCurve, CircuitError, GROUND, Inductor, Level, Node, Switch, SwitchedNetlist,
 };
-use electra_circuit::transient::{Capacitance, Inductance, Time};
+use electra_circuit::transient::{Capacitance, Inductance, Instant, Time};
 use electra_circuit::{ElectricCurrent, ElectricPotential, ElectricalImpedance};
 
 fn volt(v: f64) -> ElectricPotential {
@@ -26,6 +26,10 @@ fn farad(c: f64) -> Capacitance {
 }
 fn ns(t: f64) -> Time {
     Time::from_base(t * 1e-9)
+}
+/// Instant in nanoseconds.
+fn since(t: f64) -> Instant {
+    Instant::new(ns(t)).unwrap()
 }
 
 /// Transistor with a constant output capacitance.
@@ -484,7 +488,7 @@ fn single_faults_show_what_the_nominal_run_does_not() {
         c.fault
             == Fault::Shorted {
                 switch: buck.low.channel,
-                from: ns(255.),
+                from: since(255.),
             }
     };
     let bad = report.cases.iter().find(shorted).unwrap();
@@ -531,7 +535,7 @@ fn a_check_ends_the_fault_after_its_delay() {
     };
     let fault = Fault::Shorted {
         switch: buck.low.channel,
-        from: ns(255.),
+        from: since(255.),
     };
     let report = campaign.run(start, [Fault::None, fault]).unwrap();
     assert_eq!(report.cases[0].check, None);
@@ -578,7 +582,7 @@ fn a_stop_leaves_the_coil_to_the_reverse_conduction() {
         step: ns(1.),
         length: ns(2000.),
     };
-    let stops = campaign.stops([ns(0.), ns(1000.)], 20);
+    let stops = campaign.stops([since(0.), since(1000.)], 20);
     let report = campaign.run(start, stops).unwrap();
     assert_eq!(report.cases.len(), 20);
     assert!(report.beyond(&buck.devices).is_empty());
@@ -601,7 +605,7 @@ fn a_stop_leaves_the_coil_to_the_reverse_conduction() {
         step: ns(1.),
         length: ns(400.),
     };
-    let report = bare.run([0.], [Fault::None, Fault::Stop { at: ns(100.) }]);
+    let report = bare.run([0.], [Fault::None, Fault::Stop { at: since(100.) }]);
     let report = report.unwrap();
     assert_eq!(report.cases[0].error, None);
     assert_eq!(
@@ -648,7 +652,7 @@ fn shifted_and_delayed_edges_keep_whole_pulses() {
             Fault::Stuck {
                 switch,
                 on: true,
-                from: ns(10.),
+                from: since(10.),
             },
             90.,
         ),
@@ -656,18 +660,18 @@ fn shifted_and_delayed_edges_keep_whole_pulses() {
             Fault::Stuck {
                 switch,
                 on: false,
-                from: ns(50.),
+                from: since(50.),
             },
             10.,
         ),
         (
             Fault::Shorted {
                 switch,
-                from: ns(60.),
+                from: since(60.),
             },
             60.,
         ),
-        (Fault::Stop { at: ns(60.) }, 20.),
+        (Fault::Stop { at: since(60.) }, 20.),
     ];
     let list = faults.iter().map(|f| f.0.clone());
     let report = campaign.run([10.], list).unwrap();
@@ -1378,11 +1382,11 @@ fn a_shorted_and_a_broken_load_match_their_closed_forms() {
     let short = Fault::Bridged {
         nodes: [load, GROUND],
         through: ohm(0.02),
-        from: ns(300.),
+        from: since(300.),
     };
     let open = Fault::Broken {
         resistor: lead,
-        from: ns(300.),
+        from: since(300.),
     };
     let report = campaign
         .run(start, [Fault::None, short, open.clone()])
@@ -1424,12 +1428,12 @@ fn a_shorted_and_a_broken_load_match_their_closed_forms() {
     // A fault after the end of the run is no fault, nor is one of no switch.
     let late = Fault::Broken {
         resistor: lead,
-        from: ns(800.),
+        from: since(800.),
     };
     assert!(campaign.run(start, [late]).is_err());
     let nobody = Fault::Dropped {
         switches: Vec::new(),
-        from: ns(0.),
+        from: since(0.),
     };
     assert_eq!(campaign.run(start, [nobody]), Err(CircuitError::Connection));
     // Parts of another netlist are refused.
@@ -1438,7 +1442,7 @@ fn a_shorted_and_a_broken_load_match_their_closed_forms() {
     let bad = Fault::Bridged {
         nodes: [far, GROUND],
         through: ohm(1.),
-        from: ns(0.),
+        from: since(0.),
     };
     assert_eq!(campaign.run(start, [bad]), Err(CircuitError::Connection));
 }
@@ -1461,16 +1465,16 @@ fn a_driver_without_supply_ignores_the_pattern_and_the_stop_plan() {
     let from = ns(100.);
     let one = Fault::Dropped {
         switches: vec![buck.high.channel],
-        from,
+        from: Instant::new(from).unwrap(),
     };
     let stuck = Fault::Stuck {
         switch: buck.high.channel,
         on: false,
-        from,
+        from: Instant::new(from).unwrap(),
     };
     let all = Fault::Dropped {
         switches: both,
-        from,
+        from: Instant::new(from).unwrap(),
     };
     let report = campaign.run(start, [one, stuck, all.clone()]).unwrap();
     assert_eq!(report.cases[0].stress, report.cases[1].stress);
@@ -1529,7 +1533,7 @@ fn a_broken_connection_of_a_coil_ends_the_run_and_charge_counts_both_directions(
         };
         let broken = Fault::Broken {
             resistor: lead,
-            from: ns(300.),
+            from: since(300.),
         };
         let report = campaign.run([-1.], [Fault::None, broken]).unwrap();
         let charge = report.cases[0].stress[0].charge.into_base();

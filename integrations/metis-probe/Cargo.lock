@@ -526,6 +526,7 @@ dependencies = [
  "athena-core",
  "electra-ac",
  "electra-network",
+ "horae-time",
  "tyche-core",
 ]
 
@@ -938,6 +939,16 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "6303bc9732ae41b04cb554b844a762b4115a61bfaa81e3e83050991eeb56863f"
 dependencies = [
  "digest",
+]
+
+[[package]]
+name = "horae-time"
+version = "0.10.2"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "1006da67dd71f4cd618de0644b35eff7bd2d373f0ac28053d5b52a50d9383b65"
+dependencies = [
+ "aequitas 0.14.4",
+ "eunomia 0.14.1",
 ]
 
 [[package]]

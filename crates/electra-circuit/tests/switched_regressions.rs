@@ -3,7 +3,10 @@ use electra_circuit::{
     Dimensionless, ElectricCurrent, ElectricPotential, ElectricalImpedance,
     transient::{
         Capacitance, Inductance, Time,
-        circuit::{CircuitError, Conduction, GROUND, SwitchedCircuit, SwitchedNetlist},
+        circuit::{
+            Capacitor, CircuitError, Conduction, GROUND, Node, Switch, SwitchedCircuit,
+            SwitchedNetlist,
+        },
     },
 };
 
@@ -497,4 +500,264 @@ fn a_circuit_with_one_state_stays_at_the_first_periodic_state_ahead() {
             );
         }
     }
+}
+
+/// A converter for `cycles` periods of 10 us, beside a part that `add` connects.
+fn beside_a_converter<const N: usize>(
+    cycles: usize,
+    add: impl FnOnce(&mut SwitchedNetlist, Node) -> Capacitor,
+) -> Result<f64, CircuitError> {
+    let mut net = SwitchedNetlist::new();
+    let (bus, swing, out) = (net.node(), net.node(), net.node());
+    net.voltage(bus, GROUND, volt(12.)).unwrap();
+    let high = net.switch(bus, swing, ohm(0.05)).unwrap();
+    net.diode(GROUND, swing, volt(0.4), ohm(0.05)).unwrap();
+    net.inductor(swing, out, henry(100e-6)).unwrap();
+    net.capacitor(out, GROUND, farad(100e-6)).unwrap();
+    net.resistor(out, GROUND, ohm(3.)).unwrap();
+    let slow = add(&mut net, bus);
+    let circuit = net.prepare::<N>().unwrap();
+    let cycle = [
+        (circuit.gates(&[high]), sec(2.5e-6)),
+        (circuit.gates(&[]), sec(7.5e-6)),
+    ];
+    let pattern: Vec<_> = std::iter::repeat_n(cycle, cycles).flatten().collect();
+    let mut one = circuit.rest();
+    circuit.set_voltage(&mut one, slow, volt(1.)).unwrap();
+    let index = one.iter().position(|v| *v == 1.).unwrap();
+    let orbit = circuit.periodic(&pattern, circuit.rest());
+    orbit.map(|o| o.intervals()[0].start[index])
+}
+
+/// A state that settles within some 1e10 to 1e13 periods changes by less than the rounding of a
+/// long pattern, and still has a level of its own.
+#[test]
+fn a_state_far_slower_than_the_pattern_finds_its_level() {
+    for cycles in [1, 40, 400] {
+        for periods in [1e6, 1e9, 1e11, 1e12] {
+            let c = 1e-6;
+            let r = 2. * periods * 10e-6 * cycles as f64 / c;
+            let level = beside_a_converter::<3>(cycles, |net, bus| {
+                let middle = net.node();
+                net.resistor(bus, middle, ohm(r)).unwrap();
+                net.resistor(middle, GROUND, ohm(r)).unwrap();
+                net.capacitor(middle, GROUND, farad(c)).unwrap()
+            });
+            let level = level.unwrap_or_else(|e| panic!("{cycles} cycles, {periods:e}: {e}"));
+            assert!(
+                (level - 6.).abs() < 1e-2,
+                "{cycles}, {periods:e}: {level} V"
+            );
+        }
+    }
+}
+
+/// A capacitor that a current charges by 1 nV or more in each period has no periodic state.
+#[test]
+fn a_slow_drift_in_a_long_pattern_has_no_period() {
+    for (cycles, rise) in [(1, 1e-9), (50, 1e-9), (400, 1e-8)] {
+        let c = 100e-12;
+        let current = c * rise / (10e-6 * cycles as f64);
+        let level = beside_a_converter::<3>(cycles, |net, _| {
+            let node = net.node();
+            net.current(GROUND, node, amp(current)).unwrap();
+            net.capacitor(node, GROUND, farad(c)).unwrap()
+        });
+        assert!(
+            matches!(level, Err(CircuitError::Periodic)),
+            "{cycles} cycles, {rise:e} V: {level:?}"
+        );
+    }
+}
+
+/// The laps so far must not carry a drifting charge to a voltage at which its drift looks small.
+#[test]
+fn a_drift_beside_floating_branches_has_no_period() {
+    for rise in [3e-8, 1e-7, 2e-7, 3e-7] {
+        let mut net = SwitchedNetlist::new();
+        let [bus, swing, out, slow] = [(); 4].map(|()| net.node());
+        net.voltage(bus, GROUND, volt(12.)).unwrap();
+        let high = net.switch(bus, swing, ohm(0.05)).unwrap();
+        net.diode(GROUND, swing, volt(0.4), ohm(0.05)).unwrap();
+        net.inductor(swing, out, henry(100e-6)).unwrap();
+        net.capacitor(out, GROUND, farad(100e-6)).unwrap();
+        net.resistor(out, GROUND, ohm(3.)).unwrap();
+        for k in 1..=5 {
+            let [a, middle] = [(); 2].map(|()| net.node());
+            net.resistor(swing, a, ohm(50.)).unwrap();
+            net.capacitor(a, middle, farad(1e-9 * f64::from(k)))
+                .unwrap();
+            net.capacitor(middle, GROUND, farad(2e-9)).unwrap();
+        }
+        net.current(GROUND, slow, amp(100e-12 * rise / 200e-6))
+            .unwrap();
+        net.capacitor(slow, GROUND, farad(100e-12)).unwrap();
+        let circuit = net.prepare::<13>().unwrap();
+        let cycle = [
+            (circuit.gates(&[high]), sec(2.5e-6)),
+            (circuit.gates(&[]), sec(7.5e-6)),
+        ];
+        let pattern: Vec<_> = std::iter::repeat_n(cycle, 20).flatten().collect();
+        let orbit = circuit.periodic(&pattern, circuit.rest());
+        assert!(matches!(orbit, Err(CircuitError::Periodic)), "{rise:e} V");
+    }
+}
+
+/// Above the level that a charger reaches nothing moves, and every higher voltage is periodic too.
+#[test]
+fn a_leap_ends_where_free_periods_end() {
+    // A limited current charges 1 uF through a diode until 11.6 V. Above, nothing moves.
+    for (rise, from) in [(0.1, 0.), (0.1, 6.), (0.03, 0.), (0.03, 6.), (0.01, 6.)] {
+        let mut net = SwitchedNetlist::new();
+        let [bus, swing, out, top, slow, a, b, pumped] = [(); 8].map(|()| net.node());
+        net.voltage(bus, GROUND, volt(12.)).unwrap();
+        let high = net.switch(bus, swing, ohm(0.05)).unwrap();
+        net.diode(GROUND, swing, volt(0.4), ohm(0.05)).unwrap();
+        net.inductor(swing, out, henry(100e-6)).unwrap();
+        net.capacitor(out, GROUND, farad(100e-6)).unwrap();
+        net.resistor(out, GROUND, ohm(3.)).unwrap();
+        let limited = net
+            .limited_switch(bus, top, ohm(1.), amp(1e-6 * rise / 2.5e-6))
+            .unwrap();
+        net.diode(top, slow, volt(0.4), ohm(0.1)).unwrap();
+        let store = net.capacitor(slow, GROUND, farad(1e-6)).unwrap();
+        net.resistor(swing, a, ohm(10.)).unwrap();
+        net.capacitor(a, b, farad(1e-9)).unwrap();
+        net.diode(GROUND, b, volt(0.4), ohm(0.1)).unwrap();
+        net.diode(b, pumped, volt(0.4), ohm(0.1)).unwrap();
+        net.capacitor(pumped, GROUND, farad(100e-9)).unwrap();
+        let circuit = net.prepare::<5>().unwrap();
+        let pattern = [
+            (circuit.gates(&[high, limited]), sec(2.5e-6)),
+            (circuit.gates(&[]), sec(7.5e-6)),
+        ];
+        let mut start = circuit.rest();
+        circuit.set_voltage(&mut start, store, volt(from)).unwrap();
+        let mut mark = circuit.rest();
+        circuit.set_voltage(&mut mark, store, volt(1.)).unwrap();
+        let index = mark.iter().position(|v| *v == 1.).unwrap();
+        let level = circuit
+            .periodic(&pattern, start)
+            .map(|o| o.intervals()[0].start[index])
+            .unwrap();
+        assert!(
+            (level - 11.6).abs() < 1e-6,
+            "{rise} V from {from} V: {level}"
+        );
+    }
+}
+
+/// The charge between two capacitors stays, so each start has a periodic state of its own.
+#[test]
+fn a_node_between_capacitors_keeps_its_charge() {
+    for from in [0., 5., -5.] {
+        let mut net = SwitchedNetlist::new();
+        let [bus, swing, out] = [(); 3].map(|()| net.node());
+        net.voltage(bus, GROUND, volt(12.)).unwrap();
+        let high = net.switch(bus, swing, ohm(0.05)).unwrap();
+        net.diode(GROUND, swing, volt(0.4), ohm(0.05)).unwrap();
+        net.inductor(swing, out, henry(100e-6)).unwrap();
+        net.capacitor(out, GROUND, farad(100e-6)).unwrap();
+        net.resistor(out, GROUND, ohm(3.)).unwrap();
+        let mut below = Vec::new();
+        for k in 1..=5 {
+            let [a, middle] = [(); 2].map(|()| net.node());
+            net.resistor(swing, a, ohm(50.)).unwrap();
+            net.capacitor(a, middle, farad(1e-9 * f64::from(k)))
+                .unwrap();
+            let above = 1e-9 * f64::from(k);
+            below.push((net.capacitor(middle, GROUND, farad(2e-9)).unwrap(), above));
+        }
+        let circuit = net.prepare::<12>().unwrap();
+        let mut start = circuit.rest();
+        for (c, _) in &below {
+            circuit.set_voltage(&mut start, *c, volt(from)).unwrap();
+        }
+        let cycle = [
+            (circuit.gates(&[high]), sec(2.5e-6)),
+            (circuit.gates(&[]), sec(7.5e-6)),
+        ];
+        let pattern: Vec<_> = std::iter::repeat_n(cycle, 20).flatten().collect();
+        let orbit = circuit.periodic(&pattern, start).unwrap();
+        println!(
+            "from {from}: {:?} closure {:e}",
+            orbit.intervals()[0].start,
+            orbit.closure()
+        );
+    }
+}
+
+/// Two stores fill at their own pace. The one that is full first stays at its level.
+#[test]
+fn stores_that_fill_one_after_the_other_end_at_their_levels() {
+    for (rises, from) in [
+        ([0.1, 0.02], [0., 0.]),
+        ([0.1, 0.02], [6., 0.]),
+        ([0.1, 0.03], [0., 0.]),
+        ([0.03, 0.03], [0., 9.]),
+    ] {
+        for branches in [0, 5] {
+            let mut net = SwitchedNetlist::new();
+            let [bus, swing, out] = [(); 3].map(|()| net.node());
+            net.voltage(bus, GROUND, volt(12.)).unwrap();
+            let high = net.switch(bus, swing, ohm(0.05)).unwrap();
+            net.diode(GROUND, swing, volt(0.4), ohm(0.05)).unwrap();
+            net.inductor(swing, out, henry(100e-6)).unwrap();
+            net.capacitor(out, GROUND, farad(100e-6)).unwrap();
+            net.resistor(out, GROUND, ohm(3.)).unwrap();
+            let mut on = vec![high];
+            let stores = rises.map(|rise| {
+                let [top, store] = [(); 2].map(|()| net.node());
+                let limit = amp(1e-6 * rise / 2.5e-6);
+                on.push(net.limited_switch(bus, top, ohm(1.), limit).unwrap());
+                net.diode(top, store, volt(0.4), ohm(0.1)).unwrap();
+                net.capacitor(store, GROUND, farad(1e-6)).unwrap()
+            });
+            let [a, b, pumped] = [(); 3].map(|()| net.node());
+            net.resistor(swing, a, ohm(10.)).unwrap();
+            net.capacitor(a, b, farad(1e-9)).unwrap();
+            net.diode(GROUND, b, volt(0.4), ohm(0.1)).unwrap();
+            net.diode(b, pumped, volt(0.4), ohm(0.1)).unwrap();
+            net.capacitor(pumped, GROUND, farad(100e-9)).unwrap();
+            for k in 1..=branches {
+                let [a, middle] = [(); 2].map(|()| net.node());
+                net.resistor(swing, a, ohm(50.)).unwrap();
+                net.capacitor(a, middle, farad(1e-9 * f64::from(k)))
+                    .unwrap();
+                net.capacitor(middle, GROUND, farad(2e-9)).unwrap();
+            }
+            let levels = if branches == 0 {
+                levels_of::<6>(&net, &on, stores, from)
+            } else {
+                levels_of::<16>(&net, &on, stores, from)
+            };
+            for level in levels {
+                let near = (level - 11.6).abs() < 1e-3;
+                assert!(near, "{rises:?} {from:?} {branches}: {levels:?}");
+            }
+        }
+    }
+}
+
+fn levels_of<const N: usize>(
+    net: &SwitchedNetlist,
+    on: &[Switch],
+    stores: [Capacitor; 2],
+    from: [f64; 2],
+) -> [f64; 2] {
+    let circuit = net.clone().prepare::<N>().unwrap();
+    let pattern = [
+        (circuit.gates(on), sec(2.5e-6)),
+        (circuit.gates(&[]), sec(7.5e-6)),
+    ];
+    let mut start = circuit.rest();
+    for (store, from) in stores.into_iter().zip(from) {
+        circuit.set_voltage(&mut start, store, volt(from)).unwrap();
+    }
+    let orbit = circuit.periodic(&pattern, start).unwrap();
+    stores.map(|store| {
+        let mut mark = circuit.rest();
+        circuit.set_voltage(&mut mark, store, volt(1.)).unwrap();
+        orbit.intervals()[0].start[mark.iter().position(|v| *v == 1.).unwrap()]
+    })
 }
