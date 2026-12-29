@@ -48,17 +48,17 @@ The review reports a closing whose voltage changes by more than a fifth of the l
 
 A stuck gate is seen by the interlock. A shorted transistor is not, as in hardware. A run in which a coil current loses its path ends with `CircuitError::InterruptedCurrent`, which is a result of its own.
 
-A load, a cable and a driver fail as well. `Fault::Bridged` joins two nodes, such as those of a shorted load. `Fault::Broken` opens the connection that a resistor stands for, such as the lead of a load. `Fault::Dropped` pulls the gates of one driver low, whatever the pattern and the stop plan ask, as a driver does that loses its supply. Give each at even instants over a period. The review names each kind that no run contains.
+A load, a cable and a driver fail as well. `Fault::Bridged` joins two nodes, such as those of a shorted load. `Fault::Broken` opens the connection that a resistor stands for, such as the lead of a load. The nodes behind it need a path to the reference of their own. `Fault::Dropped` pulls the gates of one driver low, whatever the pattern and the stop plan ask, as a driver does that loses its supply. Give each at even instants over a period. The review names each kind that no run contains.
 
 Give every part that conducts a `Device`, clamps and the output stage included, and report all of them. A list of some parts hides the others.
 
 ## Supply range
 
-Stresses under a fault do not scale with the supply. The drops of diodes stay the same, output capacitances fall with the voltage, and channels saturate. `review_supply_range` asks for a campaign at both ends of a stated range and reports each part beyond its rating there. In a pair of transistors in series, give the two parts different capacitances and gate delays, since equal ones share the voltage by construction.
+Stresses under a fault do not scale with the supply. The drops of diodes stay the same, output capacitances fall with the voltage, and channels saturate. `review_supply_range` asks for runs with faults at both ends of a stated range, and reports each part beyond its rating and each run that ends early at any point within it. In a pair of transistors in series, give the two parts different capacitances and gate delays, since equal ones share the voltage by construction.
 
 ## Clamps
 
-`Stress` gives the largest current, the time above the limit, the heat and the charge of each part. Compare the largest current in normal operation with the repetitive rating and that of a single fault with the surge rating of the data sheet for its length. The model has no recovery of a junction diode. `Stress::charge` times the reverse voltage bounds what it costs. If that is not small, use a diode without stored charge, or a model with recovery from the [device library](semiconductor-models.md).
+`Stress` gives the largest current, the time above the limit, the heat and the charge of each part. Compare the largest current in normal operation with the repetitive rating and that of a single fault with the surge rating of the data sheet for its length. The model has no recovery of a junction diode. For a `Device` of that diode alone, `Stress::charge` times the reverse voltage bounds what it costs. If that is not small, use a diode without stored charge, or a model with recovery from the [device library](semiconductor-models.md).
 
 ## Assumed values
 
@@ -68,7 +68,6 @@ Stresses under a fault do not scale with the supply. The drops of diodes stay th
 
 - Switches change at once. Add half of the rise time to the edges, and the turn-off time to the mismatch.
 - `shorts` and `stranded` read connections. A switch in its current limit counts as closed.
-- `Fault::Broken` leaves 1e9 times the resistance, so that no node floats.
 - A campaign has single faults. Run two at once by giving the second one as part of the pattern or the netlist.
 - `Fault::Shorted` puts the resistance of the channel in parallel without a current limit. A part that fails open is `Fault::Stuck` with `on: false`, with its reverse conduction still there.
 - Capacitors, coils and resistors have no automatic coverage check. Give them a `Device` where their rating matters.

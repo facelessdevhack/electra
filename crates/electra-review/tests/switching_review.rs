@@ -227,8 +227,8 @@ fn a_driver_error_a_missing_path_and_a_fault_are_errors() {
     let open = partial.findings.iter().filter(|f| f.rule == "no-fault-run");
     let open: Vec<_> = open.map(|f| f.message.as_str()).collect();
     assert_eq!(open.len(), 3, "{open:?}");
-    assert!(open[0].contains("load shorted"));
-    assert!(open[1].contains("load disconnected"));
+    assert!(open[0].contains("nodes shorted"));
+    assert!(open[1].contains("connection open"));
     assert!(open[2].contains("lost its supply"));
     // The ends of a range of supplies need runs of their own.
     let volts = |v: f64| ElectricPotential::from_base(v);
@@ -240,6 +240,19 @@ fn a_driver_error_a_missing_path_and_a_fault_are_errors() {
     let one = review_supply_range([volts(48.), volts(48.)], &[point]);
     assert!(one.findings.iter().any(|f| f.parts == ["Q3"]));
     assert!(one.findings.iter().all(|f| f.verdict == Verdict::Found));
+    // A run without a fault does not count for an end, and points inside the range do count.
+    let nominal = campaign.run(start, [Fault::None]).unwrap();
+    let calm = |supply| OperatingPoint {
+        supply: volts(supply),
+        devices: &e.devices,
+        faults: Some(&nominal),
+    };
+    let wide = review_supply_range([volts(40.), volts(60.)], &[calm(40.), point, calm(60.)]);
+    let count = |v: Verdict| wide.findings.iter().filter(|f| f.verdict == v).count();
+    assert_eq!(count(Verdict::Open), 2);
+    assert!(wide.findings.iter().any(|f| f.parts == ["Q3"]));
+    let outside = review_supply_range([volts(60.), volts(80.)], &[point]);
+    assert!(outside.findings.iter().all(|f| f.verdict == Verdict::Open));
     let higher = OperatingPoint {
         supply: volts(60.),
         faults: None,

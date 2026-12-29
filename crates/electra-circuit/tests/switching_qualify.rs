@@ -1395,13 +1395,36 @@ fn a_shorted_and_a_broken_load_match_their_closed_forms() {
     // The current ends with the connection; 1 nF then rises by the drop on the switch.
     let wanted = whole * 300e-9 + 1e-9 * whole * 0.05;
     assert!((charge(broken) / wanted - 1.).abs() < 1e-4, "{broken:?}");
-    // The connection itself carries nothing once the added switch has taken its place.
+    // The connection carries its current until then, and a check of it does not fail before.
+    let checks = [Check {
+        from: ns(100.),
+        until: ns(200.),
+        level: Level::Current(lead.into(), amp(1.)),
+        above: true,
+    }];
     let watched = Campaign {
         devices: &other,
+        protection: Protection {
+            checks: &checks,
+            ..Protection::default()
+        },
         ..campaign
     };
-    let lead = watched.run(start, [open]).unwrap().cases[0].stress[1];
-    assert!(charge(lead) < 1e-6 * charge(broken));
+    let case = &watched.run(start, [open]).unwrap().cases[0];
+    assert_eq!(case.stopped, None);
+    assert!((case.stress[1].current.into_base() / whole - 1.).abs() < 1e-5);
+    assert!((charge(case.stress[1]) / (whole * 300e-9) - 1.).abs() < 1e-5);
+    // A fault after the end of the run is no fault, nor is one of no switch.
+    let late = Fault::Broken {
+        resistor: lead,
+        from: ns(800.),
+    };
+    assert!(campaign.run(start, [late]).is_err());
+    let nobody = Fault::Dropped {
+        switches: Vec::new(),
+        from: ns(0.),
+    };
+    assert_eq!(campaign.run(start, [nobody]), Err(CircuitError::Connection));
     // Parts of another netlist are refused.
     let mut foreign = SwitchedNetlist::new();
     let far = std::array::from_fn::<_, 9, _>(|_| foreign.node())[8];
@@ -1470,4 +1493,43 @@ fn a_driver_without_supply_ignores_the_pattern_and_the_stop_plan() {
     assert_eq!(held.cases[0].check, Some(0));
     let rest = held.cases[0].stress[1].heat.into_base();
     assert!((rest / heat(2) - 1.).abs() < 1e-9);
+}
+
+#[test]
+fn a_broken_connection_of_a_coil_ends_the_run_and_charge_counts_both_directions() {
+    let mut net = SwitchedNetlist::new();
+    let [bus, node, end] = std::array::from_fn(|_| net.node());
+    net.voltage(bus, GROUND, volt(4.)).unwrap();
+    let feed = net.switch(bus, node, ohm(1e-6)).unwrap();
+    let coil = net.inductor(node, end, henry(1e-6)).unwrap();
+    let lead = net.resistor(end, GROUND, ohm(1e-6)).unwrap();
+    let rating = Rating {
+        voltage: volt(60.),
+        current: amp(10.),
+        spike: Time::default(),
+    };
+    let devices = [net.device("coil", &[coil.into()], rating).unwrap()];
+    let gates = Timeline::periodic(&[window(feed, 0., 1900.)], ns(2000.), 1).unwrap();
+    // From -1 A to 3 A in a microsecond: 1/8 and 9/8 of a microcoulomb.
+    for step in [1000., 170., 10.] {
+        let campaign = Campaign {
+            net: &net,
+            gates: &gates,
+            devices: &devices,
+            protection: Protection::default(),
+            step: ns(step),
+            length: ns(1000.),
+        };
+        let broken = Fault::Broken {
+            resistor: lead,
+            from: ns(300.),
+        };
+        let report = campaign.run([-1.], [Fault::None, broken]).unwrap();
+        let charge = report.cases[0].stress[0].charge.into_base();
+        assert!((charge / 1.25e-6 - 1.).abs() < 1e-4, "{charge}");
+        assert_eq!(
+            report.cases[1].error,
+            Some(CircuitError::InterruptedCurrent)
+        );
+    }
 }

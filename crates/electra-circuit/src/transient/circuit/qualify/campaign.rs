@@ -65,7 +65,8 @@ pub enum Fault {
         from: Time,
     },
     /// A connection opens: a lead, a connector or a fuse, given by the resistor that stands
-    /// for it. From then on it has [`BROKEN`] times its resistance.
+    /// for it. The gap lies at its second end. A coil that loses its path this way ends the
+    /// run with [`CircuitError::InterruptedCurrent`].
     Broken {
         /// The connection.
         resistor: Resistor,
@@ -87,8 +88,9 @@ pub enum Fault {
     },
 }
 
-/// Resistance of a [`Fault::Broken`] connection over its own one.
-pub const BROKEN: f64 = 1e9;
+/// Share of the resistance of a connection that the switch at its gap has until a
+/// [`Fault::Broken`] opens it.
+const GAP: f64 = 1e-6;
 
 /// Comparator that the controller reads: the condition has to hold at some instant from
 /// `from` to `until`. With both equal, it has to hold then. The end lies after time zero and
@@ -436,10 +438,11 @@ impl Campaign<'_> {
     /// that change the circuit.
     fn beside(&self, fault: &Fault) -> Result<Option<SwitchedNetlist>, CircuitError> {
         let missing = CircuitError::Connection;
-        let mut net = self.net.clone();
+        let mut net;
         match *fault {
             Fault::Shorted { switch, .. } => {
-                let mut own = *net.switches.get(switch.0).ok_or(missing)?;
+                let mut own = *self.net.switches.get(switch.0).ok_or(missing)?;
+                net = self.net.clone();
                 own.value.limit = None;
                 net.switches.push(own);
             }
@@ -448,15 +451,19 @@ impl Campaign<'_> {
                 through,
                 ..
             } => {
+                net = self.net.clone();
                 net.switch(a, b, through)?;
             }
             Fault::Broken { resistor, .. } => {
-                // The switch carries the connection until it opens.
+                net = self.net.clone();
+                // A node in the connection, and a switch from there to its second end.
+                let gap = net.node();
                 let own = net.resistors.get_mut(resistor.0).ok_or(missing)?;
-                let ends = own.ends.map(Node);
-                let on = ElectricalImpedance::from_base(1. / own.value.into_base());
-                own.value = ElectricConductance::from_base(own.value.into_base() / BROKEN);
-                net.switch(ends[0], ends[1], on)?;
+                let whole = 1. / own.value.into_base();
+                let end = std::mem::replace(&mut own.ends[1], gap.0);
+                own.value = ElectricConductance::from_base(1. / (whole * (1. - GAP)));
+                let on = ElectricalImpedance::from_base(whole * GAP);
+                net.switch(gap, Node(end), on)?;
             }
             _ => return Ok(None),
         }
@@ -499,14 +506,22 @@ impl Campaign<'_> {
             stuck: match &fault {
                 Fault::Stuck { switch, on, from } => vec![(switch.0, *on, *from)],
                 Fault::Dropped { switches, from } => {
-                    if switches.iter().any(|s| s.0 >= count) {
-                        return Err(CircuitError::Connection);
-                    }
                     switches.iter().map(|s| (s.0, false, *from)).collect()
                 }
                 _ => Vec::new(),
             },
         };
+        let named = match &fault {
+            Fault::Stuck { switch, .. } => std::slice::from_ref(switch),
+            Fault::Dropped { switches, .. } if switches.is_empty() => {
+                return Err(CircuitError::Connection);
+            }
+            Fault::Dropped { switches, .. } => switches,
+            _ => &[],
+        };
+        if named.iter().any(|s| s.0 >= count) {
+            return Err(CircuitError::Connection);
+        }
         for switch in self.gates.closed(zero) {
             gates.command[switch.0] = true;
         }
@@ -518,6 +533,11 @@ impl Campaign<'_> {
             | Fault::Dropped { from, .. } => Some(from),
             _ => None,
         };
+        // A fault after the end of the run would pass for one that does no harm.
+        let within = |from: &Time| *from < self.length;
+        if onset.as_ref().is_some_and(|from| !within(from)) {
+            return Err(CircuitError::Mode(ModeError::Interval));
+        }
         // State of the switch that [`Self::beside`] adds, after the onset.
         let added = match fault {
             Fault::Shorted { .. } | Fault::Bridged { .. } => Some(true),
