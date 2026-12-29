@@ -80,6 +80,14 @@ The search is Newton's method with exact slopes. The end of an interval moves wi
 
 Several patterns can meet the same conditions, because a ring reaches a level more than once. The result depends on the start values; take them from the lossless ring and check the durations. At a boundary where `Stage::clearing` sets a state to zero, conditions and returned states see the value before it. `reach` limits the change of an unknown per step.
 
+### Switching times of a circuit
+
+`Pattern` takes modes that are written down by hand. `Run::timed` does the same search for a circuit from a netlist, where diodes, current limits and curved capacitors change the mode on the way. A `Search` holds the gate pattern with the constant duration of each step, the share of every unknown in each step, and one `Aim` for each unknown: a voltage or a current at the end of a step. The state always is the periodic one.
+
+One pass through the period gives the state, the exact slope with the start state and the exact slope with every unknown, including the shift of each event. Newton's method then moves the start state and the times together. It needs no inner search for the periodic state at every trial of the times. If the events change too much from pass to pass, the search goes on from the periodic state of the times found so far. It returns `CircuitError::Times` when no times meet the aims and `CircuitError::Aims` when the parts of a search do not fit each other.
+
+An aim at a node with a fast ring on it can be met at several instants or at none. Use an output without the ring, or compare whole patterns with `periodic`, which has no such limit.
+
 ## Checks beyond the nominal run
 
 `transient::circuit::qualify` finds the switches that must not close together, compares gate times with the errors of a driver, follows coil currents without a path, holds the largest voltage and current of each part against its rating, and runs single faults. [Guide](switching-review.md)
@@ -100,6 +108,8 @@ Several patterns can meet the same conditions, because a ring reaches a level mo
 `crates/electra-circuit/tests/switched_modes.rs` compares a damped ring, a square-wave RC state and an RC charge with closed forms, checks that splitting an interval changes the result by rounding only, and checks that source energy equals dissipation in a periodic series RLC.
 
 `crates/electra-circuit/tests/switching_times.rs` finds the time of a half swing of an LC node and the two times of a swing that starts with a boost of the inductor current, and compares them with closed forms within 1e-18 s. It checks a periodic transition against `crossing`, the returned slopes against difference quotients, and that spare unknowns change least. It also covers an interval that must vanish, repeated conditions, and the errors for patterns without a solution, with a singular periodic state or with invalid numbers.
+
+`crates/electra-circuit/tests/circuit_times.rs` finds the four times of a half bridge whose output is moved by an inductor, with linear and with curved capacitance and clamp diodes, and checks the levels in a separate periodic run. It also covers a level that the circuit cannot reach and searches whose parts do not fit.
 
 `crates/electra-circuit/tests/burst_response.rs` compares burst waveforms, alone and in a train that overlaps, with ngspice-42 within 2e-4 V and 1e-5 A at 50 V drive. It checks the delivered figures against those of ngspice-47 and Xyce 7.10, and a burst that fills its period against the phasor of the AC port.
 
