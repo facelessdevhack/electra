@@ -519,13 +519,15 @@ impl PmutMembrane {
         let b_mech = (m_vac * self.omega_vac) / self.mechanical_q;
 
         // Effective volume-velocity area ratio for clamped mode shape:
-        // Circular W(r)=(1-(r/a)^2)^2 has mean deflection 1/3 => A_eff = A / 3.
-        // Square W(x,y)=cos^2*cos^2 has mean deflection 1/4 => A_eff = A / 4.
+        // Circular W(r)=(1-(r/a)^2)^2 has mean deflection alpha = 1/3 => A_eff = A / 3.
+        // Square W(x,y)=cos^2*cos^2 has mean deflection alpha = 1/4 => A_eff = A / 4.
+        // By electro-acoustic reciprocity (Q = A_eff * v_0), modal radiation impedance
+        // referenced to center velocity v_0 scales with A_eff^2 / A = alpha^2 * A!
         let area_factor = match self.geometry {
             PmutGeometry::Circular { .. } => 1.0 / 3.0,
             PmutGeometry::Square { .. } => 0.25,
         };
-        let a_rad = self.membrane_area().into_base() * area_factor;
+        let a_rad = self.membrane_area().into_base() * (area_factor * area_factor);
         let rho_f = fluid.density.into_base();
         let c_f = fluid.sound_speed.into_base();
         let sides = if fluid.double_sided { 2.0 } else { 1.0 };
@@ -534,11 +536,16 @@ impl PmutMembrane {
             let k_ac = omega / c_f;
             let ka2 = 2.0 * k_ac * self.equivalent_radius();
             let z0_ac = sides * rho_f * c_f * a_rad;
-            // Use Lamb added mass for low-ka consistency and baffled piston R_1(2ka) for radiation.
+            // Smoothly roll off Lamb's low-ka virtual added mass using the normalized
+            // baffled-piston reactance factor phi_X(2ka) = (3 pi / 4) * X_1(2ka) / (2ka),
+            // which equals 1.0 as ka -> 0 and decays smoothly as ka -> infinity without jumps.
             let m_added = summary.effective_mass.into_base() - m_vac;
-            let x_piston = z0_ac * piston_x1(ka2);
-            let x_eff = if ka2 < 0.5 { omega * m_added } else { x_piston };
-            (z0_ac * piston_r1(ka2), x_eff)
+            let phi_x = if ka2 < 1e-4 {
+                1.0 - (ka2 * ka2) / 15.0
+            } else {
+                (0.75 * PI) * piston_x1(ka2) / ka2
+            };
+            (z0_ac * piston_r1(ka2), omega * m_added * phi_x)
         } else {
             (0.0, 0.0)
         };
@@ -578,7 +585,7 @@ impl PmutMembrane {
             PmutGeometry::Circular { .. } => 1.0 / 3.0,
             PmutGeometry::Square { .. } => 0.25,
         };
-        let a_rad = self.membrane_area().into_base() * area_factor;
+        let a_rad = self.membrane_area().into_base() * (area_factor * area_factor);
         let rho_f = fluid.density.into_base();
         let c_f = fluid.sound_speed.into_base();
         let sides = if fluid.double_sided { 2.0 } else { 1.0 };
@@ -638,11 +645,12 @@ fn solve_vacuum_omega(geometry: PmutGeometry, d: f64, mu: f64, n_r: f64) -> Resu
 
             // For tau >= 0: at x1 = j_{0,1} = 2.4048255577, J_0 = 0 and J_1 > 0 => f > 0.
             // At x1 = 3.1962206166 (pure plate root for tau = 0), J_0 < 0 and f <= 0.
-            // For tau < 0: f(x1) crosses zero between j_{0,1} and j_{1,1} = 3.8317059702.
-            let mut lo = if tau >= 0.0 {
-                2.404_825_557_695_773
+            // For BUCKLE_CIRC < tau < 0: physical omega^2 > 0 requires x1 > sqrt(-tau),
+            // where f(sqrt(-tau)) > 0 and f(j_{1,1}) < 0 strictly!
+            let mut lo = if tau < 0.0 {
+                (-tau).sqrt().max(3.196_220_616_5)
             } else {
-                3.196_220_616_5
+                2.404_825_557_695_773
             };
             let mut hi = if tau >= 0.0 {
                 3.196_220_616_6
@@ -658,13 +666,18 @@ fn solve_vacuum_omega(geometry: PmutGeometry, d: f64, mu: f64, n_r: f64) -> Resu
                 hi
             } else {
                 if f_lo * f_hi > 0.0 {
-                    // Fallback scan on (0.1, 3.8317)
+                    // Fallback scan strictly within the physical omega^2 > 0 interval (scan_lo, j_{1,1}).
+                    let scan_lo = if tau < 0.0 {
+                        (-tau).sqrt() + 1e-12
+                    } else {
+                        0.05
+                    };
                     let mut found = None;
                     let steps = 200;
-                    let mut prev_x = 0.05;
+                    let mut prev_x = scan_lo;
                     let mut prev_f = eval_char(prev_x);
                     for i in 1..=steps {
-                        let x = 0.05 + (3.8317 - 0.05) * (i as f64 / steps as f64);
+                        let x = scan_lo + (3.8317 - scan_lo) * (i as f64 / steps as f64);
                         let fx = eval_char(x);
                         if prev_f * fx <= 0.0 {
                             found = Some((prev_x, x));

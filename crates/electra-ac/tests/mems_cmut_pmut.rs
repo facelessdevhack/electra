@@ -366,3 +366,81 @@ fn mutual_radiation_array_is_reciprocal_passive_and_matches_pritchard_limit() {
     assert!(ts.is_passive(1e-10));
     assert!(ts.max_reciprocity_error() < 1e-12);
 }
+
+#[test]
+fn pmut_radiation_impedance_is_continuous_across_ka_and_matches_monopole_power() {
+    let a = 50e-6;
+    let pmut = PmutMembrane::new(
+        PmutGeometry::Circular {
+            radius: Length::from_base(a),
+        },
+        &[
+            PmutLayer {
+                thickness: Length::from_base(2.0e-6),
+                youngs_modulus: ElasticModulus::from_base(160e9),
+                poisson_ratio: Dimensionless::from_base(0.22),
+                density: MassDensity::from_base(2330.0),
+                residual_stress: Stress::from_base(0.0),
+                piezo: None,
+            },
+            PmutLayer {
+                thickness: Length::from_base(1.0e-6),
+                youngs_modulus: ElasticModulus::from_base(340e9),
+                poisson_ratio: Dimensionless::from_base(0.24),
+                density: MassDensity::from_base(3260.0),
+                residual_stress: Stress::from_base(0.0),
+                piezo: Some(PiezoLayerSpec {
+                    e31_f_c_per_m2: -1.05,
+                    permittivity: Permittivity::from_base(10.5 * *VACUUM_PERMITTIVITY.as_base()),
+                }),
+            },
+        ],
+        Dimensionless::from_base(std::f64::consts::FRAC_1_SQRT_2),
+        Dimensionless::from_base(1000.0),
+        BimorphWiring::Parallel,
+    )
+    .unwrap();
+    let water = PmutFluidLoad::water();
+    // Check continuity across ka2 = 0.5 => f = 0.5 * c_f / (2 * TAU * a)
+    let f_cross = 0.5 * 1482.0 / (2.0 * TAU * a);
+    let PortImpedance::Finite(z_lo) = pmut
+        .impedance(Frequency::from_base(0.998 * f_cross), water)
+        .unwrap()
+    else {
+        panic!("expected finite");
+    };
+    let PortImpedance::Finite(z_hi) = pmut
+        .impedance(Frequency::from_base(1.002 * f_cross), water)
+        .unwrap()
+    else {
+        panic!("expected finite");
+    };
+    let rel_jump = (z_hi.into_base() - z_lo.into_base()).norm() / z_lo.into_base().norm();
+    assert!(
+        rel_jump < 0.02,
+        "discontinuous jump across ka2=0.5: rel_jump={rel_jump}, z_lo={:?}, z_hi={:?}",
+        z_lo.into_base(),
+        z_hi.into_base()
+    );
+
+    // Check low-ka monopole radiation resistance via to_bvd:
+    // For clamped circular plate W(r) = (1 - (r/a)^2)^2, A_eff = A/3,
+    // low-ka monopole radiation resistance is R_rad = (rho_f * omega^2 / (2 pi c_f)) * A_eff^2.
+    let bvd_vac = pmut.to_bvd(PmutFluidLoad::vacuum()).unwrap();
+    let bvd_wat = pmut.to_bvd(water).unwrap();
+    let summary = pmut.modal_summary(water).unwrap();
+    let eta = summary.transformer_ratio_n_per_v;
+    let r_rad_extracted = (bvd_wat.modes()[0].resistance.into_base()
+        - bvd_vac.modes()[0].resistance.into_base())
+        * eta
+        * eta;
+    let omega_r = TAU * summary.loaded_frequency.into_base();
+    let ka = (omega_r / 1482.0) * a;
+    let area = PI * a * a;
+    let a_eff = area / 3.0;
+    let r_rad_monopole = 998.0 * 1482.0 * (a_eff * a_eff / area) * (0.5 * ka * ka);
+    assert!(
+        (r_rad_extracted - r_rad_monopole).abs() / r_rad_monopole < 0.15,
+        "R_rad mismatch: extracted={r_rad_extracted} monopole={r_rad_monopole} (ka={ka})"
+    );
+}

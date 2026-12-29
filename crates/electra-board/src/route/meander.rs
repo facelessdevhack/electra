@@ -17,6 +17,18 @@ pub enum BendStyle {
     Euler,
 }
 
+/// Lateral side on which meander lobes protrude relative to the `start -> end` axis.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum MeanderSide {
+    /// Alternate `+y` (left) and `-y` (right) lobes for a balanced symmetric footprint.
+    #[default]
+    Alternating,
+    /// All lobes protrude strictly to the left (`+y` normal) of `start -> end`.
+    Left,
+    /// All lobes protrude strictly to the right (`-y` normal) of `start -> end`.
+    Right,
+}
+
 /// Specification for synthesizing an active serpentine / trombone delay-line meander.
 #[derive(Clone, Copy, Debug)]
 pub struct MeanderSpec {
@@ -90,8 +102,23 @@ pub fn polyline_length(points: &[Point]) -> Length {
     length_from_nm(polyline_length_nm(points))
 }
 
-/// Synthesize a smooth serpentine / trombone meander matching `spec.target_length`.
+/// Synthesize a smooth serpentine / trombone meander matching `spec.target_length` with
+/// alternating symmetric lobes on both sides of `start -> end`.
 pub fn synthesize_meander(spec: MeanderSpec) -> Result<SynthesizedMeander, MeanderError> {
+    synthesize_meander_sided(spec, MeanderSide::Alternating)
+}
+
+/// Synthesize a smooth serpentine / trombone meander matching `spec.target_length` on the
+/// specified lateral [`MeanderSide`] (`Left` / `Right` keep all phase-matching bumps strictly
+/// outward away from an adjacent differential-pair rail).
+///
+/// Automatically uses a smooth symmetric shallow arc-bump (`+theta, -2*theta, +theta`,
+/// `theta in (0, pi/2)`) when the required extra length is smaller than one full 180-degree
+/// trombone lobe, avoiding overshoot on small skew-matching adjustments.
+pub fn synthesize_meander_sided(
+    spec: MeanderSpec,
+    side: MeanderSide,
+) -> Result<SynthesizedMeander, MeanderError> {
     let target_nm = spec.target_length.into_base() * 1e9;
     let r = spec.bend_radius.0 as f64;
     let max_amp = spec.max_amplitude.0 as f64;
@@ -128,34 +155,8 @@ pub fn synthesize_meander(spec: MeanderSpec) -> Result<SynthesizedMeander, Meand
     }
 
     let usable_span = span - 2.0 * lead;
-    // Measure exact unit 90-deg and 180-deg turn geometry for the chosen bend style.
+    let axis_angle = dy.atan2(dx);
     let (dx90, dy90, len90, dy180, len180) = turn_metrics(spec.bend_radius, spec.bend_style);
-    // One full serpentine cycle (one +y lobe and one -y lobe, or N symmetric lobes):
-    // Let each lobe occupy axial width `pitch_x = dy180` (for circular: 2*R).
-    // Entry 90-deg turn advances axially by dx90 and laterally by dy90;
-    // each intermediate 180-deg U-turn advances axially by dy180;
-    // exit 90-deg turn advances axially by dx90.
-    // For `n >= 2` alternating lobes (even `n` returns cleanly to centerline y = 0):
-    //   axial footprint = 2 * dx90 + (n - 1) * dy180? Wait:
-    //   Let's trace carefully with centerline y = 0!
-    //   - Start at x = 0, y = 0 heading +x.
-    //   - Turn +90 deg (into +y): advances +dx90 in x, +dy90 in y (now heading +y at x_1 = dx90).
-    //   - Straight leg up by `h` (to y = dy90 + h).
-    //   - 180-deg right turn (into -y): advances +dy180 in x, returns to y = dy90 + h heading -y.
-    //   - Straight leg down by `h + h` (across y=0 to y = -(dy90 + h))?
-    //   Even cleaner & symmetric: one-sided trombone fingers on +y (works for ANY `n >= 1` lobes!):
-    //     Each lobe `k` does:
-    //     - 90-deg left turn (+x -> +y): +dx90 in x, +dy90 in y
-    //     - straight +y leg of length `leg`
-    //     - 180-deg right U-turn (+y -> -y): +dy180 in x, +0 in y (reaches apex y = dy90 + leg + apex_y)
-    //     - straight -y leg of length `leg`
-    //     - 90-deg left turn (-y -> +x): +dx90 in x, -dy90 in y -> BACK AT y = 0 heading +x!!
-    //   CHECK THAT ONE-SIDED TROMBONE LOBE!
-    //   - Axial width of 1 lobe: `w_lobe = 2 * dx90 + dy180` (for circular: 4 R!).
-    //   - Exact path length of 1 lobe: `L_lobe(leg) = 2 * len90 + len180 + 2 * leg`.
-    //   - Extra length added by 1 lobe over straight line: `dL_lobe(leg) = (2 * len90 + len180 - w_lobe) + 2 * leg`.
-    //   - Maximum lateral height of lobe: `dy90 + leg + apex_y <= max_amp` -> `leg_max = max_amp - dy90 - apex_y`.
-    //   - Works for ANY integer number of lobes `n >= 1`, ALWAYS exits strictly on centerline `y = 0` heading `+x`!
     let apex_y = match spec.bend_style {
         BendStyle::Circular => r,
         BendStyle::Euler => {
@@ -170,14 +171,86 @@ pub fn synthesize_meander(spec: MeanderSpec) -> Result<SynthesizedMeander, Meand
         }
     };
     let w_lobe = 2.0 * dx90 + dy180;
+    let extra_needed = target_nm - span;
+    let base_extra_per_lobe = (2.0 * len90 + len180) - w_lobe;
+
+    // Small extra length (< 1 full 180-deg lobe): synthesize a smooth shallow 3-turn arc bump
+    // (+theta, -2*theta, +theta) with theta in (0, pi/2] that hits `extra_needed` smoothly!
+    if extra_needed < base_extra_per_lobe {
+        let sgn = match side {
+            MeanderSide::Alternating | MeanderSide::Left => 1.0,
+            MeanderSide::Right => -1.0,
+        };
+        let mut lo = 1e-4_f64;
+        let mut hi = FRAC_PI_2;
+        for _ in 0..50 {
+            let mid = 0.5 * (lo + hi);
+            let (w_b, _, dl_b) = shallow_bump_metrics(spec.bend_radius, spec.bend_style, mid);
+            if w_b > usable_span {
+                hi = mid;
+                continue;
+            }
+            if dl_b < extra_needed {
+                lo = mid;
+            } else {
+                hi = mid;
+            }
+        }
+        let mut theta = 0.5 * (lo + hi);
+        let (w_b, y_b, _) = shallow_bump_metrics(spec.bend_radius, spec.bend_style, theta);
+        if w_b > usable_span + 1.0 || y_b > max_amp + 1.0 {
+            return Err(MeanderError::CannotFitLength);
+        }
+        let build_bump = |th: f64| -> Vec<Point> {
+            build_shallow_bump_polyline(
+                spec.start,
+                spec.end,
+                axis_angle,
+                span,
+                th,
+                sgn,
+                spec.bend_radius,
+                spec.bend_style,
+                spec.chord_error,
+            )
+        };
+        let mut pts = build_bump(theta);
+        for _ in 0..5 {
+            let err = target_nm - polyline_length_nm(&pts);
+            if err.abs() <= 5.0 {
+                break;
+            }
+            let d_th = 1e-4;
+            let dl_p = shallow_bump_metrics(
+                spec.bend_radius,
+                spec.bend_style,
+                (theta + d_th).min(FRAC_PI_2),
+            )
+            .2;
+            let dl_m =
+                shallow_bump_metrics(spec.bend_radius, spec.bend_style, (theta - d_th).max(1e-4)).2;
+            let deriv = (dl_p - dl_m) / (2.0 * d_th);
+            if deriv.abs() < 1e-6 {
+                break;
+            }
+            theta = (theta + err / deriv).clamp(1e-4, FRAC_PI_2);
+            pts = build_bump(theta);
+        }
+        let achieved = polyline_length_nm(&pts);
+        return Ok(SynthesizedMeander {
+            points: pts,
+            lobes: 1,
+            leg_length: Nm(0),
+            achieved_length: length_from_nm(achieved),
+            length_error: length_from_nm(achieved - target_nm),
+        });
+    }
+
     let max_lobes = (usable_span / w_lobe).floor() as usize;
     let leg_max = max_amp - dy90 - apex_y;
     if max_lobes == 0 || leg_max < 0.0 {
         return Err(MeanderError::CannotFitLength);
     }
-
-    let extra_needed = target_nm - span;
-    let base_extra_per_lobe = (2.0 * len90 + len180) - w_lobe;
 
     // Pick minimum number of lobes `n in 1..=max_lobes` that can deliver `extra_needed` with `0 <= leg <= leg_max`.
     let mut chosen = None;
@@ -193,8 +266,7 @@ pub fn synthesize_meander(spec: MeanderSpec) -> Result<SynthesizedMeander, Meand
     }
     let (lobes, mut leg) = chosen.ok_or(MeanderError::CannotFitLength)?;
 
-    // Fine-tune `leg` (2 iterations) so the tessellated integer-nm polyline hits `target_nm` accurately!
-    let axis_angle = dy.atan2(dx);
+    // Fine-tune `leg` (4 iterations) so the tessellated integer-nm polyline hits `target_nm` accurately!
     let build = |leg_val: f64| -> Vec<Point> {
         build_trombone_polyline(
             spec.start,
@@ -207,6 +279,7 @@ pub fn synthesize_meander(spec: MeanderSpec) -> Result<SynthesizedMeander, Meand
             spec.bend_radius,
             spec.bend_style,
             spec.chord_error,
+            side,
         )
     };
 
@@ -227,6 +300,123 @@ pub fn synthesize_meander(spec: MeanderSpec) -> Result<SynthesizedMeander, Meand
         achieved_length: length_from_nm(achieved),
         length_error: length_from_nm(achieved - target_nm),
     })
+}
+
+/// Exact `(axial_width_nm, max_lateral_y_nm, extra_length_nm)` of a symmetric 3-turn shallow bump
+/// (`+theta`, `-2*theta`, `+theta`) with bend radius `radius` and turn angle `theta in (0, pi/2]`.
+fn shallow_bump_metrics(radius: Nm, style: BendStyle, theta: f64) -> (f64, f64, f64) {
+    match style {
+        BendStyle::Circular => {
+            let r = radius.0 as f64;
+            let w = 4.0 * r * theta.sin();
+            let y_max = 2.0 * r * (1.0 - theta.cos());
+            let dl = 4.0 * r * (theta - theta.sin());
+            (w, y_max, dl)
+        }
+        BendStyle::Euler => {
+            let b1 = EulerBend::new(
+                Point::default(),
+                Angle::from_base(0.0),
+                Angle::from_base(theta),
+                radius,
+            )
+            .unwrap();
+            let e1 = b1.end_point();
+            let b2 = EulerBend::new(
+                e1,
+                Angle::from_base(theta),
+                Angle::from_base(-2.0 * theta),
+                radius,
+            )
+            .unwrap();
+            let e2 = b2.end_point();
+            let apex = b2.point_at(0.5);
+            let w = e2.x.0 as f64 + e1.x.0 as f64;
+            let y_max = (apex.y.0 as f64).abs();
+            let total_l = (2.0 * b1.arc_length().into_base() + b2.arc_length().into_base()) * 1e9;
+            (w, y_max, (total_l - w).max(0.0))
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn build_shallow_bump_polyline(
+    start: Point,
+    end: Point,
+    axis_angle: f64,
+    span: f64,
+    theta: f64,
+    sgn: f64,
+    radius: Nm,
+    style: BendStyle,
+    chord_error: Nm,
+) -> Vec<Point> {
+    let (w_bump, _, _) = shallow_bump_metrics(radius, style, theta);
+    let lead_x = 0.5 * (span - w_bump).max(0.0);
+    let mut local: Vec<(f64, f64)> = Vec::new();
+    let push_pt = |pts: &mut Vec<(f64, f64)>, p: (f64, f64)| {
+        if let Some(&last) = pts.last()
+            && (last.0 - p.0).hypot(last.1 - p.1) < 0.5
+        {
+            return;
+        }
+        pts.push(p);
+    };
+    let append_turn =
+        |pts: &mut Vec<(f64, f64)>, p0: (f64, f64), in_ang: f64, turn: f64| -> (f64, f64) {
+            let p_int = Point::new(Nm(p0.0.round() as i64), Nm(p0.1.round() as i64));
+            let sampled = match style {
+                BendStyle::Circular => CircularArc::tangent_turn(
+                    p_int,
+                    Angle::from_base(in_ang),
+                    Angle::from_base(turn),
+                    radius,
+                )
+                .unwrap()
+                .tessellate(chord_error),
+                BendStyle::Euler => EulerBend::new(
+                    p_int,
+                    Angle::from_base(in_ang),
+                    Angle::from_base(turn),
+                    radius,
+                )
+                .unwrap()
+                .tessellate(chord_error),
+            };
+            let mut last = p0;
+            for sp in sampled {
+                let pf = (sp.x.0 as f64, sp.y.0 as f64);
+                push_pt(pts, pf);
+                last = pf;
+            }
+            last
+        };
+
+    push_pt(&mut local, (0.0, 0.0));
+    let mut cur = (lead_x, 0.0);
+    push_pt(&mut local, cur);
+    cur = append_turn(&mut local, cur, 0.0, sgn * theta);
+    cur = append_turn(&mut local, cur, sgn * theta, -2.0 * sgn * theta);
+    cur = append_turn(&mut local, cur, -sgn * theta, sgn * theta);
+    let _ = cur;
+    push_pt(&mut local, (span, 0.0));
+
+    let (ca, sa) = (axis_angle.cos(), axis_angle.sin());
+    let mut world: Vec<Point> = local
+        .into_iter()
+        .map(|(lx, ly)| {
+            let wx = start.x.0 as f64 + ca * lx - sa * ly;
+            let wy = start.y.0 as f64 + sa * lx + ca * ly;
+            Point::new(Nm(wx.round() as i64), Nm(wy.round() as i64))
+        })
+        .collect();
+    if let Some(first) = world.first_mut() {
+        *first = start;
+    }
+    if let Some(last) = world.last_mut() {
+        *last = end;
+    }
+    world
 }
 
 fn turn_metrics(radius: Nm, style: BendStyle) -> (f64, f64, f64, f64, f64) {
@@ -275,6 +465,7 @@ fn build_trombone_polyline(
     radius: Nm,
     style: BendStyle,
     chord_error: Nm,
+    side: MeanderSide,
 ) -> Vec<Point> {
     let total_meander_x = lobes as f64 * w_lobe;
     let lead_x = 0.5 * (span - total_meander_x);
@@ -324,8 +515,17 @@ fn build_trombone_polyline(
     push_pt(&mut local, cur);
 
     for k in 0..lobes {
-        // Alternate +y and -y lobes for balanced symmetric footprint!
-        let sgn = if k % 2 == 0 { 1.0 } else { -1.0 };
+        let sgn = match side {
+            MeanderSide::Alternating => {
+                if k % 2 == 0 {
+                    1.0
+                } else {
+                    -1.0
+                }
+            }
+            MeanderSide::Left => 1.0,
+            MeanderSide::Right => -1.0,
+        };
         // 1. 90-deg turn from +x to +/-y
         cur = append_turn(&mut local, cur, 0.0, sgn * FRAC_PI_2);
         // 2. Straight lateral leg

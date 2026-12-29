@@ -393,3 +393,73 @@ fn adjoint_ac_sensitivities_gradient_sizing_and_tyche_pareto_optimization() {
         assert!(w[0].objectives[1] >= w[1].objectives[1]);
     }
 }
+
+#[test]
+fn adjoint_dc_sensitivities_match_finite_differences_on_nonlinear_ekv_amplifier() {
+    use electra_circuit::optimize::{OptimizeError, adjoint_dc_sensitivities};
+    let spec = EkvSpec::default();
+    let mos = EkvMosfet::new(&spec, ThermodynamicTemperature::from_base(300.15)).unwrap();
+
+    let eval_vd = |rd: f64, rs: f64| -> f64 {
+        let deck = format!("VDD vdd 0 1.8\nVG g 0 1.0\nRD vdd d {rd:.12e}\nRS s 0 {rs:.12e}\n");
+        let mut ckt = NonlinearCircuit::new(parse(&deck).unwrap());
+        ckt.ekv_mosfet("M1", ["d", "g", "s", "0"], &mos).unwrap();
+        ckt.operating_point(NewtonOptions::default())
+            .unwrap()
+            .voltage("d")
+            .unwrap()
+            .into_base()
+    };
+
+    let (rd0, rs0) = (2000.0, 500.0);
+    let deck0 = format!("VDD vdd 0 1.8\nVG g 0 1.0\nRD vdd d {rd0:.12e}\nRS s 0 {rs0:.12e}\n");
+    let mut ckt0 = NonlinearCircuit::new(parse(&deck0).unwrap());
+    ckt0.ekv_mosfet("M1", ["d", "g", "s", "0"], &mos).unwrap();
+    let ss0 = ckt0.small_signal(NewtonOptions::default()).unwrap();
+    let dc_sens = adjoint_dc_sensitivities(&ss0, "d", None).unwrap();
+
+    let dvd_drd_fd = (eval_vd(rd0 + 0.1, rs0) - eval_vd(rd0 - 0.1, rs0)) / 0.2;
+    let dvd_drs_fd = (eval_vd(rd0, rs0 + 0.1) - eval_vd(rd0, rs0 - 0.1)) / 0.2;
+    let adj_rd = dc_sens
+        .iter()
+        .find(|s| s.part_name.eq_ignore_ascii_case("RD"))
+        .unwrap()
+        .dmag_dvalue;
+    let adj_rs = dc_sens
+        .iter()
+        .find(|s| s.part_name.eq_ignore_ascii_case("RS"))
+        .unwrap()
+        .dmag_dvalue;
+    assert!(
+        (adj_rd - dvd_drd_fd).abs() / dvd_drd_fd.abs() < 1e-6,
+        "nonlinear DC adjoint RD mismatch: adj={adj_rd} fd={dvd_drd_fd}"
+    );
+    assert!(
+        (adj_rs - dvd_drs_fd).abs() / dvd_drs_fd.abs() < 1e-6,
+        "nonlinear DC adjoint RS mismatch: adj={adj_rs} fd={dvd_drs_fd}"
+    );
+
+    // Pareto optimizer terminates cleanly without hanging when some offspring are infeasible.
+    let vars = [DesignVariable {
+        name: "x".into(),
+        lower: 0.0,
+        upper: 10.0,
+    }];
+    let pf = pareto_optimize(
+        &vars,
+        ParetoOptions {
+            population: 8,
+            generations: 3,
+            ..Default::default()
+        },
+        |x| {
+            if x[0] > 6.0 {
+                Err(OptimizeError::Circuit("infeasible region".into()))
+            } else {
+                Ok(vec![x[0], (6.0 - x[0]).powi(2)])
+            }
+        },
+    )
+    .unwrap();
+    assert!(!pf.front.is_empty());
+}

@@ -138,20 +138,53 @@ pub fn check_mask_drc(cell: &GdsCell, rules: &MaskDesignRules) -> Vec<MaskViolat
         }
     }
 
-    // 2. Minimum same-layer space between disjoint features.
+    // 2. Minimum same-layer space between disjoint features (including nested/overlapping polygons).
+    struct SpaceFeature<'a> {
+        elem_idx: usize,
+        polyline: Vec<Point>,
+        half_width: f64,
+        polygon: Option<&'a [(i32, i32)]>,
+    }
     for &(layer, min_s) in &rules.min_spaces {
         let req_m = length_from_nm(min_s.0 as f64).into_base();
-        let features: Vec<(usize, Vec<Point>, f64)> = cell
+        let features: Vec<SpaceFeature<'_>> = cell
             .elements
             .iter()
             .enumerate()
-            .filter_map(|(i, e)| element_segments_and_halfwidth(e, layer).map(|(p, hw)| (i, p, hw)))
+            .filter_map(|(i, e)| {
+                let (polyline, half_width) = element_segments_and_halfwidth(e, layer)?;
+                let polygon = match e {
+                    GdsElement::Boundary { points, .. } => Some(strip_closing_vertex(points)),
+                    _ => None,
+                };
+                Some(SpaceFeature {
+                    elem_idx: i,
+                    polyline,
+                    half_width,
+                    polygon,
+                })
+            })
             .collect();
         for a in 0..features.len() {
             for b in (a + 1)..features.len() {
-                let d_nm = polyline_pair_distance_nm(&features[a].1, &features[b].1)
-                    - features[a].2
-                    - features[b].2;
+                let nested = features[a].polygon.is_some_and(|ring| {
+                    features[b]
+                        .polyline
+                        .iter()
+                        .any(|p| point_in_polygon((p.x.0 as f64, p.y.0 as f64), ring))
+                }) || features[b].polygon.is_some_and(|ring| {
+                    features[a]
+                        .polyline
+                        .iter()
+                        .any(|p| point_in_polygon((p.x.0 as f64, p.y.0 as f64), ring))
+                });
+                let d_nm = if nested {
+                    0.0
+                } else {
+                    polyline_pair_distance_nm(&features[a].polyline, &features[b].polyline)
+                        - features[a].half_width
+                        - features[b].half_width
+                };
                 if d_nm + 0.5 < min_s.0 as f64 {
                     violations.push(MaskViolation {
                         kind: MaskViolationKind::MinSpace,
@@ -160,8 +193,8 @@ pub fn check_mask_drc(cell: &GdsCell, rules: &MaskDesignRules) -> Vec<MaskViolat
                         required: req_m,
                         message: format!(
                             "elements #{} and #{} on layer {layer} gap {:.1} nm < {} nm",
-                            features[a].0,
-                            features[b].0,
+                            features[a].elem_idx,
+                            features[b].elem_idx,
                             d_nm.max(0.0),
                             min_s.0
                         ),
@@ -171,24 +204,52 @@ pub fn check_mask_drc(cell: &GdsCell, rules: &MaskDesignRules) -> Vec<MaskViolat
         }
     }
 
-    // 3. Inter-layer enclosure rules (inner bbox must lie strictly inside at least one outer bbox by >= min_enclosure).
+    // 3. Inter-layer enclosure rules (exact polygon containment + boundary margin for BOUNDARY
+    //    outer features, falling back to padded bbox for PATH outer features).
     for rule in &rules.enclosures {
         let req_m = length_from_nm(rule.min_enclosure.0 as f64).into_base();
-        let outers: Vec<[i64; 4]> = cell
+        let outers: Vec<(&GdsElement, [i64; 4])> = cell
             .elements
             .iter()
-            .filter_map(|e| element_bbox(e, rule.outer_layer))
+            .filter_map(|e| element_bbox(e, rule.outer_layer).map(|b| (e, b)))
             .collect();
         for (idx, elem) in cell.elements.iter().enumerate() {
             let Some(ib) = element_bbox(elem, rule.inner_layer) else {
                 continue;
             };
+            let inner_pts = element_sample_points(elem);
+            let inner_hw = match elem {
+                GdsElement::Path { width, .. } => 0.5 * (*width as f64),
+                _ => 0.0,
+            };
             let mut best_margin = f64::NEG_INFINITY;
-            for ob in &outers {
-                let m = (ib[0] - ob[0])
-                    .min(ob[2] - ib[2])
-                    .min(ib[1] - ob[1])
-                    .min(ob[3] - ib[3]) as f64;
+            for &(outer_elem, ob) in &outers {
+                let m = match outer_elem {
+                    GdsElement::Boundary { points, .. } => {
+                        let ring = strip_closing_vertex(points);
+                        if ring.len() >= 3 {
+                            let mut worst = f64::INFINITY;
+                            for &(px, py) in &inner_pts {
+                                let d = dist_point_polygon_boundary_nm((px, py), ring);
+                                let signed = if point_in_polygon((px, py), ring) {
+                                    d - inner_hw
+                                } else {
+                                    -d - inner_hw
+                                };
+                                if signed < worst {
+                                    worst = signed;
+                                }
+                            }
+                            worst
+                        } else {
+                            f64::NEG_INFINITY
+                        }
+                    }
+                    _ => (ib[0] - ob[0])
+                        .min(ob[2] - ib[2])
+                        .min(ib[1] - ob[1])
+                        .min(ob[3] - ib[3]) as f64,
+                };
                 if m > best_margin {
                     best_margin = m;
                 }
@@ -208,32 +269,67 @@ pub fn check_mask_drc(cell: &GdsCell, rules: &MaskDesignRules) -> Vec<MaskViolat
         }
     }
 
-    // 4. MEMS sacrificial etch-release undercut check.
+    // 4. MEMS sacrificial etch-release undercut check (polygon-masked 17x17 grid + vertices,
+    //    measuring distance to nearest etch-hole boundary rather than hole center).
     if let Some(etch) = rules.etch_release {
         let req_m = length_from_nm(etch.max_undercut.0 as f64).into_base();
-        let hole_centers: Vec<(f64, f64)> = cell
+        let holes: Vec<(&GdsElement, [i64; 4])> = cell
             .elements
             .iter()
-            .filter_map(|e| element_bbox(e, etch.etch_hole_layer))
-            .map(|b| (0.5 * (b[0] + b[2]) as f64, 0.5 * (b[1] + b[3]) as f64))
+            .filter_map(|e| element_bbox(e, etch.etch_hole_layer).map(|b| (e, b)))
             .collect();
         for (idx, elem) in cell.elements.iter().enumerate() {
             let Some(mb) = element_bbox(elem, etch.membrane_layer) else {
                 continue;
             };
-            // Sample a 9x9 grid across the membrane bounding box and measure worst distance to nearest etch hole.
-            let mut worst_dist = 0.0_f64;
-            for iy in 0..=8 {
-                let y = mb[1] as f64 + (mb[3] - mb[1]) as f64 * (iy as f64 / 8.0);
-                for ix in 0..=8 {
-                    let x = mb[0] as f64 + (mb[2] - mb[0]) as f64 * (ix as f64 / 8.0);
-                    let d = hole_centers
-                        .iter()
-                        .map(|&(hx, hy)| (x - hx).hypot(y - hy))
-                        .fold(f64::INFINITY, f64::min);
-                    if d > worst_dist {
-                        worst_dist = d;
+            let mem_ring = match elem {
+                GdsElement::Boundary { points, .. } => {
+                    let r = strip_closing_vertex(points);
+                    (r.len() >= 3).then_some(r)
+                }
+                _ => None,
+            };
+            let mut sample_pts: Vec<(f64, f64)> = Vec::with_capacity(289);
+            if let Some(ring) = mem_ring {
+                for &(vx, vy) in ring {
+                    sample_pts.push((vx as f64, vy as f64));
+                }
+            }
+            for iy in 0..=16 {
+                let y = mb[1] as f64 + (mb[3] - mb[1]) as f64 * (iy as f64 / 16.0);
+                for ix in 0..=16 {
+                    let x = mb[0] as f64 + (mb[2] - mb[0]) as f64 * (ix as f64 / 16.0);
+                    if mem_ring.is_none_or(|ring| point_in_polygon((x, y), ring)) {
+                        sample_pts.push((x, y));
                     }
+                }
+            }
+            let mut worst_dist = 0.0_f64;
+            for &(x, y) in &sample_pts {
+                let d = holes
+                    .iter()
+                    .map(|&(h_elem, hb)| match h_elem {
+                        GdsElement::Boundary { points, .. } => {
+                            let hr = strip_closing_vertex(points);
+                            if hr.len() >= 3 {
+                                if point_in_polygon((x, y), hr) {
+                                    0.0
+                                } else {
+                                    dist_point_polygon_boundary_nm((x, y), hr)
+                                }
+                            } else {
+                                f64::INFINITY
+                            }
+                        }
+                        _ => {
+                            let hx = 0.5 * (hb[0] + hb[2]) as f64;
+                            let hy = 0.5 * (hb[1] + hb[3]) as f64;
+                            (x - hx).hypot(y - hy)
+                        }
+                    })
+                    .fold(f64::INFINITY, f64::min);
+                if d > worst_dist {
+                    worst_dist = d;
                 }
             }
             if worst_dist > etch.max_undercut.0 as f64 + 0.5 {
@@ -352,32 +448,149 @@ fn strip_closing_vertex(pts: &[(i32, i32)]) -> &[(i32, i32)] {
     }
 }
 
+/// Minimum physical feature width of a closed polygon via rotating-caliper projection span
+/// across all edge normals (exact for convex shapes including rotated strips and tessellated
+/// circular membranes without falsely flagging short chord edges), augmented with inward
+/// vertex-to-non-adjacent-edge thickness checks for concave polygons (L/U/annular shapes).
 fn polygon_min_width_nm(pts: &[(i32, i32)]) -> Option<f64> {
     let ring = strip_closing_vertex(pts);
-    if ring.len() < 3 {
+    let n = ring.len();
+    if n < 3 {
         return None;
     }
-    let mut min_x = i64::MAX;
-    let mut max_x = i64::MIN;
-    let mut min_y = i64::MAX;
-    let mut max_y = i64::MIN;
-    for &(x, y) in ring {
-        min_x = min_x.min(x as i64);
-        max_x = max_x.max(x as i64);
-        min_y = min_y.min(y as i64);
-        max_y = max_y.max(y as i64);
-    }
-    let mut best = ((max_x - min_x).min(max_y - min_y)) as f64;
-    // Also check shortest edge length for non-axis-aligned rectangles/strips.
-    for i in 0..ring.len() {
+    let mut best = f64::INFINITY;
+    // 1. Rotating-caliper minimum breadth across every edge normal direction.
+    for i in 0..n {
         let a = ring[i];
-        let b = ring[(i + 1) % ring.len()];
-        let len = ((b.0 - a.0) as f64).hypot((b.1 - a.1) as f64);
-        if len > 0.0 && len < best {
-            best = len;
+        let b = ring[(i + 1) % n];
+        let ex = (b.0 - a.0) as f64;
+        let ey = (b.1 - a.1) as f64;
+        let elen = ex.hypot(ey);
+        if elen < 1e-9 {
+            continue;
+        }
+        let nx = -ey / elen;
+        let ny = ex / elen;
+        let mut p_min = f64::INFINITY;
+        let mut p_max = f64::NEG_INFINITY;
+        for &(vx, vy) in ring {
+            let proj = (vx as f64) * nx + (vy as f64) * ny;
+            p_min = p_min.min(proj);
+            p_max = p_max.max(proj);
+        }
+        let span = p_max - p_min;
+        if span > 0.0 && span < best {
+            best = span;
         }
     }
-    Some(best)
+
+    // 2. If concave, also measure minimum inward distance from vertices to non-adjacent edges.
+    let mut has_pos = false;
+    let mut has_neg = false;
+    for i in 0..n {
+        let p0 = ring[(i + n - 1) % n];
+        let p1 = ring[i];
+        let p2 = ring[(i + 1) % n];
+        let cross = ((p1.0 - p0.0) as f64) * ((p2.1 - p1.1) as f64)
+            - ((p1.1 - p0.1) as f64) * ((p2.0 - p1.0) as f64);
+        if cross > 1e-6 {
+            has_pos = true;
+        } else if cross < -1e-6 {
+            has_neg = true;
+        }
+    }
+    if has_pos && has_neg {
+        for i in 0..n {
+            let v = (ring[i].0 as f64, ring[i].1 as f64);
+            for e in 0..n {
+                let e_next = (e + 1) % n;
+                if e == i || e_next == i {
+                    continue;
+                }
+                let a = (ring[e].0 as f64, ring[e].1 as f64);
+                let b = (ring[e_next].0 as f64, ring[e_next].1 as f64);
+                let (d, closest) = dist_point_seg_with_closest_nm(v, a, b);
+                if d > 1e-6 && d < best {
+                    let mid = (0.5 * (v.0 + closest.0), 0.5 * (v.1 + closest.1));
+                    if point_in_polygon(mid, ring) {
+                        best = d;
+                    }
+                }
+            }
+        }
+    }
+    best.is_finite().then_some(best)
+}
+
+fn element_sample_points(elem: &GdsElement) -> Vec<(f64, f64)> {
+    match elem {
+        GdsElement::Boundary { points, .. } => strip_closing_vertex(points)
+            .iter()
+            .map(|&(x, y)| (x as f64, y as f64))
+            .collect(),
+        GdsElement::Path { points, .. } => {
+            points.iter().map(|&(x, y)| (x as f64, y as f64)).collect()
+        }
+        _ => Vec::new(),
+    }
+}
+
+/// Ray-casting point-in-polygon test (inclusive of boundary edges).
+fn point_in_polygon(pt: (f64, f64), ring: &[(i32, i32)]) -> bool {
+    let n = ring.len();
+    if n < 3 {
+        return false;
+    }
+    let (px, py) = pt;
+    let mut inside = false;
+    let mut j = n - 1;
+    for i in 0..n {
+        let (xi, yi) = (ring[i].0 as f64, ring[i].1 as f64);
+        let (xj, yj) = (ring[j].0 as f64, ring[j].1 as f64);
+        // Check if on edge segment within 0.5 nm.
+        let (d, _) = dist_point_seg_with_closest_nm(pt, (xi, yi), (xj, yj));
+        if d <= 0.5 {
+            return true;
+        }
+        let intersects = ((yi > py) != (yj > py)) && (px < (xj - xi) * (py - yi) / (yj - yi) + xi);
+        if intersects {
+            inside = !inside;
+        }
+        j = i;
+    }
+    inside
+}
+
+fn dist_point_seg_with_closest_nm(
+    p: (f64, f64),
+    a: (f64, f64),
+    b: (f64, f64),
+) -> (f64, (f64, f64)) {
+    let abx = b.0 - a.0;
+    let aby = b.1 - a.1;
+    let len2 = abx * abx + aby * aby;
+    let t = if len2 <= 1e-18 {
+        0.0
+    } else {
+        (((p.0 - a.0) * abx + (p.1 - a.1) * aby) / len2).clamp(0.0, 1.0)
+    };
+    let cx = a.0 + t * abx;
+    let cy = a.1 + t * aby;
+    ((p.0 - cx).hypot(p.1 - cy), (cx, cy))
+}
+
+fn dist_point_polygon_boundary_nm(pt: (f64, f64), ring: &[(i32, i32)]) -> f64 {
+    let n = ring.len();
+    let mut best = f64::INFINITY;
+    for i in 0..n {
+        let a = (ring[i].0 as f64, ring[i].1 as f64);
+        let b = (ring[(i + 1) % n].0 as f64, ring[(i + 1) % n].1 as f64);
+        let (d, _) = dist_point_seg_with_closest_nm(pt, a, b);
+        if d < best {
+            best = d;
+        }
+    }
+    best
 }
 
 fn element_bbox(elem: &GdsElement, target_layer: i16) -> Option<[i64; 4]> {

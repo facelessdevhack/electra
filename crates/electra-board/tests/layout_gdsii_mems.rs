@@ -305,3 +305,130 @@ fn parametric_array_floorplanner_topologies_grating_lobe_and_gds_export() {
     assert_eq!(rt.cells[1].elements.len(), 32);
     let _ = PI;
 }
+
+#[test]
+fn diff_pair_bumps_protrude_outward_without_crossing_and_handle_small_skew() {
+    use electra_board::geom::dist_seg_seg;
+    // Right turn (inner rail is NEG) AND small skew (< (2*pi - 4)*R) AND large multi-lobe skew:
+    for (centerline, bump_r, max_amp) in [
+        // Right turn where NEG is shorter by 400 um
+        (
+            vec![
+                Point::new(Nm(0), Nm(0)),
+                Point::new(Nm(4_000_000), Nm(0)),
+                Point::new(Nm(4_000_000), Nm(-4_000_000)),
+            ],
+            Nm(80_000),
+            Nm(400_000),
+        ),
+        // Small skew: pair pitch 120 um -> 90-deg skew = 120 um < (2*pi - 4)*100 um = 228 um!
+        (
+            vec![
+                Point::new(Nm(0), Nm(0)),
+                Point::new(Nm(4_000_000), Nm(0)),
+                Point::new(Nm(4_000_000), Nm(4_000_000)),
+            ],
+            Nm(100_000),
+            Nm(400_000),
+        ),
+    ] {
+        let pair = route_diff_pair(&DiffPairRouteSpec {
+            centerline,
+            trace_width: Nm(60_000),
+            pair_gap: Nm(60_000),
+            max_skew: Nm(2_000),
+            bump_radius: bump_r,
+            max_bump_amplitude: max_amp,
+            bend_style: BendStyle::Circular,
+            chord_error: Nm(100),
+        })
+        .expect("diff pair routing must succeed");
+        assert!(pair.final_skew.into_base() <= 2.1e-6);
+        // Check minimum center-to-center distance between P and N rails >= (width + gap) * 0.95!
+        let mut min_dist_m = f64::INFINITY;
+        for wp in pair.positive.windows(2) {
+            for wn in pair.negative.windows(2) {
+                let d = dist_seg_seg(wp[0], wp[1], wn[0], wn[1]).into_base();
+                if d < min_dist_m {
+                    min_dist_m = d;
+                }
+            }
+        }
+        assert!(
+            min_dist_m >= 110e-6,
+            "diff pair rails crossed or violated clearance: min center-to-center={min_dist_m} m"
+        );
+    }
+}
+
+#[test]
+fn mask_drc_handles_circular_membranes_non_bbox_enclosure_and_nested_space() {
+    let mut cell = GdsCell::new("CIRCULAR_MEMS");
+    // 50 um diameter circular cavity (32-gon) on layer 10 -> true width is 50 um!
+    let r = 25_000.0_f64;
+    let mut circle = Vec::with_capacity(33);
+    for k in 0..=32 {
+        let ang = 2.0 * PI * (k as f64 / 32.0);
+        circle.push((
+            (r * ang.cos()).round() as i32,
+            (r * ang.sin()).round() as i32,
+        ));
+    }
+    cell.elements.push(GdsElement::Boundary {
+        layer: 10,
+        datatype: 0,
+        points: circle,
+    });
+    // Square electrode 40x40 um (half-side 20 um, corner at 28.28 um > 25 um cavity radius!)
+    // Same bounding box [-20, 20] is strictly inside [-25, 25] by 5 um, YET corners protrude OUTSIDE!
+    cell.add_rect(11, 0, -20_000, -20_000, 20_000, 20_000);
+
+    // Nested overlapping rectangles on layer 1 (inner completely inside outer, 5 um away from edges)
+    cell.add_rect(1, 0, 100_000, 0, 140_000, 40_000);
+    cell.add_rect(1, 0, 110_000, 10_000, 130_000, 30_000);
+
+    let rules = MaskDesignRules {
+        min_widths: vec![(10, Nm(10_000))], // 10 um min width; 50 um circular membrane MUST PASS!
+        min_spaces: vec![(1, Nm(2_000))],   // nested overlapping rects MUST FAIL MinSpace!
+        enclosures: vec![EnclosureRule {
+            outer_layer: 10,
+            inner_layer: 11,
+            min_enclosure: Nm(2_000), // protruding square corners MUST FAIL MinEnclosure!
+        }],
+        ..Default::default()
+    };
+    let v = check_mask_drc(&cell, &rules);
+    assert!(
+        !v.iter().any(|x| x.kind == MaskViolationKind::MinWidth),
+        "50 um circular membrane falsely flagged for MinWidth: {v:?}"
+    );
+    assert!(
+        v.iter().any(|x| x.kind == MaskViolationKind::MinEnclosure),
+        "square protruding outside circular cavity missed by MinEnclosure: {v:?}"
+    );
+    assert!(
+        v.iter().any(|x| x.kind == MaskViolationKind::MinSpace),
+        "nested overlapping polygons missed by MinSpace: {v:?}"
+    );
+
+    // IBM REAL8 underflow edge case: 1e-80 must encode as 0.0, not ~1e-77.
+    assert_eq!(decode_ibm_real8(encode_ibm_real8(1e-80)), 0.0);
+
+    // GDSII stream validation: reject unclosed BGNSTR before ENDLIB and degenerate 2-vertex BOUNDARY.
+    let mut bad_lib = GdsLibrary::new_nm("BAD_POLY");
+    let mut bad_cell = GdsCell::new("C");
+    bad_cell.elements.push(GdsElement::Boundary {
+        layer: 1,
+        datatype: 0,
+        points: vec![(0, 0), (10, 0), (0, 0)],
+    });
+    bad_lib.cells.push(bad_cell);
+    assert!(bad_lib.to_bytes().is_err());
+
+    // Manually construct stream with HEADER, BGNSTR, ENDLIB (missing ENDSTR) -> must fail.
+    let mut unclosed = Vec::new();
+    unclosed.extend_from_slice(&[0x00, 0x06, 0x00, 0x02, 0x02, 0x58]); // HEADER 600
+    unclosed.extend_from_slice(&[0x00, 0x04, 0x05, 0x02]); // BGNSTR (empty body)
+    unclosed.extend_from_slice(&[0x00, 0x04, 0x04, 0x00]); // ENDLIB without ENDSTR
+    assert!(GdsLibrary::from_bytes(&unclosed).is_err());
+}

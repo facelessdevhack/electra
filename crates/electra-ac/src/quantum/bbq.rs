@@ -161,18 +161,55 @@ pub fn extract_bbq_from_rational(
     let w_max = TAU * f1;
     let log_ratio = (w_max / w_min).ln();
 
-    let mut roots = Vec::new();
-    let mut prev_w = w_min;
+    // Build an adaptive frequency scan grid combining the uniform log-frequency mesh with
+    // dense pole-clustered points around every finite pole of Y_env(s) so even high-Q
+    // weakly-coupled cavity/resonator modes are never stepped over.
+    let mut grid = Vec::with_capacity(scan_points + 1 + y_env.poles.len() * 32);
+    for i in 0..=scan_points {
+        let frac = i as f64 / scan_points as f64;
+        grid.push(w_min * (frac * log_ratio).exp());
+    }
+    const REL_OFFSETS: [f64; 10] = [1e-6, 3e-6, 1e-5, 3e-5, 1e-4, 3e-4, 1e-3, 3e-3, 1e-2, 3e-2];
+    for &p in &y_env.poles {
+        let wp = p.im.abs();
+        if wp >= w_min && wp <= w_max {
+            grid.push(wp);
+            for &eps in &REL_OFFSETS {
+                let w_lo = wp * (1.0 - eps);
+                let w_hi = wp * (1.0 + eps);
+                if w_lo >= w_min {
+                    grid.push(w_lo);
+                }
+                if w_hi <= w_max {
+                    grid.push(w_hi);
+                }
+            }
+            let damp = p.re.abs();
+            if damp > 0.0 && damp.is_finite() {
+                for &mult in &[0.5, 1.0, 2.0, 5.0, 15.0] {
+                    let w_lo = wp - mult * damp;
+                    let w_hi = wp + mult * damp;
+                    if w_lo >= w_min {
+                        grid.push(w_lo);
+                    }
+                    if w_hi <= w_max {
+                        grid.push(w_hi);
+                    }
+                }
+            }
+        }
+    }
+    grid.sort_by(f64::total_cmp);
+    grid.dedup_by(|a, b| (*a - *b).abs() <= 1e-13 * b.max(1.0));
+
+    let mut roots: Vec<f64> = Vec::new();
+    let mut prev_w = grid[0];
     let mut prev_im = y_tot(prev_w).im;
 
-    for i in 1..=scan_points {
-        let frac = i as f64 / scan_points as f64;
-        let w = w_min * (frac * log_ratio).exp();
+    for &w in grid.iter().skip(1) {
         let im = y_tot(w).im;
         // Detect upward zero-crossing of Im(Y_tot): prev_im <= 0 and im > 0 (parallel resonance / Foster zero).
         if prev_im.is_finite() && im.is_finite() && prev_im <= 0.0 && im > 0.0 {
-            // Avoid jumping across a pole (where Im jumps from +inf to -inf; upward jump from - to +
-            // could only be a zero if derivative is positive and finite).
             let mut lo = prev_w;
             let mut hi = w;
             for _ in 0..80 {
@@ -185,7 +222,13 @@ pub fn extract_bbq_from_rational(
             }
             let w_star = 0.5 * (lo + hi);
             let slope = dy_tot_domega(w_star).im;
-            if slope.is_finite() && slope > 0.0 && y_tot(w_star).im.abs() < 1e-6 * slope * w_star {
+            if slope.is_finite()
+                && slope > 0.0
+                && y_tot(w_star).im.abs() < 1e-6 * slope * w_star
+                && roots
+                    .last()
+                    .is_none_or(|&prev| (w_star - prev).abs() > 1e-7 * w_star)
+            {
                 roots.push(w_star);
             }
         }

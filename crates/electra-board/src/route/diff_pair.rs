@@ -4,7 +4,9 @@
 //! parallel offset positive (`P`) and negative (`N`) rails with mitered/filleted turns,
 //! measures the exact differential skew `|L_P - L_N|`, and automatically inserts a smooth
 //! phase-matching trombone bump into the shorter rail until `|L_P - L_N| <= max_skew`.
-use super::meander::{BendStyle, MeanderSpec, polyline_length_nm, synthesize_meander};
+use super::meander::{
+    BendStyle, MeanderSide, MeanderSpec, polyline_length_nm, synthesize_meander_sided,
+};
 use crate::geom::{Nm, Point, length_from_nm};
 use aequitas::systems::si::quantities::Length;
 
@@ -93,7 +95,13 @@ pub fn route_diff_pair(spec: &DiffPairRouteSpec) -> Result<RoutedDiffPair, DiffP
     let mut phase_matched = false;
     if initial_skew > spec.max_skew.0 as f64 {
         let delta = initial_skew;
-        let shorter = if lp0 < ln0 { &mut pos } else { &mut neg };
+        let (shorter, bump_side) = if lp0 < ln0 {
+            // `pos` is offset to the left (+half_pitch), so bumps must protrude strictly Left (outward).
+            (&mut pos, MeanderSide::Left)
+        } else {
+            // `neg` is offset to the right (-half_pitch), so bumps must protrude strictly Right (outward).
+            (&mut neg, MeanderSide::Right)
+        };
         // Pick the longest straight segment on the shorter rail to host the trombone phase-matching bump.
         let (best_idx, best_len) = shorter
             .windows(2)
@@ -104,16 +112,19 @@ pub fn route_diff_pair(spec: &DiffPairRouteSpec) -> Result<RoutedDiffPair, DiffP
 
         let a = shorter[best_idx];
         let b = shorter[best_idx + 1];
-        let meander = synthesize_meander(MeanderSpec {
-            start: a,
-            end: b,
-            target_length: length_from_nm(best_len + delta),
-            bend_radius: spec.bump_radius,
-            max_amplitude: spec.max_bump_amplitude,
-            lead_margin: Nm(0),
-            bend_style: spec.bend_style,
-            chord_error: spec.chord_error,
-        })
+        let meander = synthesize_meander_sided(
+            MeanderSpec {
+                start: a,
+                end: b,
+                target_length: length_from_nm(best_len + delta),
+                bend_radius: spec.bump_radius,
+                max_amplitude: spec.max_bump_amplitude,
+                lead_margin: Nm(0),
+                bend_style: spec.bend_style,
+                chord_error: spec.chord_error,
+            },
+            bump_side,
+        )
         .map_err(|_| DiffPairError::SkewNotMatched)?;
 
         let mut updated = Vec::with_capacity(shorter.len() + meander.points.len());

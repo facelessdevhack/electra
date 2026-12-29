@@ -172,3 +172,58 @@ fn bbq_two_mode_qubit_resonator_via_vector_fit_satisfies_epr_and_kerr_relations(
     assert!(q_mode.purcell_t1.into_base().is_finite());
     assert!(q_mode.purcell_t1.into_base() > 5.0 * r_mode.purcell_t1.into_base());
 }
+
+#[test]
+fn bbq_finds_weakly_coupled_high_q_resonator_mode_with_coarse_scan() {
+    // Realistic cQED: transmon L_J = 10 nH, C_q = 80 fF (~5.63 GHz) weakly coupled via C_g = 2 fF
+    // to a high-Q (Q = 50,000) readout resonator at 7.12 GHz.
+    // Exact Y_env(s) has a sharp pole pair at 7.12 GHz whose zero-crossing window is < 3 MHz wide!
+    // Even with coarse scan_points = 128 across 1-12 GHz (~90 MHz spacing), pole-guided scanning must find BOTH modes.
+    let lj: f64 = 10e-9;
+    let cq: f64 = 80e-15;
+    let cg: f64 = 2e-15;
+    let lr: f64 = 2.0e-9;
+    let cr: f64 = 250e-15;
+    let rr: f64 = 4.5e6; // Q_r ~ 50,000
+
+    let w_r = 1.0 / (lr * (cr + cg)).sqrt();
+    let alpha_r = 1.0 / (2.0 * rr * (cr + cg));
+    // Exact rational expansion of s C_q + (s C_g * Y_res)/(s C_g + Y_res):
+    // Y_env(s) = s * (C_q + C_g*C_r/(C_g+C_r)) + constant_term + residues / (s - p) + conj
+    // Fit accurately on a dense grid around the resonator + broadband, then extract with coarse scan_points = 128.
+    let y_env_fn = |f_hz: f64| -> Complex64 {
+        let s = Complex64::new(0.0, TAU * f_hz);
+        let y_res = Complex64::new(1.0 / rr, 0.0) + s * cr + Complex64::new(1.0, 0.0) / (s * lr);
+        let y_g = s * cg;
+        s * cq + (y_g * y_res) / (y_g + y_res)
+    };
+    let f_r = w_r / TAU;
+    let mut freqs = Vec::new();
+    for i in 0..60 {
+        freqs.push(Frequency::from_base(3.0e9 + (7.0e9 * i as f64) / 59.0));
+    }
+    for i in -20..=20 {
+        freqs.push(Frequency::from_base(f_r * (1.0 + 2e-4 * i as f64)));
+    }
+    freqs.sort_by(|a, b| a.into_base().total_cmp(&b.into_base()));
+    freqs.dedup_by(|a, b| (a.into_base() - b.into_base()).abs() < 1.0);
+    let samples: Vec<Complex64> = freqs.iter().map(|f| y_env_fn(f.into_base())).collect();
+
+    let opts = VectorFitOptions {
+        order: 2,
+        iterations: 15,
+        relax: true,
+        enforce_stability: true,
+        fit_constant: true,
+        fit_proportional: true,
+    };
+    let _ = alpha_r;
+    let bbq = extract_bbq_from_admittance(&freqs, &samples, Inductance::from_base(lj), opts, 128)
+        .unwrap();
+    assert_eq!(
+        bbq.modes.len(),
+        2,
+        "coarse scan_points=128 missed narrow high-Q readout mode! found {} mode(s)",
+        bbq.modes.len()
+    );
+}

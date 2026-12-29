@@ -366,6 +366,7 @@ impl CryoChain {
                 && st.attenuation_db.is_finite()
                 && st.attenuation_db >= 0.0
                 && st.gain_db.is_finite()
+                && st.gain_db >= 0.0
                 && t_amp.is_finite()
                 && t_amp >= 0.0
                 && cap.is_finite()
@@ -383,10 +384,13 @@ impl CryoChain {
 
             // Passive attenuator thermal photon cascade (Krinner et al. 2019):
             let n_after_att = n_cur / att + (1.0 - 1.0 / att) * n_stage;
-            // Active amplifier adds (k_B T_amp / (h f)) noise photons referred to its input, then amplifies by `gain`.
+            // Active amplifier amplifies both input thermal AND vacuum zero-point (1/2) photons
+            // plus its added input-referred noise `k_B T_amp / (h f)`:
+            //   n_tot,out = G * (n_after_att + 1/2 + n_amp_added) => n_out = n_tot,out - 1/2,
+            // preserving the exact Caves / Friis identity T_out == cum_gain * T_sys_in!
             let n_amp_added = (K_B * t_amp) / (H_PLANCK * f);
             let n_out = if st.gain_db != 0.0 || t_amp > 0.0 {
-                gain * (n_after_att + n_amp_added)
+                gain * (n_after_att + 0.5 + n_amp_added) - 0.5
             } else {
                 n_after_att
             };

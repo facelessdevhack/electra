@@ -1,11 +1,11 @@
 //! Adjoint AC/DC/HB component sizing optimizer and multi-objective Pareto optimization
 //! backed by [`tyche_core`].
 //!
-//! - **Exact adjoint sensitivities** (`adjoint_dc_resistor_sensitivities`,
-//!   `adjoint_ac_branch_sensitivities`): computes exact gradients `dV_out / dR_k`,
-//!   `d|V_out(jw)|^2 / dR_k`, `d|V_out(jw)|^2 / dC_k`, and `d|V_out(jw)|^2 / dL_k` across
-//!   arbitrarily many parameters `K` using **one** transposed sparse MNA solve per frequency
-//!   (`(G + j w C)^T lambda = e_out`, `dV_out / dY_k = -(lambda_a - lambda_b) * (V_a - V_b)`).
+//! - **Exact adjoint sensitivities** (`adjoint_dc_sensitivities`,
+//!   `adjoint_ac_sensitivities`): computes exact gradients `dV_out_dc / dR_k`,
+//!   `dV_out(jw) / dR_k`, `dV_out(jw) / dC_k`, and `dV_out(jw) / dL_k` across
+//!   arbitrarily many parameters `K` using **one** transposed sparse MNA solve per operating point
+//!   or frequency (`(G + j w C)^T lambda = e_out`, `dV_out / dY_k = -(lambda_a - lambda_b) * (V_a - V_b)`).
 //! - **Projected gradient component sizing optimizer** (`optimize_sizing`): box-constrained
 //!   Barzilai–Borwein gradient descent with Armijo backtracking line search for DC, AC, and
 //!   Harmonic Balance (THD / fundamental gain) component sizing objectives.
@@ -63,6 +63,91 @@ pub struct AdjointPartSensitivity {
     pub dv_dvalue: Complex64,
     /// Real derivative `d|V_out| / d(value)` (for DC real signals, matches `dV_out / d(value)`).
     pub dmag_dvalue: f64,
+}
+
+/// Compute exact adjoint DC operating-point sensitivities `d(V_dc(out_pos) - V_dc(out_neg)) / dR_k`
+/// with respect to **every** linear resistor `R_k` in a linear or nonlinear [`SmallSignal`] circuit
+/// using **a single transposed sparse DC Jacobian solve** `J_dc^T lambda = e_{out_p} - e_{out_n}`.
+pub fn adjoint_dc_sensitivities(
+    small_signal: &SmallSignal<'_, '_>,
+    output_positive: &str,
+    output_negative: Option<&str>,
+) -> Result<Vec<AdjointPartSensitivity>, OptimizeError> {
+    let circuit = small_signal.net.linear();
+    let find_node = |name: &str| -> Result<usize, OptimizeError> {
+        if name == "0" || name.eq_ignore_ascii_case("gnd") {
+            return Ok(0);
+        }
+        circuit
+            .names
+            .iter()
+            .position(|n| n.eq_ignore_ascii_case(name))
+            .ok_or_else(|| OptimizeError::InvalidSpec(format!("unknown node `{name}`")))
+    };
+    let out_p = find_node(output_positive)?;
+    let out_n = match output_negative {
+        Some(n) => find_node(n)?,
+        None => 0,
+    };
+
+    // Transposed DC Jacobian solve (omega = 0): J_dc^T lambda = e_{out_p} - e_{out_n}.
+    let order = small_signal.units[0].len();
+    let dim = order - 1;
+    let mut pattern = Pattern::new(dim, |add| {
+        for st in &small_signal.stamps {
+            add(st.column as usize - 1, st.row as usize - 1);
+        }
+    })
+    .map_err(|e| OptimizeError::Circuit(format!("{e:?}")))?;
+    for st in &small_signal.stamps {
+        pattern.add(st.steady);
+    }
+    let mut rhs = vec![0.0; dim];
+    if out_p != 0 {
+        rhs[out_p - 1] += 1.0 / small_signal.units[0][out_p];
+    }
+    if out_n != 0 {
+        rhs[out_n - 1] -= 1.0 / small_signal.units[0][out_n];
+    }
+    let mut factor = Replay::new(&pattern).map_err(|e| OptimizeError::Circuit(format!("{e:?}")))?;
+    let mut w = vec![0.0; dim];
+    factor.solve(&rhs, &mut w);
+
+    let mut lambda = vec![0.0; order];
+    for r in 1..order {
+        lambda[r] = w[r - 1] / small_signal.units[1][r];
+    }
+
+    let dc_pt = small_signal.dc();
+    let v_dc = |node: usize| -> f64 {
+        if node == 0 {
+            0.0
+        } else {
+            dc_pt
+                .voltage(circuit.names.get(node))
+                .map_or(0.0, |v| v.into_base())
+        }
+    };
+
+    let mut out = Vec::new();
+    for (idx, part) in circuit.parts.iter().enumerate() {
+        let name = circuit.part_names.get(idx);
+        if name.is_empty() || name.ends_with("#load") {
+            continue;
+        }
+        if let Element::Resistor { branch } = part.element {
+            let g = circuit.branches[branch].conductance.into_base();
+            let v_ab = v_dc(part.positive) - v_dc(part.negative);
+            let lam_ab = lambda[part.positive] - lambda[part.negative];
+            let dv_dr = lam_ab * v_ab * (g * g);
+            out.push(AdjointPartSensitivity {
+                part_name: name.to_owned(),
+                dv_dvalue: Complex64::new(dv_dr, 0.0),
+                dmag_dvalue: dv_dr,
+            });
+        }
+    }
+    Ok(out)
 }
 
 /// Compute exact adjoint sensitivities of `V(out_pos) - V(out_neg)` with respect to **every**
@@ -556,9 +641,13 @@ where
     };
 
     // NSGA-II generational evolution.
+    let obj_dim = pop[0].objectives.len();
     for _gen in 0..options.generations {
         let mut offspring = Vec::with_capacity(options.population);
-        while offspring.len() < options.population {
+        let max_attempts = options.population.saturating_mul(10).max(16);
+        let mut attempts = 0usize;
+        while offspring.len() < options.population && attempts < max_attempts {
+            attempts += 1;
             let p1 = &pop[(next_u64() as usize) % pop.len()];
             let p2 = &pop[(next_u64() as usize) % pop.len()];
             let mut child = [0.0_f64; D];
@@ -577,7 +666,7 @@ where
             }
             if let Ok(objs) = eval_objectives(&child) {
                 evals += 1;
-                if objs.iter().all(|v| v.is_finite()) {
+                if objs.len() == obj_dim && objs.iter().all(|v| v.is_finite()) {
                     offspring.push(ParetoCandidate {
                         params: child.to_vec(),
                         objectives: objs,

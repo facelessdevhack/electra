@@ -359,7 +359,7 @@ pub struct SquidSpec {
     pub external_flux: MagneticFlux,
 }
 
-/// Validated DC SQUID with exact fluxoid quantization `phi_2 - phi_1 = 2 pi (Phi_ext - L_loop I_circ) / Phi_0`.
+/// Validated DC SQUID with exact fluxoid quantization `phi_2 - phi_1 = 2 pi (Phi_ext + (L_loop / 2) (I_1 - I_2)) / Phi_0`.
 #[derive(Clone, Copy, Debug)]
 pub struct DcSquid(SquidSpec);
 
@@ -399,7 +399,8 @@ impl DcSquid {
     /// For `L_loop = 0`, evaluates the exact closed form
     /// `I_c = sqrt((I_{c1} - I_{c2})^2 + 4 I_{c1} I_{c2} cos^2(pi Phi_ext / Phi_0))`.
     /// For `L_loop > 0`, maximizes `I_{c1} sin(phi_1) + I_{c2} sin(phi_2)` over `phi_1` subject to
-    /// `phi_2 - phi_1 + (pi L_loop / Phi_0) * (I_{c1} sin(phi_1) - I_{c2} sin(phi_2)) = 2 pi Phi_ext / Phi_0`.
+    /// `phi_2 - phi_1 = 2 pi Phi_ext / Phi_0 + (pi L_loop / Phi_0) * (I_{c1} sin(phi_1) - I_{c2} sin(phi_2))`
+    /// (consistent with Faraday's law `V_2 - V_1 = L_1 dI_1/dt - L_2 dI_2/dt` and diamagnetic screening).
     #[must_use]
     pub fn effective_critical_current(&self) -> ElectricCurrent {
         let ic1 = self.0.junction_1.spec().critical_current.into_base();
@@ -414,9 +415,9 @@ impl DcSquid {
         }
 
         // Exact closed-form fluxoid reduction via u = (phi_1 + phi_2)/2, v = (phi_2 - phi_1)/2:
-        // Fluxoid quantization: 2 v = phi_e - c * (I_1 - I_2), c = pi L / Phi_0,
+        // Fluxoid quantization: 2 v = phi_e + c * (I_1 - I_2), c = pi L / Phi_0,
         // where I_1 - I_2 = (I_c1 - I_c2) cos(v) sin(u) - (I_c1 + I_c2) sin(v) cos(u).
-        // For every feasible v, u solves A(v) sin(u) - B(v) cos(u) = (phi_e - 2 v) / c in closed form!
+        // For every feasible v, u solves A(v) sin(u) - B(v) cos(u) = (2 v - phi_e) / c in closed form!
         let phi_e = TAU * f_ext;
         let coeff = PI * l / PHI_0_WB;
         let i_max = ic1 + ic2;
@@ -427,7 +428,7 @@ impl DcSquid {
             let a_v = (ic1 - ic2) * v.cos();
             let b_v = (ic1 + ic2) * v.sin();
             let m = a_v.hypot(b_v);
-            let r = (phi_e - 2.0 * v) / coeff;
+            let r = (2.0 * v - phi_e) / coeff;
             if m <= 0.0 {
                 return (r.abs() < 1e-12).then_some((ic1 - ic2).abs());
             }
@@ -561,35 +562,68 @@ impl DcSquid {
                 phase_node: phi_node,
             })
         } else {
-            // Finite loop inductance: two arms each with L_loop / 2 in series with J1, J2;
-            // external flux offsets J2's phase by +phi_ext_rad.
+            // Finite loop inductance: two arms each with a 0 V current-sense source and L_loop / 2
+            // in series with J1 and J2. J1 owns the single loop phase state `phi_1`, while J2's
+            // gauge-invariant phase is enforced algebraically via exact fluxoid quantization:
+            //   phi_2 = phi_1 + phi_ext + (L_loop / (2 phi_0)) * (I_1 - I_2).
+            // Because d(phi_2)/dt = d(phi_1)/dt + (L_1 dI_1/dt - L_2 dI_2/dt)/phi_0 = V(arm2, neg)/phi_0,
+            // this is non-singular at DC and exact across DC, AC, transient, and harmonic balance!
+            let s1_mid = format!("{name}_s1");
+            let s2_mid = format!("{name}_s2");
             let arm1 = format!("{name}_arm1");
             let arm2 = format!("{name}_arm2");
+            let i1_node = format!("{name}_i1");
+            let i2_node = format!("{name}_i2");
             let half_l = Inductance::from_base(0.5 * l_loop);
-            circuit.add_inductor(&format!("{name}_L1"), [pos, &arm1], half_l)?;
-            circuit.add_inductor(&format!("{name}_L2"), [pos, &arm2], half_l)?;
+
+            let sense_1 = circuit.add_voltage_source(
+                &format!("{name}_Vs1"),
+                [pos, &s1_mid],
+                ElectricPotential::from_base(0.0),
+            )?;
+            let sense_2 = circuit.add_voltage_source(
+                &format!("{name}_Vs2"),
+                [pos, &s2_mid],
+                ElectricPotential::from_base(0.0),
+            )?;
+            circuit.add_inductor(&format!("{name}_L1"), [&s1_mid, &arm1], half_l)?;
+            circuit.add_inductor(&format!("{name}_L2"), [&s2_mid, &arm2], half_l)?;
+
+            // Mirror I_1, I_2 onto noiseless 1 Ω `#load` nodes so V(i1_node) = I_1, V(i2_node) = I_2.
+            circuit.add_cccs(
+                &format!("{name}_Fi1"),
+                ["0", &i1_node],
+                sense_1,
+                Dimensionless::from_base(1.0),
+            )?;
+            circuit.add_resistor(
+                &format!("{name}_ri1#load"),
+                [&i1_node, "0"],
+                ElectricalImpedance::from_base(1.0),
+            )?;
+            circuit.add_cccs(
+                &format!("{name}_Fi2"),
+                ["0", &i2_node],
+                sense_2,
+                Dimensionless::from_base(1.0),
+            )?;
+            circuit.add_resistor(
+                &format!("{name}_ri2#load"),
+                [&i2_node, "0"],
+                ElectricalImpedance::from_base(1.0),
+            )?;
+
             let j1 = self
                 .0
                 .junction_1
                 .stamp(circuit, &format!("{name}_J1"), [&arm1, neg])?;
 
-            // Stamp J2 with phase offset +phi_ext_rad:
-            let phi2_node = format!("{name}_J2_phi");
-            let c_phi = 1e-12;
-            let g_phi = c_phi / PHI_0_BAR_WB;
-            circuit.add_capacitor(
-                &format!("{name}_J2_Cphi"),
-                [&phi2_node, "0"],
-                Capacitance::from_base(c_phi),
-            )?;
-            circuit.add_vccs(
-                &format!("{name}_J2_Gphi"),
-                ["0", &phi2_node],
-                [&arm2, neg],
-                ElectricConductance::from_base(g_phi),
-            )?;
             let ic2 = self.0.junction_2.spec().critical_current.into_base();
-            let expr_str = format!("{ic2:.17e} * sin(V({phi2_node}) + ({phi_ext_rad:.17e}))");
+            let k_flux = (0.5 * l_loop) / PHI_0_BAR_WB;
+            let expr_str = format!(
+                "{ic2:.17e} * sin(V({phi1}) + ({phi_ext_rad:.17e}) + ({k_flux:.17e}) * (V({i1_node}) - V({i2_node})))",
+                phi1 = j1.phase_node
+            );
             let expr = BehavioralExpr::parse(&expr_str).map_err(NonlinearError::Source)?;
             circuit.behavioral_current(&format!("{name}_J2_Bj"), [&arm2, neg], expr)?;
             if self

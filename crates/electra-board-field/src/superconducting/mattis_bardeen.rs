@@ -374,15 +374,19 @@ fn mattis_bardeen_ratios(hw: f64, delta: f64, kt: f64) -> (f64, f64) {
     //    Substitute x = cosh(u), u in [0, u_max], dx / sqrt(x^2 - 1) = du -> completely smooth!
     let u_max = (40.0 / beta).max(1.0).acosh().max(6.0);
     let mut s1_a = 0.0;
-    // Composite 4-panel GL16 on [0, u_max] (tight panel near u = 0 where f(x) peaks).
+    // Composite 5-panel GL16 on [0, u_max] with an adaptive near-threshold panel at
+    // u_peak = sqrt(2 w) to resolve the logarithmic peak accurately down to MHz frequencies.
+    let u_peak = (2.0 * w).sqrt().clamp(1e-4, 0.25);
+    let u_mid = u_max.min(2.0);
     let panels = [
         0.0,
-        0.25 * u_max.min(2.0),
-        u_max.min(2.0),
-        0.5 * (u_max.min(2.0) + u_max),
+        u_peak,
+        0.25 * u_mid,
+        u_mid,
+        0.5 * (u_mid + u_max),
         u_max,
     ];
-    for p in 0..4 {
+    for p in 0..5 {
         let a = panels[p];
         let b = panels[p + 1];
         if b <= a {

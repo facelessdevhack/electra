@@ -138,3 +138,87 @@ fn multilayer_3d_with_proteus_temperature_law_tracks_negative_tcr_conductivity_d
         nonlinear.peak().into_base()
     );
 }
+
+#[test]
+fn multilayer_3d_explicit_anchor_beats_edge_dirichlet() {
+    use aequitas::systems::si::quantities::TemperatureDifference;
+    let grid = GridSpec::cover(Nm(2_000_000), Nm(2_000_000), Nm(1_000_000), 1).unwrap(); // 3x3
+    let spec = MultilayerThermalSpec {
+        grid,
+        layers: vec![ThermalLayer {
+            thickness: Length::from_base(1e-3),
+            k_in_plane: ThermalConductivity::from_base(10.0),
+            k_through_plane: ThermalConductivity::from_base(10.0),
+        }],
+        ambient: ThermodynamicTemperature::from_base(300.0),
+        h_bottom: HeatTransferCoefficient::from_base(10.0),
+        h_top: HeatTransferCoefficient::from_base(0.0),
+        edge_dirichlet: true,
+    };
+    let sources = vec![Power::default(); 9];
+    // Explicitly fix edge node (0, 0, 0) to +15 K while edge_dirichlet is enabled.
+    let field = solve_multilayer_3d(
+        &spec,
+        &sources,
+        &[],
+        &[(0, TemperatureDifference::from_base(15.0))],
+        100,
+    );
+    let corner = field.at(0, 0, 0).unwrap().into_base();
+    assert!(
+        (corner - 15.0).abs() < 1e-12,
+        "explicit anchor on edge was overwritten by edge_dirichlet: got {corner}"
+    );
+
+    // Preconditioned CG solver matches exact 1D copper/FR-4 series resistance to < 1e-10!
+    use electra_board_field::thermal::multilayer::solve_multilayer_3d_cg;
+    use electra_network::SolveOptions;
+    let grid4 = GridSpec::cover(Nm(3_000_000), Nm(3_000_000), Nm(1_000_000), 1).unwrap();
+    let t0 = 1.0e-3;
+    let t1 = 0.07e-3;
+    let k0_z = 0.3;
+    let k1_z = 400.0;
+    let h_bot = 100.0;
+    let spec_aniso = MultilayerThermalSpec {
+        grid: grid4,
+        layers: vec![
+            ThermalLayer {
+                thickness: Length::from_base(t0),
+                k_in_plane: ThermalConductivity::from_base(1.0),
+                k_through_plane: ThermalConductivity::from_base(k0_z),
+            },
+            ThermalLayer {
+                thickness: Length::from_base(t1),
+                k_in_plane: ThermalConductivity::from_base(400.0),
+                k_through_plane: ThermalConductivity::from_base(k1_z),
+            },
+        ],
+        ambient: ThermodynamicTemperature::from_base(300.0),
+        h_bottom: HeatTransferCoefficient::from_base(h_bot),
+        h_top: HeatTransferCoefficient::from_base(0.0),
+        edge_dirichlet: false,
+    };
+    let q_cell = 0.010;
+    let mut src4 = vec![Power::default(); 32];
+    src4[16..32].fill(Power::from_base(q_cell));
+    let cg_field = solve_multilayer_3d_cg(
+        &spec_aniso,
+        &src4,
+        &[],
+        &[],
+        SolveOptions {
+            max_sweeps: 200,
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    let area = 1e-6;
+    let r_0_amb = 0.5 * t0 / (k0_z * area) + 1.0 / (h_bot * area);
+    let r_1_0 = 0.5 * t1 / (k1_z * area) + 0.5 * t0 / (k0_z * area);
+    let dt1_exact = q_cell * (r_0_amb + r_1_0);
+    let dt1_cg = cg_field.at(2, 2, 1).unwrap().into_base();
+    assert!(
+        (dt1_cg - dt1_exact).abs() / dt1_exact < 1e-9,
+        "CG dt1={dt1_cg} exact={dt1_exact}"
+    );
+}

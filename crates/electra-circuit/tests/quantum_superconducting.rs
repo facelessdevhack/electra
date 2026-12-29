@@ -292,3 +292,161 @@ fn callen_welton_quantum_noise_and_dilution_refrigerator_budget() {
         report.final_photons.into_base()
     );
 }
+
+#[test]
+fn dc_squid_asymmetric_screening_sign_and_finite_inductance_mna_stamp() {
+    let j1 = JosephsonJunction::new(JosephsonSpec {
+        critical_current: ElectricCurrent::from_base(15e-6),
+        capacitance: Capacitance::from_base(20e-15),
+        shunt_resistance: ElectricalImpedance::from_base(500.0),
+    })
+    .unwrap();
+    let j2 = JosephsonJunction::new(JosephsonSpec {
+        critical_current: ElectricCurrent::from_base(5e-6),
+        capacitance: Capacitance::from_base(20e-15),
+        shunt_resistance: ElectricalImpedance::from_base(500.0),
+    })
+    .unwrap();
+    let l_loop = 100e-12; // 100 pH
+    // Exact fluxoid quantization: Phi_tot = Phi_ext + (L/2)(I_1 - I_2).
+    // At peak critical current I_c = I_c1 + I_c2 = 20 uA (phi_1 = phi_2 = pi/2),
+    // I_1 - I_2 = +10 uA creates positive self-flux +0.5 * L * (I_1 - I_2) = +5e-16 Wb,
+    // so peak I_c occurs at Phi_ext = -0.5 * L * (I_c1 - I_c2) = -5e-16 Wb!
+    let phi_peak = -0.5 * l_loop * (15e-6 - 5e-6);
+    let sq_peak = DcSquid::new(SquidSpec {
+        junction_1: j1,
+        junction_2: j2,
+        loop_inductance: Inductance::from_base(l_loop),
+        external_flux: MagneticFlux::from_base(phi_peak),
+    })
+    .unwrap();
+    let sq_opp = DcSquid::new(SquidSpec {
+        external_flux: MagneticFlux::from_base(-phi_peak),
+        ..*sq_peak.spec()
+    })
+    .unwrap();
+    let ic_peak = sq_peak.effective_critical_current().into_base();
+    let ic_opp = sq_opp.effective_critical_current().into_base();
+    assert!(
+        (ic_peak - 20e-6).abs() < 1e-8,
+        "expected peak I_c = 20 uA at Phi_ext = -L(Ic1-Ic2)/2, got ic_peak={ic_peak}, ic_opp={ic_opp}"
+    );
+    assert!(
+        ic_peak > ic_opp + 1e-7,
+        "peak must be at -L(Ic1-Ic2)/2 ({ic_peak}) > opposite sign ({ic_opp})"
+    );
+
+    // Finite-inductance DcSquid::stamp must converge cleanly in DC OP and small-signal AC!
+    let sq_sym = DcSquid::new(SquidSpec {
+        junction_1: j1,
+        junction_2: j1,
+        loop_inductance: Inductance::from_base(100e-12),
+        external_flux: MagneticFlux::from_base(0.25 * flux_quantum().into_base()),
+    })
+    .unwrap();
+    let mut ckt = NonlinearCircuit::new(parse("Iin 0 a 5u\n").unwrap());
+    sq_sym.stamp(&mut ckt, "SQL", ["a", "0"]).unwrap();
+    let dc = ckt
+        .operating_point(NewtonOptions::default())
+        .expect("finite-L DC SQUID stamp must be non-singular at DC");
+    assert!(dc.voltage("a").unwrap().into_base().abs() < 1e-12);
+    let ss = ckt
+        .small_signal(NewtonOptions::default())
+        .unwrap()
+        .with_source(
+            "Iin",
+            AcExcitation::Current(ElectricCurrent::from_base(Complex64::new(1.0, 0.0))),
+        )
+        .unwrap();
+    let z = ss
+        .solve(Frequency::from_base(1e9))
+        .unwrap()
+        .voltage("a")
+        .unwrap()
+        .into_base();
+    assert!(z.re.is_finite() && z.im.is_finite() && z.im > 0.0);
+}
+
+#[test]
+fn cryo_chain_quantum_amplifier_preserves_vacuum_fluctuations_and_friis_identity() {
+    use electra_circuit::quantum::CryoStage;
+    let f = Frequency::from_base(6e9);
+    let t_sql = CallenWeltonNoise::quantum_limit_temperature(f).unwrap();
+    let chain = CryoChain {
+        input_temperature: ThermodynamicTemperature::from_base(0.015),
+        input_rf_power_per_line: Power::from_base(1e-15),
+        stages: vec![CryoStage {
+            name: "TWPA".into(),
+            temperature: ThermodynamicTemperature::from_base(0.015),
+            attenuation_db: 0.0,
+            gain_db: 20.0, // G = 100
+            amplifier_noise_temp: t_sql,
+            cooling_capacity: Power::from_base(1e-3),
+            passive_heat_load_per_line: Power::from_base(1e-9),
+            line_count: 1,
+        }],
+    };
+    let rep = chain.evaluate(f).unwrap();
+    // Exact Friis identity: T_out == G * T_sys_in (both include input vacuum 1/2 photon + SQL 1/2 photon = 1 photon -> 100 photons at output)!
+    let t_out = rep.stages[0].output_noise_temperature.into_base();
+    let t_sys_in = rep.input_referred_noise_temperature.into_base();
+    assert!(
+        (t_out - 100.0 * t_sys_in).abs() / (100.0 * t_sys_in) < 1e-12,
+        "Friis quantum identity broken: t_out={t_out} vs G*t_sys_in={}",
+        100.0 * t_sys_in
+    );
+}
+
+#[test]
+fn josephson_junction_mna_transient_plasma_ringdown() {
+    use electra_circuit::TranSpec;
+    // Underdamped RCSJ junction pulsed by a small current step (0 -> 0.25 * I_c):
+    // must ring at plasma frequency f_p = 1 / (2 pi sqrt(L_J C_J)) and settle to phi = asin(0.25)!
+    let ic = 1.0e-6; // L_J ~ 329 pH
+    let cj = 200e-15; // f_p ~ 19.6 GHz (T_p ~ 51 ps)
+    let jj = JosephsonJunction::new(JosephsonSpec {
+        critical_current: ElectricCurrent::from_base(ic),
+        capacitance: Capacitance::from_base(cj),
+        shunt_resistance: ElectricalImpedance::from_base(200.0), // moderately damped
+    })
+    .unwrap();
+    let deck = "Iin 0 node PULSE(0 0.25u 10p 5p 5p 400p 1n)\n";
+    let mut ckt = NonlinearCircuit::new(parse(deck).unwrap());
+    let handles = jj.stamp(&mut ckt, "JTR", ["node", "0"]).unwrap();
+    let tr = ckt
+        .transient_with(
+            TranSpec {
+                step: Time::from_base(1e-12),
+                stop: Time::from_base(350e-12),
+                start: Time::from_base(0.0),
+                max_step: None,
+            },
+            NewtonOptions::default(),
+        )
+        .unwrap();
+    let phi_wave: Vec<aequitas::systems::si::quantities::ElectricPotential> = tr
+        .samples
+        .iter()
+        .map(|s| {
+            s.volts
+                .iter()
+                .find(|(n, _)| n.eq_ignore_ascii_case(&handles.phase_node))
+                .unwrap()
+                .1
+        })
+        .collect();
+    let phi_target = 0.25_f64.asin();
+    let phi_peak = phi_wave
+        .iter()
+        .map(|v| v.into_base())
+        .fold(0.0_f64, f64::max);
+    let phi_end = phi_wave.last().unwrap().into_base();
+    assert!(
+        phi_peak > phi_target * 1.05,
+        "underdamped JJ must overshoot phi_target={phi_target}, peak={phi_peak}"
+    );
+    assert!(
+        (phi_end - phi_target).abs() / phi_target < 0.05,
+        "JJ phase must settle to asin(0.25)={phi_target}, got {phi_end}"
+    );
+}

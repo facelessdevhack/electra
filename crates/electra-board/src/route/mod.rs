@@ -29,8 +29,8 @@ mod tree;
 pub use diff_pair::{DiffPairError, DiffPairRouteSpec, RoutedDiffPair, route_diff_pair};
 pub use grid::{Grid, NodeId};
 pub use meander::{
-    BendStyle, MeanderError, MeanderSpec, SynthesizedMeander, polyline_length, polyline_length_nm,
-    synthesize_cpw_resonator, synthesize_meander,
+    BendStyle, MeanderError, MeanderSide, MeanderSpec, SynthesizedMeander, polyline_length,
+    polyline_length_nm, synthesize_cpw_resonator, synthesize_meander, synthesize_meander_sided,
 };
 pub use pathfinder::{NetRoute, NetTerminals, PadObstacle, PathFinderParams, RouteOutcome, Router};
 

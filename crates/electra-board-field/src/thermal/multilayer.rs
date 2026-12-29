@@ -14,11 +14,12 @@
 //! (`ThermalConductance`, `TemperatureDifference`, `Power`) enforced statically by
 //! [`electra_network::sweep`].
 use super::{HeatTransferCoefficient, ThermalConductance};
+use aequitas::systems::si::dimensions::Power as PowerDim;
 use aequitas::systems::si::quantities::{
     Length, Power, TemperatureDifference, ThermalConductivity, ThermodynamicTemperature,
 };
 use electra_board::geom::GridSpec;
-use electra_network::{RelaxationRow, sweep};
+use electra_network::{Branch, RelaxationRow, SolveOptions, solve as solve_network_cg, sweep};
 use proteus::{ConstitutiveLaw, TemperatureLaw, ThermophysicalResponseSet};
 
 /// One layer in a 3D anisotropic thermal stackup (ordered bottom `z = 0` to top `z = nz - 1`).
@@ -159,12 +160,6 @@ pub fn solve_multilayer_3d(
     type NetworkTemp = <Power as std::ops::Div<ThermalConductance>>::Output;
     let mut is_fixed = vec![false; n_total];
     let mut temp = vec![NetworkTemp::default(); n_total];
-    for &(node, val) in fixed_anchors {
-        if node < n_total {
-            is_fixed[node] = true;
-            temp[node] = NetworkTemp::from_base(val.into_base());
-        }
-    }
     if spec.edge_dirichlet {
         for iz in 0..nz {
             for iy in 0..ny {
@@ -176,6 +171,13 @@ pub fn solve_multilayer_3d(
                     }
                 }
             }
+        }
+    }
+    // Explicit caller anchors take precedence over default edge Dirichlet boundary conditions.
+    for &(node, val) in fixed_anchors {
+        if node < n_total {
+            is_fixed[node] = true;
+            temp[node] = NetworkTemp::from_base(val.into_base());
         }
     }
 
@@ -297,6 +299,149 @@ pub fn solve_multilayer_3d(
             .collect(),
         ambient: spec.ambient,
     }
+}
+
+/// Solve linear 3D anisotropic steady-state heat conduction using preconditioned Conjugate
+/// Gradient via [`electra_network::solve`], achieving rapid `O(sqrt(kappa))` convergence even
+/// on extreme copper/FR-4 anisotropy (`k_xy / k_z >= 10^3`).
+pub fn solve_multilayer_3d_cg(
+    spec: &MultilayerThermalSpec,
+    heat_sources: &[Power],
+    vias: &[ThermalViaColumn],
+    fixed_anchors: &[(usize, TemperatureDifference)],
+    options: SolveOptions<PowerDim>,
+) -> Result<ThermalField3D, electra_network::Error<PowerDim>> {
+    let nx = spec.grid.nx;
+    let ny = spec.grid.ny;
+    let nz = spec.layers.len();
+    let n_total = nx * ny * nz;
+    if n_total == 0 {
+        return Ok(ThermalField3D {
+            grid: spec.grid,
+            nz,
+            temp_rise: Vec::new(),
+            ambient: spec.ambient,
+        });
+    }
+
+    type NetworkTemp = <Power as std::ops::Div<ThermalConductance>>::Output;
+    let h = spec.grid.pitch.length().into_base();
+    let cell_area = h * h;
+    let idx = |ix: usize, iy: usize, iz: usize| (iz * ny + iy) * nx + ix;
+
+    // Node `n_total` is the ambient reference sink (delta_T = 0) for top/bottom convection.
+    let amb_node = n_total;
+    let mut fixed: Vec<Option<NetworkTemp>> = vec![None; n_total + 1];
+    fixed[amb_node] = Some(NetworkTemp::default());
+    if spec.edge_dirichlet {
+        for iz in 0..nz {
+            for iy in 0..ny {
+                for ix in 0..nx {
+                    if ix == 0 || ix + 1 == nx || iy == 0 || iy + 1 == ny {
+                        fixed[idx(ix, iy, iz)] = Some(NetworkTemp::default());
+                    }
+                }
+            }
+        }
+    }
+    for &(node, val) in fixed_anchors {
+        if node < n_total {
+            fixed[node] = Some(NetworkTemp::from_base(val.into_base()));
+        }
+    }
+
+    let mut injections = vec![Power::default(); n_total + 1];
+    for (i, &p) in heat_sources.iter().take(n_total).enumerate() {
+        injections[i] = p;
+    }
+
+    let mut branches = Vec::with_capacity(4 * n_total);
+    let mut push_branch = |from: usize, to: usize, g_wk: f64| {
+        if g_wk.is_finite() && g_wk > 0.0 {
+            branches.push(Branch {
+                from,
+                to,
+                conductance: ThermalConductance::from_base(g_wk),
+            });
+        }
+    };
+
+    for (iz, layer) in spec.layers.iter().enumerate() {
+        let g_xy = layer.k_in_plane.into_base() * layer.thickness.into_base();
+        for iy in 0..ny {
+            for ix in 0..nx {
+                let a = idx(ix, iy, iz);
+                if ix + 1 < nx {
+                    push_branch(a, idx(ix + 1, iy, iz), g_xy);
+                }
+                if iy + 1 < ny {
+                    push_branch(a, idx(ix, iy + 1, iz), g_xy);
+                }
+            }
+        }
+    }
+    for iz in 0..nz.saturating_sub(1) {
+        let l0 = spec.layers[iz];
+        let l1 = spec.layers[iz + 1];
+        let r0 = 0.5 * l0.thickness.into_base() / (l0.k_through_plane.into_base() * cell_area);
+        let r1 = 0.5 * l1.thickness.into_base() / (l1.k_through_plane.into_base() * cell_area);
+        if (r0 + r1).is_finite() && (r0 + r1) > 0.0 {
+            let g_z = (r0 + r1).recip();
+            for iy in 0..ny {
+                for ix in 0..nx {
+                    push_branch(idx(ix, iy, iz), idx(ix, iy, iz + 1), g_z);
+                }
+            }
+        }
+    }
+    for via in vias {
+        if via.ix < nx && via.iy < ny && via.lower_layer + 1 < nz {
+            push_branch(
+                idx(via.ix, via.iy, via.lower_layer),
+                idx(via.ix, via.iy, via.lower_layer + 1),
+                via.conductance.into_base(),
+            );
+        }
+    }
+    let hb = spec.h_bottom.into_base();
+    if hb.is_finite() && hb > 0.0 {
+        let l_bot = spec.layers[0];
+        let r_half =
+            0.5 * l_bot.thickness.into_base() / (l_bot.k_through_plane.into_base() * cell_area);
+        let r_conv = 1.0 / (hb * cell_area);
+        let g_bot = (r_half + r_conv).recip();
+        for iy in 0..ny {
+            for ix in 0..nx {
+                push_branch(idx(ix, iy, 0), amb_node, g_bot);
+            }
+        }
+    }
+    let ht = spec.h_top.into_base();
+    if ht.is_finite() && ht > 0.0 {
+        let l_top = spec.layers[nz - 1];
+        let r_half =
+            0.5 * l_top.thickness.into_base() / (l_top.k_through_plane.into_base() * cell_area);
+        let r_conv = 1.0 / (ht * cell_area);
+        let g_top = (r_half + r_conv).recip();
+        for iy in 0..ny {
+            for ix in 0..nx {
+                push_branch(idx(ix, iy, nz - 1), amb_node, g_top);
+            }
+        }
+    }
+
+    let op = solve_network_cg(&fixed, &injections, &branches, options)?;
+    Ok(ThermalField3D {
+        grid: spec.grid,
+        nz,
+        temp_rise: op
+            .potentials
+            .into_iter()
+            .take(n_total)
+            .map(|t| TemperatureDifference::from_base(t.into_base()))
+            .collect(),
+        ambient: spec.ambient,
+    })
 }
 
 /// Nonlinear temperature-dependent 3D anisotropic thermal solver driven by a slice of

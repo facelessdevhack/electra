@@ -323,18 +323,19 @@ impl GdsLibrary {
                         datatype,
                         points,
                     } => {
-                        if points.len() < 3 {
+                        let mut ring = points.clone();
+                        if ring.first() != ring.last() {
+                            ring.push(ring[0]);
+                        }
+                        if ring.len() < 4 {
                             return Err(GdsError::InvalidFormat(
-                                "BOUNDARY requires >= 3 points".into(),
+                                "BOUNDARY requires >= 3 distinct vertices (4 closed XY points)"
+                                    .into(),
                             ));
                         }
                         write_empty_rec(&mut buf, REC_BOUNDARY);
                         write_i16_rec(&mut buf, REC_LAYER, &[*layer]);
                         write_i16_rec(&mut buf, REC_DATATYPE, &[*datatype]);
-                        let mut ring = points.clone();
-                        if ring.first() != ring.last() {
-                            ring.push(ring[0]);
-                        }
                         write_xy_rec(&mut buf, &ring)?;
                         write_empty_rec(&mut buf, REC_ENDEL);
                     }
@@ -452,6 +453,11 @@ impl GdsLibrary {
                     cell.elements.push(elem);
                 }
                 REC_ENDLIB => {
+                    if cur_cell.is_some() {
+                        return Err(GdsError::InvalidFormat(
+                            "unclosed BGNSTR before ENDLIB".into(),
+                        ));
+                    }
                     seen_endlib = true;
                     break;
                 }
@@ -631,11 +637,11 @@ fn write_ascii_rec(buf: &mut Vec<u8>, code: u16, text: &str) -> Result<(), GdsEr
 }
 
 fn read_ascii(payload: &[u8]) -> String {
-    let trimmed = match payload.last() {
-        Some(0) => &payload[..payload.len() - 1],
-        _ => payload,
-    };
-    String::from_utf8_lossy(trimmed).into_owned()
+    let end = payload
+        .iter()
+        .rposition(|&b| b != 0)
+        .map_or(0, |idx| idx + 1);
+    String::from_utf8_lossy(&payload[..end]).into_owned()
 }
 
 fn write_real8_rec(buf: &mut Vec<u8>, code: u16, vals: &[f64]) {
@@ -680,6 +686,9 @@ fn write_transform(buf: &mut Vec<u8>, tr: GdsTransform) {
 
 /// Encode an IEEE-754 `f64` into Calma GDSII IBM System/360 64-bit Excess-64 floating point:
 /// `(-1)^sign * (mantissa / 2^56) * 16^(exponent - 64)`, with normalized mantissa in `[1/16, 1)`.
+///
+/// Subnormal / underflow magnitudes below IBM REAL8 range (`< 16^-65`) flush cleanly to zero;
+/// magnitudes exceeding IBM REAL8 range (`>= 16^63`) saturate to the largest finite REAL8 value.
 #[must_use]
 pub fn encode_ibm_real8(value: f64) -> [u8; 8] {
     if value == 0.0 || !value.is_finite() {
@@ -687,9 +696,16 @@ pub fn encode_ibm_real8(value: f64) -> [u8; 8] {
     }
     let sign: u8 = if value.is_sign_negative() { 0x80 } else { 0x00 };
     let mut abs_v = value.abs();
-    // Find base-16 exponent e such that 1/16 <= abs_v / 16^e < 1.
+    // Base-16 exponent e such that 1/16 <= abs_v / 16^e < 1:
     let mut exp16 = (abs_v.log2() / 4.0).floor() as i32 + 1;
-    abs_v /= 16.0_f64.powi(exp16);
+    // IBM Excess-64 biased exponent range is [0, 127] => exp16 in [-64, 63].
+    if exp16 < -64 {
+        return [0u8; 8];
+    }
+    if exp16 > 63 {
+        return [sign | 0x7F, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF];
+    }
+    abs_v *= 16.0_f64.powi(-exp16);
     while abs_v >= 1.0 {
         abs_v /= 16.0;
         exp16 += 1;
@@ -698,10 +714,20 @@ pub fn encode_ibm_real8(value: f64) -> [u8; 8] {
         abs_v *= 16.0;
         exp16 -= 1;
     }
-    let biased_exp = (exp16 + 64).clamp(0, 127) as u8;
+    if exp16 < -64 {
+        return [0u8; 8];
+    }
+    if exp16 > 63 {
+        return [sign | 0x7F, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF];
+    }
+    let biased_exp = (exp16 + 64) as u8;
     let frac = (abs_v * (1u64 << 56) as f64).round() as u64;
     let (biased_exp, frac) = if frac >= (1u64 << 56) {
-        (biased_exp.saturating_add(1).min(127), frac >> 4)
+        if biased_exp == 127 {
+            (127, (1u64 << 56) - 1)
+        } else {
+            (biased_exp + 1, frac >> 4)
+        }
     } else {
         (biased_exp, frac)
     };

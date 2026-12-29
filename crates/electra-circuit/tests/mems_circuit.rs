@@ -205,3 +205,109 @@ fn linearized_cmut_bvd_stamp_and_behavioral_voltage_noise_bugfix() {
         noise.points[0]
     );
 }
+
+#[test]
+fn nonlinear_cmut_near_pull_in_and_transient_ringdown() {
+    use aequitas::systems::si::quantities::Time;
+    use electra_circuit::TranSpec;
+
+    let cmut = test_cmut();
+    let (v_pi, _) = cmut.pull_in();
+
+    // 1. Stress test near pull-in: 95% of V_pi must converge accurately to analytical equilibrium!
+    let v_high = 0.95 * v_pi.into_base();
+    let op_hi = cmut
+        .operating_point(ElectricPotential::from_base(v_high))
+        .unwrap();
+    let deck_hi = format!("Vbias src 0 {v_high:.12}\nRsrc src port 100\n");
+    let mut ckt_hi = NonlinearCircuit::new(parse(&deck_hi).unwrap());
+    let handles_hi = stamp_cmut_nonlinear(
+        &mut ckt_hi,
+        "CMUT_HI",
+        ["port", "0"],
+        &cmut,
+        DampingCoefficient::from_base(0.0),
+        Mass::from_base(0.0),
+    )
+    .unwrap();
+    let dc_hi = ckt_hi.operating_point(NewtonOptions::default()).unwrap();
+    let w_hi = handles_hi
+        .displacement_from_voltage(
+            dc_hi
+                .voltage(&handles_hi.normalized_displacement_node)
+                .unwrap(),
+        )
+        .into_base();
+    assert!(
+        (w_hi - op_hi.static_displacement.into_base()).abs()
+            / op_hi.static_displacement.into_base()
+            < 1e-7,
+        "0.95*V_pi displacement mismatch: sim={w_hi} ref={}",
+        op_hi.static_displacement.into_base()
+    );
+
+    // 2. Transient pulse excitation around 0.6 * V_pi bias settles cleanly to DC equilibrium!
+    let v0 = 0.6 * v_pi.into_base();
+    let v1 = 0.7 * v_pi.into_base();
+    let deck_tr =
+        format!("Vbias src 0 PULSE({v0:.8} {v1:.8} 50n 10n 10n 500n 2u)\nRsrc src port 500\n");
+    let mut ckt_tr = NonlinearCircuit::new(parse(&deck_tr).unwrap());
+    let handles_tr = stamp_cmut_nonlinear(
+        &mut ckt_tr,
+        "CMUT_TR",
+        ["port", "0"],
+        &cmut,
+        DampingCoefficient::from_base(0.0),
+        Mass::from_base(0.0),
+    )
+    .unwrap();
+    let tr = ckt_tr
+        .transient_with(
+            TranSpec {
+                step: Time::from_base(5e-9),
+                stop: Time::from_base(350e-9),
+                start: Time::from_base(0.0),
+                max_step: None,
+            },
+            NewtonOptions::default(),
+        )
+        .unwrap();
+    let u_vals: Vec<ElectricPotential> = tr
+        .samples
+        .iter()
+        .map(|s| {
+            s.volts
+                .iter()
+                .find(|(n, _)| n.eq_ignore_ascii_case(&handles_tr.normalized_displacement_node))
+                .unwrap()
+                .1
+        })
+        .collect();
+    let w_start = handles_tr.displacement_from_voltage(u_vals[0]).into_base();
+    let w_peak = u_vals
+        .iter()
+        .map(|&v| handles_tr.displacement_from_voltage(v).into_base())
+        .fold(0.0_f64, f64::max);
+    let w_end = handles_tr
+        .displacement_from_voltage(*u_vals.last().unwrap())
+        .into_base();
+    let w_ref0 = cmut
+        .operating_point(ElectricPotential::from_base(v0))
+        .unwrap()
+        .static_displacement
+        .into_base();
+    let w_ref1 = cmut
+        .operating_point(ElectricPotential::from_base(v1))
+        .unwrap()
+        .static_displacement
+        .into_base();
+    assert!((w_start - w_ref0).abs() / w_ref0 < 1e-6);
+    assert!(
+        w_peak > w_ref1,
+        "underdamped CMUT step must overshoot static w1"
+    );
+    assert!(
+        (w_end - w_ref1).abs() / w_ref1 < 0.05,
+        "CMUT transient should approach w_ref1={w_ref1}, got w_end={w_end}"
+    );
+}

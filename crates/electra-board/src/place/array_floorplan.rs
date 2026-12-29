@@ -219,21 +219,34 @@ pub fn floorplan_array(spec: ArrayFloorplanSpec) -> Result<ArrayFloorplan, Floor
     let n = centers.len();
     let perim_w = (pad_max_x - pad_min_x).max(1) as f64;
     let perim_h = (pad_max_y - pad_min_y).max(1) as f64;
+    let half_h = 0.5 * perim_h;
+    let mid_y = 0.5 * (pad_min_y + pad_max_y) as f64;
     let perim = 2.0 * (perim_w + perim_h);
     let mut pads = vec![Point::default(); n];
     for (rank, &elem_idx) in order.iter().enumerate() {
-        // Walk perimeter counter-clockwise starting from middle of left edge (-pi)
+        // Walk perimeter counter-clockwise starting from middle of left edge (angle -pi),
+        // aligned directly with `atan2(y, x)` ordering in `[-pi, +pi]` to minimize fanout skew:
+        //   [0, half_h):                     left edge going down from mid_y to pad_min_y
+        //   [half_h, half_h + w):            bottom edge going right to pad_max_x
+        //   [half_h + w, half_h + w + h):    right edge going up to pad_max_y
+        //   [half_h + w + h, half_h + 2w + h): top edge going left to pad_min_x
+        //   [half_h + 2w + h, perim):        left edge going down from pad_max_y back to mid_y
         let s = perim * ((rank as f64 + 0.5) / n as f64);
-        let (px, py) = if s < perim_w {
-            (pad_min_x as f64 + s, pad_min_y as f64)
-        } else if s < perim_w + perim_h {
-            (pad_max_x as f64, pad_min_y as f64 + (s - perim_w))
-        } else if s < 2.0 * perim_w + perim_h {
-            (pad_max_x as f64 - (s - perim_w - perim_h), pad_max_y as f64)
+        let (px, py) = if s < half_h {
+            (pad_min_x as f64, mid_y - s)
+        } else if s < half_h + perim_w {
+            (pad_min_x as f64 + (s - half_h), pad_min_y as f64)
+        } else if s < half_h + perim_w + perim_h {
+            (pad_max_x as f64, pad_min_y as f64 + (s - half_h - perim_w))
+        } else if s < half_h + 2.0 * perim_w + perim_h {
+            (
+                pad_max_x as f64 - (s - half_h - perim_w - perim_h),
+                pad_max_y as f64,
+            )
         } else {
             (
                 pad_min_x as f64,
-                pad_max_y as f64 - (s - 2.0 * perim_w - perim_h),
+                pad_max_y as f64 - (s - half_h - 2.0 * perim_w - perim_h),
             )
         };
         pads[elem_idx] = Point::new(Nm(px.round() as i64), Nm(py.round() as i64));
@@ -297,8 +310,16 @@ impl ArrayFloorplan {
 
         let mut top = GdsCell::new("ARRAY_TOP");
         for el in &self.elements {
-            let ox = i32::try_from(el.center.x.0).unwrap_or(0);
-            let oy = i32::try_from(el.center.y.0).unwrap_or(0);
+            let ox = i32::try_from(el.center.x.0).map_err(|_| {
+                crate::fabrication::gdsii::GdsError::InvalidFormat(
+                    "element coordinate exceeds 32-bit GDSII dbu".into(),
+                )
+            })?;
+            let oy = i32::try_from(el.center.y.0).map_err(|_| {
+                crate::fabrication::gdsii::GdsError::InvalidFormat(
+                    "element coordinate exceeds 32-bit GDSII dbu".into(),
+                )
+            })?;
             top.elements.push(GdsElement::CellRef {
                 cell_name: "ELEMENT".into(),
                 origin: (ox, oy),
