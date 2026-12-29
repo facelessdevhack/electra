@@ -485,7 +485,7 @@ dependencies = [
 
 [[package]]
 name = "electra-ac"
-version = "0.12.6"
+version = "0.12.7"
 dependencies = [
  "aequitas 0.14.0",
  "electra-network",
@@ -593,9 +593,9 @@ dependencies = [
 
 [[package]]
 name = "eunomia"
-version = "0.13.16"
+version = "0.13.18"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "4e1d99f33c419a61f16a0d3a90a1c65130fcc745a85c793bf94f79bd2ee6538c"
+checksum = "66b927aee7e1ebe3a99fe9de2bce11520de8fe940a06a486f8f7331e01534608"
 dependencies = [
  "bytemuck",
  "eunomia-derive",
