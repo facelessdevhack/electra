@@ -279,7 +279,7 @@ fn callen_welton_quantum_noise_and_dilution_refrigerator_budget() {
     )
     .unwrap()
     .into_base();
-    assert!((q_sum.points[0].output_psd_v2_hz - sv_6g_ref).abs() / sv_6g_ref < 1e-12);
+    assert!((q_sum.points[0].output.into_base() - sv_6g_ref).abs() / sv_6g_ref < 1e-12);
 
     // Standard 5-stage 60 dB drive line at 6 GHz: suppresses 300 K (~1040 photons) to < 1e-2 photons at MXC!
     let chain = CryoChain::standard_drive_line(20, Power::from_base(1e-5)); // 20 lines, -20 dBm

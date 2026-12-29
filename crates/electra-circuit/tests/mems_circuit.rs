@@ -200,7 +200,7 @@ fn linearized_cmut_bvd_stamp_and_behavioral_voltage_noise_bugfix() {
         )
         .unwrap();
     assert!(
-        noise.points[0].output_psd_v2_hz < 1e-30,
+        noise.points[0].output.into_base() < 1e-30,
         "behavioral_voltage injected spurious noise: {:?}",
         noise.points[0]
     );

@@ -10,9 +10,11 @@
 //!   cascaded thermal photon population `n_out,k = n_out,k-1 / A_k + (1 - 1/A_k) n_th(f, T_k)`,
 //!   coaxial passive conductive heat load, RF attenuator dissipation, per-stage cooling margin,
 //!   and readout amplifier chain noise temperature.
-use crate::nonlinear::{NoisePoint, NoiseSpec, NoiseSummary, NonlinearError, SmallSignal};
+use crate::nonlinear::{
+    InputNoise, NoisePoint, NoiseSpec, NoiseSummary, NonlinearError, SmallSignal,
+};
 use crate::semiconductor::ThermodynamicTemperature;
-use crate::{ElectricConductance, ElectricPotential, ElectricalImpedance, Frequency};
+use crate::{ElectricConductance, ElectricalImpedance, Frequency};
 use aequitas::systems::si::constants::{BOLTZMANN_CONSTANT, PLANCK_CONSTANT};
 use aequitas::systems::si::quantities::{CurrentNoisePsd, Dimensionless, Power, VoltageNoisePsd};
 use std::error::Error;
@@ -149,54 +151,37 @@ impl CallenWeltonNoise {
                 .map_err(|_| crate::MnaError::InvalidOptions)?
                 .into_base();
             let q_factor = t_eff / t;
-            let mut total = 0.0;
+            let mut total = VoltageNoisePsd::default();
             let mut contributions = Vec::with_capacity(pt.contributions.len());
             for (label, psd) in pt.contributions {
                 // Thermal noise entries scale with Callen-Welton T_eff / T; shot/flicker entries stay unchanged.
                 let is_non_thermal = label.ends_with(":shot")
                     || label.ends_with(":ic_shot")
                     || label.ends_with(":ib_shot")
-                    || label.ends_with(":flicker");
+                    || label.ends_with(":flicker")
+                    || label.ends_with(":added");
                 let scaled = if is_non_thermal { psd } else { psd * q_factor };
                 total += scaled;
                 contributions.push((label, scaled));
             }
-            let input_referred_psd_v2_hz = pt.input_referred_psd_v2_hz.map(|v| {
-                if pt.output_psd_v2_hz > 0.0 {
-                    v * (total / pt.output_psd_v2_hz)
-                } else {
-                    v
-                }
+            let classical = pt.output.into_base();
+            let ratio = if classical > 0.0 {
+                total.into_base() / classical
+            } else {
+                1.0
+            };
+            let input = pt.input.map(|noise| match noise {
+                InputNoise::Voltage(density) => InputNoise::Voltage(density * ratio),
+                InputNoise::Current(density) => InputNoise::Current(density * ratio),
             });
             points.push(NoisePoint {
                 frequency: pt.frequency,
-                output_psd_v2_hz: total,
-                input_referred_psd_v2_hz,
+                output: total,
+                input,
                 contributions,
             });
         }
-        // Recompute sorted trapezoidal integrated RMS voltage noise.
-        let mut order: Vec<usize> = (0..points.len()).collect();
-        order.sort_by(|&a, &b| {
-            points[a]
-                .frequency
-                .into_base()
-                .total_cmp(&points[b].frequency.into_base())
-        });
-        let mut integral = 0.0;
-        for pair in order.windows(2) {
-            let p0 = &points[pair[0]];
-            let p1 = &points[pair[1]];
-            let f0 = p0.frequency.into_base();
-            let f1 = p1.frequency.into_base();
-            if f1 > f0 {
-                integral += 0.5 * (f1 - f0) * (p0.output_psd_v2_hz + p1.output_psd_v2_hz);
-            }
-        }
-        Ok(NoiseSummary {
-            points,
-            integrated_rms: ElectricPotential::from_base(integral.sqrt()),
-        })
+        Ok(NoiseSummary::new(points))
     }
 }
 
