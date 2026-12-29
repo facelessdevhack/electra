@@ -264,9 +264,14 @@ impl<'a, const STATES: usize> Run<'a, STATES> {
         u: &[f64; U],
     ) -> Option<([f64; STATES], [f64; U], Trial<'a, STATES, U>)> {
         // First without the directions whose change can be rounding, see `Lap::steps`.
-        [trial.lap.rounding(), 0.]
-            .into_iter()
-            .find_map(|rounding| self.along(search, steps, trial, x, u, rounding))
+        let period = search.period(u)?;
+        let [first, all] =
+            [trial.lap.rounding(), 0.].map(|rounding| trial.step(x, search.aims, period, rounding));
+        self.along(search, steps, trial, x, u, first).or_else(|| {
+            (all != first)
+                .then(|| self.along(search, steps, trial, x, u, all))
+                .flatten()
+        })
     }
 
     fn along<const U: usize>(
@@ -276,9 +281,8 @@ impl<'a, const STATES: usize> Run<'a, STATES> {
         trial: &Trial<'a, STATES, U>,
         x: &[f64; STATES],
         u: &[f64; U],
-        rounding: f64,
+        (dx, du): ([f64; STATES], [f64; U]),
     ) -> Option<([f64; STATES], [f64; U], Trial<'a, STATES, U>)> {
-        let (dx, du) = trial.step(x, search.aims, search.period(u)?, rounding);
         let largest = du.iter().fold(0_f64, |a, v| a.max(v.abs()));
         let mut part = (search.reach.into_base() / largest).min(1.);
         for _ in 0..HALVINGS {

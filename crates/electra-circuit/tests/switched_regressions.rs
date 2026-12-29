@@ -568,3 +568,36 @@ fn a_slow_drift_in_a_long_pattern_has_no_period() {
         );
     }
 }
+
+/// The laps so far must not carry a drifting charge to a voltage at which its drift looks small.
+#[test]
+fn a_drift_beside_floating_branches_has_no_period() {
+    for rise in [3e-8, 1e-7, 2e-7, 3e-7] {
+        let mut net = SwitchedNetlist::new();
+        let [bus, swing, out, slow] = [(); 4].map(|()| net.node());
+        net.voltage(bus, GROUND, volt(12.)).unwrap();
+        let high = net.switch(bus, swing, ohm(0.05)).unwrap();
+        net.diode(GROUND, swing, volt(0.4), ohm(0.05)).unwrap();
+        net.inductor(swing, out, henry(100e-6)).unwrap();
+        net.capacitor(out, GROUND, farad(100e-6)).unwrap();
+        net.resistor(out, GROUND, ohm(3.)).unwrap();
+        for k in 1..=5 {
+            let [a, middle] = [(); 2].map(|()| net.node());
+            net.resistor(swing, a, ohm(50.)).unwrap();
+            net.capacitor(a, middle, farad(1e-9 * f64::from(k)))
+                .unwrap();
+            net.capacitor(middle, GROUND, farad(2e-9)).unwrap();
+        }
+        net.current(GROUND, slow, amp(100e-12 * rise / 200e-6))
+            .unwrap();
+        net.capacitor(slow, GROUND, farad(100e-12)).unwrap();
+        let circuit = net.prepare::<13>().unwrap();
+        let cycle = [
+            (circuit.gates(&[high]), sec(2.5e-6)),
+            (circuit.gates(&[]), sec(7.5e-6)),
+        ];
+        let pattern: Vec<_> = std::iter::repeat_n(cycle, 20).flatten().collect();
+        let orbit = circuit.periodic(&pattern, circuit.rest());
+        assert!(matches!(orbit, Err(CircuitError::Periodic)), "{rise:e} V");
+    }
+}

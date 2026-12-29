@@ -6,9 +6,6 @@ import tomllib
 import unittest
 
 ROOT = Path(__file__).resolve().parents[2]
-# Published by hand, not by the release workflow.
-APART = {"electra-review"}
-
 
 def declared(root):
     """Version of every workspace crate that may be published."""
@@ -35,10 +32,7 @@ def planned(root):
 
 class ReleaseCohort(unittest.TestCase):
     def test_the_plan_names_the_version_of_every_manifest(self):
-        versions = declared(ROOT)
-        self.assertLessEqual(APART, versions.keys())
-        want = {name: v for name, v in versions.items() if name not in APART}
-        self.assertEqual(planned(ROOT), want)
+        self.assertEqual(planned(ROOT), declared(ROOT))
 
 
 if __name__ == "__main__":

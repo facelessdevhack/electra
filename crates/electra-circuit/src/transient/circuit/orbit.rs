@@ -64,6 +64,10 @@ const HALVINGS: usize = 200;
 const PROBE: f64 = 1e-3;
 /// Number of free periods after a step that changes which parts conduct.
 const PASSING: u32 = 8;
+/// Number of periods in a row that a search runs before it leaps.
+const WALK: u32 = 32;
+/// Number of steps in a row that may bring less than a tenth.
+const SHORT: u32 = 8;
 /// Largest number of free periods between two Newton steps.
 const LONGEST: u32 = 2048;
 
@@ -306,6 +310,13 @@ impl<'a, const N: usize> Lap<'a, N> {
     pub(super) fn rounding(&self) -> f64 {
         rounding(N, self.intervals.len())
     }
+    /// Largest change over the period in units of the states of `scale`. The closure is a fraction
+    /// of the values of the lap itself, so a steady drift looks smaller the further it has led.
+    fn drift(&self, start: &[f64; N], scale: &Self) -> f64 {
+        (0..N).fold(0., |most, i| {
+            most.max((self.end[i] - start[i]).abs() / scale.sizes[1][i])
+        })
+    }
 
     /// Largest change over the period. States of rounding count by the size of the others.
     pub(super) fn gap(&self, start: &[f64; N]) -> f64 {
@@ -374,6 +385,7 @@ impl<'a, const STATES: usize> Run<'a, STATES> {
             (x, lap) = self.enclosed(pattern, x, lap)?;
         }
         let mut free = 1;
+        let mut short = 0;
         let mut history = History::default();
         loop {
             if lap.closure <= EXACT {
@@ -392,8 +404,12 @@ impl<'a, const STATES: usize> Run<'a, STATES> {
                     let trial = std::array::from_fn(|i| x[i] + part * step[i]);
                     // A trial state far from the orbit may have no solution of its own.
                     if let Ok(l) = self.lap(pattern, trial)
-                        && l.closure < 0.9 * lap.closure
+                        && let gain = l.closure / lap.closure
+                        && gain < if short < SHORT { 1. - 0.3 * part } else { 0.9 }
                     {
+                        // The next step starts on the other side of the event that made
+                        // this one short.
+                        short = if gain < 0.9 { 0 } else { short + 1 };
                         next = Some((trial, l));
                         break 'steps;
                     }
@@ -406,6 +422,7 @@ impl<'a, const STATES: usize> Run<'a, STATES> {
                 && let Some(trial) = history.ahead(&lap)
                 && let Ok(l) = self.lap(pattern, trial)
                 && l.closure < 0.5 * lap.closure
+                && l.drift(&trial, &lap) < 0.5 * lap.drift(&x, &lap)
             {
                 next = Some((trial, l));
             }
@@ -416,6 +433,7 @@ impl<'a, const STATES: usize> Run<'a, STATES> {
                 && let trial = std::array::from_fn(|i| x[i] + step[i])
                 && let Ok(l) = self.settled(pattern, trial, PASSING)
                 && l.1.closure < 0.5 * lap.closure
+                && l.1.drift(&l.0, &lap) < 0.5 * lap.drift(&x, &lap)
             {
                 next = Some(l);
             }
@@ -433,9 +451,10 @@ impl<'a, const STATES: usize> Run<'a, STATES> {
             // Far from the orbit the events change from lap to lap. Let the circuit settle by
             // itself, longer each time. Steps that only seem to help in between do not
             // shorten it again.
-            (x, lap) = match self.settled(pattern, lap.end, free) {
+            (x, lap) = match self.drifted(pattern, lap.end, free) {
                 Ok(next) => {
                     free *= 2;
+                    short = 0;
                     next
                 }
                 Err(_) if !rested => {
@@ -541,6 +560,42 @@ impl<'a, const STATES: usize> Run<'a, STATES> {
             }
         }
         Ok(found.unwrap_or((x, lap)))
+    }
+
+    /// About where `periods` free periods lead. A charge that only leakage moves changes by the
+    /// same small amount for thousands of periods. Once the rest has settled, a leap along this
+    /// change takes the place of most of them, if the circuit is no further from a period after it.
+    fn drifted(
+        &mut self,
+        pattern: &[(Conduction, Time)],
+        start: [f64; STATES],
+        periods: u32,
+    ) -> Result<([f64; STATES], Lap<'a, STATES>), CircuitError> {
+        let first = periods.min(WALK);
+        let (mut x, mut lap) = self.settled(pattern, start, first)?;
+        let mut left = periods - first;
+        let mut leap = left;
+        while left > 0 {
+            leap = leap.min(left);
+            if leap > PASSING {
+                let trial = std::array::from_fn(|i| x[i] + f64::from(leap) * (lap.end[i] - x[i]));
+                if let Ok(next) = self.settled(pattern, trial, PASSING)
+                    && next.1.closure <= lap.closure
+                    && next.1.drift(&next.0, &lap) <= lap.drift(&x, &lap)
+                {
+                    (x, lap) = next;
+                    left -= leap;
+                } else {
+                    leap /= 4;
+                }
+            } else {
+                let walk = left.min(WALK);
+                (x, lap) = self.settled(pattern, lap.end, walk)?;
+                left -= walk;
+                leap = left;
+            }
+        }
+        Ok((x, lap))
     }
 
     /// Run `laps` periods from `start`. Returns the last one with its start.
