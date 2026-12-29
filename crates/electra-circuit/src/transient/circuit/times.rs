@@ -5,7 +5,7 @@
 //! curved parts change them on the way.
 use super::{
     CircuitError, Conduction, Level, Orbit, Run, SwitchedCircuit,
-    orbit::{CLOSED, Lap, Matrix},
+    orbit::{CLOSED, Entry, Lap, Matrix, eliminate},
 };
 use crate::transient::Time;
 
@@ -53,11 +53,6 @@ const RESTARTS: usize = 3;
 const HALVINGS: usize = 11;
 /// Miss with which a search that rounding has stopped counts as solved.
 const NEAR: f64 = 100. * CLOSED;
-/// Change of a state over a period, in units of the largest value that its energy allows, that
-/// is only rounding.
-const SILENT: f64 = 1e-13;
-/// Pivot of the scaled equations that counts as zero.
-const PIVOT: f64 = 1e-12;
 
 /// The circuit at the end of one step: state, sensitivity to the start minus the identity and
 /// slope with each unknown.
@@ -91,88 +86,43 @@ impl<const N: usize, const U: usize> Trial<'_, N, U> {
         let unit = &self.lap.sizes[1];
         let last = &self.stops[self.stops.len() - 1];
         let width = N + U + 1;
-        let mut rows = vec![0.; (N + U) * width];
+        let mut rows = vec![Entry::new(0., 0.); (N + U) * width];
+        let rounding = self.lap.rounding();
         for (i, row) in rows.chunks_exact_mut(width).enumerate() {
             if i < N {
-                for j in 0..N {
-                    row[j] = self.lap.delta[i][j] * (unit[j] / unit[i]);
-                }
+                row[..N].copy_from_slice(&self.lap.row(i, 1.));
                 for j in 0..U {
-                    row[N + j] = last.columns[j][i] * period / unit[i];
+                    row[N + j] = Entry::new(last.columns[j][i] * period / unit[i], rounding);
                 }
-                row[N + U] = (x[i] - self.lap.end[i]) / unit[i];
+                row[N + U] = Entry::new((x[i] - self.lap.end[i]) / unit[i], 0.);
             } else {
                 let (weight, value, scale) = &self.aims[i - N];
                 let stop = &self.stops[aims[i - N].after - 1];
                 for j in 0..N {
                     let moved: f64 = (0..N).map(|k| weight[k] * stop.delta[k][j]).sum();
-                    row[j] = (weight[j] + moved) * unit[j] / scale;
+                    row[j] = Entry::new((weight[j] + moved) * unit[j] / scale, rounding);
                 }
                 for j in 0..U {
                     let moved: f64 = (0..N).map(|k| weight[k] * stop.columns[j][k]).sum();
-                    row[N + j] = moved * period / scale;
+                    row[N + j] = Entry::new(moved * period / scale, rounding);
                 }
-                row[N + U] = -value;
+                row[N + U] = Entry::new(-value, 0.);
             }
         }
         // Each row gets the size of its own equation. A row of the period that holds only the
         // rounding of the states, as of a capacitor without a path, says nothing.
-        for (i, row) in rows.chunks_exact_mut(width).enumerate() {
-            let size = row[..N + U].iter().fold(0_f64, |a, v| a.max(v.abs()));
-            if i < N && size <= SILENT {
-                row.fill(0.);
-            } else if size > 0. {
-                row.iter_mut().for_each(|v| *v /= size);
+        for row in rows.chunks_exact_mut(width) {
+            let size = row[..N + U].iter().fold(0_f64, |a, v| a.max(v.size()));
+            if size > 0. {
+                row.iter_mut().for_each(|v| v.scale(size.recip()));
             }
         }
-        let y = eliminate(&mut rows, N + U);
+        let (y, _) = eliminate(&mut rows, N + U);
         (
             std::array::from_fn(|i| y[i] * unit[i]),
             std::array::from_fn(|j| y[N + j] * period),
         )
     }
-}
-
-/// Solve the rows of `n` unknowns with their right side. An unknown without a pivot, such as
-/// the voltage of a capacitor without a path, stays where it is.
-fn eliminate(rows: &mut [f64], n: usize) -> Vec<f64> {
-    let width = n + 1;
-    let mut order: Vec<usize> = (0..n).collect();
-    let mut rank = 0;
-    while rank < n {
-        let places = (rank..n).flat_map(|i| (rank..n).map(move |j| (i, j)));
-        let size = |&(i, j): &(usize, usize)| rows[i * width + order[j]].abs();
-        let Some((i, j)) = places.max_by(|a, b| size(a).total_cmp(&size(b))) else {
-            break;
-        };
-        let largest = size(&(i, j));
-        if largest <= PIVOT || largest.is_nan() {
-            break;
-        }
-        if i != rank {
-            (0..width).for_each(|k| rows.swap(i * width + k, rank * width + k));
-        }
-        order.swap(rank, j);
-        let column = order[rank];
-        let (upper, lower) = rows.split_at_mut((rank + 1) * width);
-        let pivot = &upper[rank * width..];
-        for row in lower.chunks_exact_mut(width) {
-            let factor = row[column] / pivot[column];
-            if factor != 0. {
-                row.iter_mut()
-                    .zip(pivot)
-                    .for_each(|(v, p)| *v -= factor * p);
-            }
-        }
-        rank += 1;
-    }
-    let mut y = vec![0.; n];
-    for k in (0..rank).rev() {
-        let row = &rows[k * width..(k + 1) * width];
-        let known: f64 = order[k + 1..rank].iter().map(|&j| row[j] * y[j]).sum();
-        y[order[k]] = (row[n] - known) / row[order[k]];
-    }
-    y
 }
 
 impl<const U: usize> Search<'_, U> {

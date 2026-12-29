@@ -5,8 +5,8 @@ use electra_circuit::{
     transient::{
         Capacitance, Inductance, Time,
         circuit::{
-            CapacitanceCurve, CircuitError, Element, GROUND, InductanceCurve, Level,
-            SwitchedCircuit, SwitchedNetlist,
+            CapacitanceCurve, CircuitError, Conduction, Element, GROUND, InductanceCurve, Level,
+            Node, Switch, SwitchedCircuit, SwitchedNetlist, qualify::TransistorSpec,
         },
     },
 };
@@ -559,4 +559,127 @@ fn a_single_diode_to_the_reference_carries_nothing() {
         assert_eq!(amps, 0.);
     })
     .unwrap();
+}
+
+/// A bridge between 40 V and -40 V with a load, and beside it `loads` others, each behind two open
+/// transistors with a common source. Nothing but `leak` across each of the two gives this
+/// source a path.
+fn open_pairs(
+    pieces: usize,
+    loads: u32,
+    leak: Option<f64>,
+) -> (SwitchedNetlist, [Switch; 2], [Element; 2], Vec<[Node; 2]>) {
+    use aequitas::systems::si::quantities::ElectricCharge;
+    // The charge rises with the root of 1 + v / 10 V, and goes on straight below zero.
+    let law = |c: f64| {
+        move |v: ElectricPotential| {
+            let v = v.into_base();
+            let q = 20. * ((1. + v.max(0.) / 10.).sqrt() - 1.);
+            ElectricCharge::from_base(c * if v < 0. { v } else { q })
+        }
+    };
+    let part = |on: f64, c: f64| TransistorSpec {
+        on: ohm(on),
+        saturation: amp(200.),
+        reverse: volt(2.),
+        capacitance: CapacitanceCurve::fitted([volt(0.), volt(100.)], pieces, law(c)).unwrap(),
+    };
+    let mut net = SwitchedNetlist::new();
+    // Each rail with 1 nH, damped by 5 ohm.
+    let mut rail = |v: f64| {
+        let [a, b, c] = std::array::from_fn(|_| net.node());
+        let source = net.voltage(a, GROUND, volt(v)).unwrap();
+        net.resistor(a, b, ohm(0.02)).unwrap();
+        net.inductor(b, c, henry(1e-9)).unwrap();
+        net.resistor(a, c, ohm(5.)).unwrap();
+        (Element::from(source), c)
+    };
+    let ((plus, high), (minus, low)) = (rail(40.), rail(-40.));
+    // A series ring at 2 MHz with a quality factor of 3 beside the capacitance.
+    let load = |net: &mut SwitchedNetlist, at: Node, c: f64| {
+        let (a, b, own) = (net.node(), net.node(), 0.05 * c);
+        let l = 1. / ((4e6 * std::f64::consts::PI).powi(2) * own);
+        net.capacitor(at, GROUND, farad(c)).unwrap();
+        net.resistor(at, a, ohm((l / own).sqrt() / 3.)).unwrap();
+        net.inductor(a, b, henry(l)).unwrap();
+        net.capacitor(b, GROUND, farad(own)).unwrap();
+    };
+    let (node, used) = (net.node(), net.node());
+    let up = net.transistor(high, node, &part(0.5, 20e-12)).unwrap();
+    let down = net.transistor(node, low, &part(0.5, 20e-12)).unwrap();
+    net.resistor(node, used, ohm(10.)).unwrap();
+    load(&mut net, used, 100e-12);
+    let behind = (1..=loads)
+        .map(|k| {
+            let (source, other) = (net.node(), net.node());
+            let c = 100e-12 * f64::from(k);
+            for at in [node, other] {
+                net.transistor(at, source, &part(0.1, 0.4 * c)).unwrap();
+                if let Some(r) = leak {
+                    net.resistor(at, source, ohm(r)).unwrap();
+                }
+            }
+            net.capacitor(source, GROUND, farad(12e-12)).unwrap();
+            net.resistor(other, GROUND, ohm(1e6)).unwrap();
+            load(&mut net, other, c);
+            [source, other]
+        })
+        .collect();
+    (net, [up.channel, down.channel], [plus, minus], behind)
+}
+/// 230 ns on each side and 20 ns between.
+fn sides<const N: usize>(
+    circuit: &SwitchedCircuit<N>,
+    [up, down]: [Switch; 2],
+) -> [(Conduction, Time); 4] {
+    let (off, on, dead) = (circuit.gates(&[]), sec(230e-9), sec(20e-9));
+    let [up, down] = [up, down].map(|s| circuit.gates(&[s]));
+    [(up, on), (off.clone(), dead), (down, on), (off, dead)]
+}
+
+/// The charge of a common source comes back after each period but for the rounding of all
+/// intervals, which grows with their number. The search must not take it for a drift.
+#[test]
+fn nodes_between_open_transistors_find_their_period() {
+    for pieces in [1, 6, 24] {
+        let (net, bridge, ..) = open_pairs(pieces, 3, None);
+        let circuit: SwitchedCircuit<20> = net.prepare().unwrap();
+        let orbit = circuit.periodic(&sides(&circuit, bridge), circuit.rest());
+        let orbit = orbit.unwrap_or_else(|e| panic!("{pieces} pieces: {e}"));
+        assert!(orbit.closure() < 1e-9, "{pieces}: {}", orbit.closure());
+        assert!(orbit.power(Element::from(bridge[0])).is_ok());
+    }
+}
+
+/// With 10 megohm across each open transistor the common source has one level. ngspice 42 after 400
+/// periods with the continuous charge, steps of 0.1 ns and edges of 0.05 ns: voltage of the common
+/// source, swing of the load behind it, whose mean still settles then, and power of the bridge.
+#[test]
+fn an_open_pair_follows_ngspice() {
+    let (net, bridge, rails, behind) = open_pairs(96, 1, Some(10e6));
+    let circuit: SwitchedCircuit<12> = net.prepare().unwrap();
+    let pattern = sides(&circuit, bridge);
+    let orbit = circuit.periodic(&pattern, circuit.rest()).unwrap();
+    let power = |r: Element| -orbit.power(r).unwrap().into_base();
+    close(rails.into_iter().map(power).sum(), 1.94353, 2e-3);
+    let at = |time: f64| {
+        let mut left = time;
+        for i in orbit.intervals() {
+            let own = i.duration.into_base();
+            if left < own {
+                let x = i.state(sec(left)).unwrap();
+                let level = |n: Node| i.phase.voltage(n, GROUND).unwrap().at(&x).into_base();
+                return behind[0].map(level);
+            }
+            left -= own;
+        }
+        panic!("{time} is not in the period");
+    };
+    let reference = [(229.5e-9, -4.509), (249.5e-9, -4.601), (479.5e-9, -39.057)];
+    for (time, source) in reference {
+        let [v, _] = at(time);
+        assert!((v - source).abs() < 0.02, "{v} V against {source} V");
+    }
+    let swing = at(229.5e-9)[1] - at(479.5e-9)[1];
+    assert!((swing - 5.663).abs() < 0.01, "{swing} V");
 }

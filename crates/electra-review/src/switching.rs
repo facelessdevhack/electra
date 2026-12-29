@@ -375,13 +375,21 @@ fn describe(fault: &Fault, subject: &SwitchingSubject<'_>) -> String {
             format!("with {} stuck {way}", (subject.name)(*switch))
         }
         Fault::Shorted { switch, .. } => format!("with {} shorted", (subject.name)(*switch)),
-        Fault::Bridged { from, .. } => format!("with two nodes joined from {}", time(*from)),
-        Fault::Broken { from, .. } => format!("with a connection open from {}", time(*from)),
+        Fault::Bridged { from, .. } => {
+            format!("with two nodes joined from {}", time(from.into_time()))
+        }
+        Fault::Broken { from, .. } => {
+            format!("with a connection open from {}", time(from.into_time()))
+        }
         Fault::Dropped { switches, from } => {
             let names: Vec<_> = switches.iter().map(|s| (subject.name)(*s)).collect();
-            format!("with {} dropped from {}", names.join(", "), time(*from))
+            format!(
+                "with {} dropped from {}",
+                names.join(", "),
+                time(from.into_time())
+            )
         }
-        Fault::Stop { at } => format!("with a stop at {}", time(*at)),
+        Fault::Stop { at } => format!("with a stop at {}", time(at.into_time())),
         _ => format!("with {fault:?}"),
     }
 }

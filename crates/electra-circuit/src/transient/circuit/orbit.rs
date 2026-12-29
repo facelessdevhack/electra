@@ -51,8 +51,11 @@ const ROUNDING: f64 = 1e-13;
 /// Rest of a sum, relative to its largest term, that counts as rounding.
 const REST: f64 = 1e-9;
 /// Change of a state that keeps every change which is only rounding, relative to the largest
-/// value that the energy of the circuit allows it, and to the largest term of the sum.
+/// value that the energy of the circuit allows it, and to the largest term of the sum. The first
+/// is the least one, for a pattern with few intervals, see [`rounding`].
 const STILL: [f64; 2] = [2e-15, 1e-14];
+/// Rounding of one term of the product with a state map.
+const TERM: f64 = 4. * f64::EPSILON;
 /// Longest step in the same units. A longer one divides by rounding that `REST` missed.
 const LEAP: f64 = 1e10;
 /// Largest number of steps between two enclosing states.
@@ -61,6 +64,12 @@ const HALVINGS: usize = 200;
 const PROBE: f64 = 1e-3;
 /// Largest number of free periods between two Newton steps.
 const LONGEST: u32 = 2048;
+
+/// Rounding that the maps of a period leave in a state, relative to its largest value: each of the
+/// `intervals` adds `states` terms.
+fn rounding(states: usize, intervals: usize) -> f64 {
+    TERM * states as f64 * intervals as f64
+}
 
 /// Apply `I + m` after `I + delta`.
 fn then<const N: usize>(delta: &mut Matrix<N>, m: &Matrix<N>) {
@@ -85,33 +94,157 @@ pub(super) struct Lap<'a, const N: usize> {
     pub(super) sizes: [[f64; N]; 2],
 }
 
-/// Entry of an elimination with the largest term that added up in it.
-#[derive(Clone, Copy)]
-struct Entry {
-    value: f64,
+/// The latest laps, to go on from where Newton's step does not help.
+#[derive(Default)]
+struct History<const N: usize>(Vec<([f64; N], [f64; N])>);
+
+/// Number of laps that are kept.
+const LAPS: usize = 8;
+/// Relative difference of two changes that says something.
+const LIKE: f64 = 1e-6;
+
+impl<const N: usize> History<N> {
+    fn push(&mut self, start: &[f64; N], lap: &Lap<'_, N>) {
+        if self.0.len() == LAPS {
+            self.0.remove(0);
+        }
+        self.0.push((*start, lap.end));
+    }
+
+    /// Start whose change over a period would vanish if it were linear in the starts so far
+    /// (Anderson's extrapolation): the combination of the kept laps, with a sum of one, whose
+    /// change is the smallest.
+    fn ahead(&self, lap: &Lap<'_, N>) -> Option<[f64; N]> {
+        let ((start, end), before) = self.0.split_last()?;
+        let unit = &lap.sizes[1];
+        let change = |x: &[f64; N], y: &[f64; N]| -> [f64; N] {
+            std::array::from_fn(|i| (y[i] - x[i]) / unit[i])
+        };
+        let last = change(start, end);
+        // Laps that change alike lead nowhere: what differs between them is only rounding.
+        let alike = (LIKE * LIKE * dot(&last, &last)).max(lap.rounding().powi(2));
+        let mut rest = last;
+        // Changes and ends relative to the last lap, made orthogonal one after the other from
+        // the latest on.
+        let mut basis: Vec<([f64; N], [f64; N])> = Vec::with_capacity(before.len());
+        let mut next = *end;
+        for (x, y) in before.iter().rev() {
+            let own = change(x, y);
+            let mut d: [f64; N] = std::array::from_fn(|i| own[i] - last[i]);
+            let mut e: [f64; N] = std::array::from_fn(|i| y[i] - end[i]);
+            let whole = dot(&d, &d);
+            for (u, v) in &basis {
+                let share = dot(&d, u);
+                d = std::array::from_fn(|i| d[i] - share * u[i]);
+                e = std::array::from_fn(|i| e[i] - share * v[i]);
+            }
+            let left = dot(&d, &d);
+            if left <= (LIKE * LIKE * whole).max(alike) {
+                continue;
+            }
+            let size = left.sqrt();
+            let (u, v) = (d.map(|d| d / size), e.map(|e| e / size));
+            let share = dot(&rest, &u);
+            rest = std::array::from_fn(|i| rest[i] - share * u[i]);
+            next = std::array::from_fn(|i| next[i] - share * v[i]);
+            basis.push((u, v));
+        }
+        // A circuit whose stored energy grows for ever has no period, however little a period
+        // adds to a large state.
+        let within = next.iter().zip(unit).all(|(v, most)| v.abs() <= *most);
+        (!basis.is_empty() && within).then_some(next)
+    }
+}
+
+fn dot<const N: usize>(a: &[f64; N], b: &[f64; N]) -> f64 {
+    a.iter().zip(b).map(|(a, b)| a * b).sum()
+}
+
+/// Entry of an elimination with the largest term that added up in it and the rounding that it
+/// came with.
+#[derive(Clone, Copy, Debug)]
+pub(super) struct Entry {
+    pub(super) value: f64,
     term: f64,
+    noise: f64,
 }
 
 impl Entry {
-    fn new(value: f64) -> Self {
+    pub(super) fn new(value: f64, noise: f64) -> Self {
         Self {
             value,
             term: value.abs(),
+            noise,
         }
     }
     fn subtract(&mut self, factor: f64, other: &Self) {
         self.value -= factor * other.value;
         self.term = self.term.max((factor * other.term).abs());
+        self.noise = self.noise.max((factor * other.noise).abs());
     }
-    /// Zero if only the rounding of larger terms is left. An entry that is small by itself is
-    /// exact.
-    fn size(&self) -> f64 {
-        if self.value.abs() <= REST * self.term {
+    pub(super) fn scale(&mut self, by: f64) {
+        self.value *= by;
+        self.term *= by;
+        self.noise *= by;
+    }
+    /// Zero if only the rounding of larger terms is left.
+    pub(super) fn size(&self) -> f64 {
+        if self.value.abs() <= self.noise.max(REST * self.term) {
             0.
         } else {
             self.value.abs()
         }
     }
+}
+
+/// Solve `n` rows of `n` unknowns and their right side with complete pivoting. An unknown without
+/// a pivot keeps its value: its change is zero. Returns the solution and the number of pivots;
+/// the rows behind them hold what is left of their right sides.
+pub(super) fn eliminate(rows: &mut [Entry], n: usize) -> (Vec<f64>, usize) {
+    let width = n + 1;
+    let mut order: Vec<usize> = (0..n).collect();
+    let mut rank = 0;
+    while rank < n {
+        let mut best = (0., rank, rank);
+        for i in rank..n {
+            for (j, &column) in order.iter().enumerate().skip(rank) {
+                let size = rows[i * width + column].size();
+                if size > best.0 {
+                    best = (size, i, j);
+                }
+            }
+        }
+        let (size, i, j) = best;
+        if size == 0. {
+            break;
+        }
+        if i != rank {
+            (0..width).for_each(|k| rows.swap(i * width + k, rank * width + k));
+        }
+        order.swap(rank, j);
+        let column = order[rank];
+        let (upper, lower) = rows.split_at_mut((rank + 1) * width);
+        let pivot = &upper[rank * width..];
+        for row in lower.chunks_exact_mut(width) {
+            let factor = row[column].value / pivot[column].value;
+            if factor != 0. {
+                for (entry, above) in row.iter_mut().zip(pivot) {
+                    entry.subtract(factor, above);
+                }
+            }
+        }
+        rank += 1;
+    }
+    let mut y = vec![0.; n];
+    for k in (0..rank).rev() {
+        let row = &rows[k * width..(k + 1) * width];
+        let known: f64 = order[k + 1..rank]
+            .iter()
+            .map(|&j| row[j].value * y[j])
+            .sum();
+        y[order[k]] = (row[n].value - known) / row[order[k]].value;
+    }
+    (y, rank)
 }
 
 impl<'a, const N: usize> Lap<'a, N> {
@@ -131,47 +264,36 @@ impl<'a, const N: usize> Lap<'a, N> {
     /// stay where they are if nothing moves them. If something does, no state comes back and
     /// there is no step.
     fn step(&self, start: &[f64; N]) -> Option<[f64; N]> {
-        // The energy bounds each entry of J by one in these units.
         let unit = &self.sizes[1];
-        let mut rows: [([Entry; N], Entry); N] = std::array::from_fn(|i| {
-            let row = |j: usize| Entry::new(-self.delta[i][j] * (unit[j] / unit[i]));
-            let right = Entry::new((self.end[i] - start[i]) / unit[i]);
-            (std::array::from_fn(row), right)
-        });
-        let mut order: [usize; N] = std::array::from_fn(|i| i);
-        let mut rank = 0;
-        while rank < N {
-            let places = (rank..N).flat_map(|i| (rank..N).map(move |j| (i, j)));
-            let size = |&(i, j): &(usize, usize)| rows[i].0[order[j]].size();
-            let (i, j) = places.max_by(|a, b| size(a).total_cmp(&size(b)))?;
-            if size(&(i, j)) == 0. {
-                break;
-            }
-            rows.swap(rank, i);
-            order.swap(rank, j);
-            let (pivot, right) = rows[rank];
-            let column = order[rank];
-            for (row, b) in &mut rows[rank + 1..] {
-                let factor = row[column].value / pivot[column].value;
-                for (entry, above) in row.iter_mut().zip(&pivot) {
-                    entry.subtract(factor, above);
-                }
-                b.subtract(factor, &right);
-            }
-            rank += 1;
+        let width = N + 1;
+        let mut rows = vec![Entry::new(0., 0.); N * width];
+        for (i, row) in rows.chunks_exact_mut(width).enumerate() {
+            row[..N].copy_from_slice(&self.row(i, -1.));
+            row[N] = Entry::new((self.end[i] - start[i]) / unit[i], 0.);
         }
-        let still = |b: &Entry| b.value.abs() <= STILL[0].max(STILL[1] * b.term);
-        if !rows[rank..].iter().all(|(_, b)| still(b)) {
+        let (step, rank) = eliminate(&mut rows, N);
+        let least = STILL[0].max(self.rounding());
+        let still = |b: &Entry| b.value.abs() <= least.max(STILL[1] * b.term);
+        if !rows[rank * width..]
+            .chunks_exact(width)
+            .all(|row| still(&row[N]))
+        {
             return None;
-        }
-        let mut step = [0.; N];
-        for k in (0..rank).rev() {
-            let (row, b) = &rows[k];
-            let known = order[k + 1..rank].iter().map(|&j| row[j].value * step[j]);
-            step[order[k]] = (b.value - known.sum::<f64>()) / row[order[k]].value;
         }
         let near = step.iter().all(|s| s.abs() <= LEAP);
         near.then(|| std::array::from_fn(|i| step[i] * unit[i]))
+    }
+
+    /// Row `i` of `sign * delta` in units of the largest value of each state. The energy bounds
+    /// each map by one in these units, so every entry holds the rounding of terms of that size,
+    /// also where they cancel.
+    pub(super) fn row(&self, i: usize, sign: f64) -> [Entry; N] {
+        let (unit, rounding) = (&self.sizes[1], self.rounding());
+        std::array::from_fn(|j| Entry::new(sign * self.delta[i][j] * (unit[j] / unit[i]), rounding))
+    }
+
+    pub(super) fn rounding(&self) -> f64 {
+        rounding(N, self.intervals.len())
     }
 
     /// Largest change over the period. States of rounding count by the size of the others.
@@ -241,10 +363,12 @@ impl<'a, const STATES: usize> Run<'a, STATES> {
             (x, lap) = self.enclosed(pattern, x, lap)?;
         }
         let mut free = 1;
+        let mut history = History::default();
         loop {
             if lap.closure <= EXACT {
                 break;
             }
+            history.push(&x, &lap);
             let mut next = None;
             let step = lap.step(&x);
             if let Some(step) = &step {
@@ -260,6 +384,15 @@ impl<'a, const STATES: usize> Run<'a, STATES> {
                     }
                     part *= 0.5;
                 }
+            }
+            // A diode that conducts for less and less of each period, or not at all beyond a
+            // limit, has no slope to go by. The laps so far still show where they lead.
+            if next.is_none()
+                && let Some(trial) = history.ahead(&lap)
+                && let Ok(l) = self.lap(pattern, trial)
+                && l.closure < 0.5 * lap.closure
+            {
+                next = Some((trial, l));
             }
             if let Some(next) = next {
                 (x, lap) = next;

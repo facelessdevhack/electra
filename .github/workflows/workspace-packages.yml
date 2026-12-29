@@ -16,9 +16,11 @@ on:
       - 'integrations/*/Cargo.lock'
       - 'scripts/tests/test_consumer_packages.py'
       - 'scripts/tests/test_integration_lock_versions.py'
+      - 'scripts/tests/test_release_cohort.py'
       - 'scripts/release_identity.py'
       - 'scripts/verify-consumer-packages.py'
       - 'scripts/verify-release-packages.py'
+      - '.github/workflows/rust-release.yml'
       - '.github/workflows/workspace-packages.yml'
 
 permissions:
@@ -38,6 +40,7 @@ jobs:
         run: |
           python3 -B -m unittest scripts/tests/test_integration_lock_versions.py
           python3 -B -m unittest scripts/tests/test_consumer_packages.py
+          python3 -B -m unittest scripts/tests/test_release_cohort.py
       - name: Rebuild packages and compare their locked sources
         env:
           REQUESTED_REVISION: ${{ inputs.revision || github.event.pull_request.head.sha }}

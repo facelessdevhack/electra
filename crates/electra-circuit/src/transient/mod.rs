@@ -1,6 +1,8 @@
 //! Series RC, RL and RLC transients under a constant voltage over each step.
 use crate::{ElectricCurrent, ElectricPotential, ElectricalImpedance};
 pub use aequitas::systems::si::quantities::{Capacitance, Inductance, Time};
+/// A finite point in time, where [`Time`] is a duration.
+pub use horae::time::Instant;
 use std::fmt;
 mod burst;
 pub mod circuit;
