@@ -214,7 +214,7 @@ impl SwitchingRegulator {
         let r_loss = ElectricalImpedance::from_base(self.r_sw.into_base() + self.r_l.into_base());
         let sense = circuit.add_voltage_source(
             &format!("{name}_Vs"),
-            [&ref_node, &format!("{name}_r2")],
+            [&format!("{name}_r2"), &ref_node],
             ElectricPotential::from_base(0.0),
         )?;
         let e = BehavioralExpr::parse(&format!("{m:.17e} * V({vin})"))

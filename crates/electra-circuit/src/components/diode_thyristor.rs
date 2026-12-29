@@ -313,14 +313,39 @@ impl SolarCell {
     #[must_use]
     pub fn maximum_power_point(&self) -> SolarMpp {
         let iph = self.photocurrent.into_base();
+        if !(iph.is_finite() && iph > 0.0) {
+            return SolarMpp {
+                v_mpp: ElectricPotential::from_base(0.0),
+                i_mpp: ElectricCurrent::from_base(0.0),
+                p_max_w: 0.0,
+                v_oc: ElectricPotential::from_base(0.0),
+                fill_factor: Dimensionless::from_base(0.0),
+            };
+        }
         let is = self.i_s.into_base();
-        let voc_est = self.v_th_eff * (iph / is.max(1e-30) + 1.0).ln();
+        let voc_upper = (self.v_th_eff * (iph / is.max(1e-30) + 1.0).ln()).max(1e-6);
+        // Refine exact V_oc with finite R_sh via bisection on current_at(V) == 0.
+        let mut lo = 0.0;
+        let mut hi = voc_upper;
+        for _ in 0..50 {
+            let mid = 0.5 * (lo + hi);
+            if self
+                .current_at(ElectricPotential::from_base(mid))
+                .into_base()
+                > 0.0
+            {
+                lo = mid;
+            } else {
+                hi = mid;
+            }
+        }
+        let v_oc = 0.5 * (lo + hi);
         let mut best_v = 0.0;
         let mut best_i = 0.0;
         let mut best_p = 0.0;
         let steps = 400;
         for k in 0..=steps {
-            let v = voc_est * (k as f64 / steps as f64);
+            let v = v_oc * (k as f64 / steps as f64);
             let i = self
                 .current_at(ElectricPotential::from_base(v))
                 .into_base()
@@ -336,12 +361,12 @@ impl SolarCell {
             .current_at(ElectricPotential::from_base(0.0))
             .into_base()
             .max(1e-12);
-        let ff = (best_p / (voc_est * isc).max(1e-12)).clamp(0.0, 1.0);
+        let ff = (best_p / (v_oc * isc).max(1e-12)).clamp(0.0, 1.0);
         SolarMpp {
             v_mpp: ElectricPotential::from_base(best_v),
             i_mpp: ElectricCurrent::from_base(best_i),
             p_max_w: best_p,
-            v_oc: ElectricPotential::from_base(voc_est),
+            v_oc: ElectricPotential::from_base(v_oc),
             fill_factor: Dimensionless::from_base(ff),
         }
     }
@@ -443,6 +468,16 @@ impl Thyristor {
             let drive = format!("min(1, {gate_act} + {break_act}) * {fwd}");
             format!("({g_off:.17e} + ({g_on:.17e} - {g_off:.17e}) * {drive}) * ({v_ak})")
         };
+        if !matches!(self.kind, ThyristorKind::Diac | ThyristorKind::Shockley)
+            && !gate.eq_ignore_ascii_case(cathode)
+        {
+            let r_gk = 0.7 / self.gate_trigger_current.into_base().max(1e-6);
+            circuit.add_resistor(
+                &format!("{name}_Rgk"),
+                [gate, cathode],
+                ElectricalImpedance::from_base(r_gk),
+            )?;
+        }
         let expr = BehavioralExpr::parse(&expr_str).map_err(NonlinearError::Source)?;
         circuit.behavioral_current(&format!("{name}_Bthy"), [anode, cathode], expr)
     }

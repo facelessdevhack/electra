@@ -261,12 +261,30 @@ impl Thermistor {
                 r0 * (beta_k * (1.0 / tk - 1.0 / t0)).clamp(-30.0, 30.0).exp()
             }
             ThermistorKind::NtcSteinhartHart { a, b, c } => {
-                // Exact Cardano inversion of c*x^3 + b*x + (a - 1/T) = 0 for x = ln(R).
-                let q = (a - 1.0 / tk) / c.max(1e-30);
-                let p = b / c.max(1e-30);
-                let half_q = 0.5 * q;
-                let disc = (half_q * half_q + (p / 3.0).powi(3)).max(0.0).sqrt();
-                let x = (-half_q + disc).cbrt() + (-half_q - disc).cbrt();
+                let x = if c.abs() < 1e-18 {
+                    (1.0 / tk - a) / b.max(1e-30)
+                } else {
+                    // Cardano initial root of c*x^3 + b*x + (a - 1/T) = 0 + Newton polish.
+                    let q = (a - 1.0 / tk) / c;
+                    let p = b / c;
+                    let half_q = 0.5 * q;
+                    let disc = (half_q * half_q + (p / 3.0).powi(3)).max(0.0).sqrt();
+                    let mut x = (-half_q + disc).cbrt() + (-half_q - disc).cbrt();
+                    for _ in 0..4 {
+                        let f = a + b * x + c * x * x * x - 1.0 / tk;
+                        let df = b + 3.0 * c * x * x;
+                        if df.abs() < 1e-30 || !df.is_finite() {
+                            break;
+                        }
+                        let next = x - f / df;
+                        if next.is_finite() {
+                            x = next;
+                        } else {
+                            break;
+                        }
+                    }
+                    x
+                };
                 x.clamp(-20.0, 30.0).exp()
             }
             ThermistorKind::PtcCurie {
@@ -311,7 +329,7 @@ impl Thermistor {
             ThermistorKind::NtcBeta { r0, t0, beta_k } => {
                 let t_expr = format!("max({t_amb:.17e} + V({dt_node}), 50)");
                 format!(
-                    "({v_ab}) * ({:.17e}) * exp(-{beta_k:.17e} * (1 / ({t_expr}) - {:.17e}))",
+                    "({v_ab}) * ({:.17e}) * exp(min(max(-{beta_k:.17e} * (1 / ({t_expr}) - {:.17e}), -40), 40))",
                     r0.recip(),
                     t0.recip()
                 )
@@ -324,13 +342,20 @@ impl Thermistor {
             } => {
                 let t_expr = format!("({t_amb:.17e} + V({dt_node}))");
                 format!(
-                    "({v_ab}) / ({r0:.17e} * (1 + {max_ratio:.17e} / (1 + exp(-({t_expr} - {t_curie_k:.17e}) / {:.17e}))))",
+                    "({v_ab}) / ({r0:.17e} * (1 + {max_ratio:.17e} / (1 + exp(min(max(-({t_expr} - {t_curie_k:.17e}) / {:.17e}, -40), 40)))))",
                     width_k.max(0.1)
                 )
             }
-            ThermistorKind::NtcSteinhartHart { .. } => {
+            ThermistorKind::NtcSteinhartHart { b, c, .. } => {
                 let r_amb = self.resistance_at(ambient).into_base();
-                format!("({v_ab}) / {r_amb:.17e}")
+                let ln_r = r_amb.max(1e-12).ln();
+                let beta_eff = (b + 3.0 * c * ln_r * ln_r).max(1e-12).recip();
+                let t_expr = format!("max({t_amb:.17e} + V({dt_node}), 50)");
+                format!(
+                    "({v_ab}) * ({:.17e}) * exp(min(max(-{beta_eff:.17e} * (1 / ({t_expr}) - {:.17e}), -40), 40))",
+                    r_amb.recip(),
+                    t_amb.recip()
+                )
             }
         };
         let i_expr = BehavioralExpr::parse(&g_expr_str).map_err(NonlinearError::Source)?;
@@ -378,8 +403,13 @@ impl Varistor {
         let vn = self.nominal_voltage.into_base().max(1e-6);
         let iref = self.reference_current.into_base();
         let exp = self.exponent.clamp(1.0, 45.0);
-        // Smooth signed power pwr(v / vn, exp) = sign(v) * |v / vn|^exp, clamped smoothly.
-        let expr_str = format!("{iref:.17e} * pwr(({v_ab}) / {vn:.17e}, {exp:.17e})");
+        // C^1 linear tangent continuation beyond |V / V_n| = 2.5 prevents overflow on high surges.
+        let r_max = 2.5_f64;
+        let g_hi = iref * exp * r_max.powf(exp - 1.0) / vn;
+        let r_c = format!("min(max(({v_ab}) / {vn:.17e}, -{r_max:.1}), {r_max:.1})");
+        let expr_str = format!(
+            "{iref:.17e} * pwr({r_c}, {exp:.17e}) + {g_hi:.17e} * (({v_ab}) - ({r_c}) * {vn:.17e})"
+        );
         let expr = BehavioralExpr::parse(&expr_str).map_err(NonlinearError::Source)?;
         circuit.behavioral_current(&format!("{name}_Bmov"), [a, b], expr)?;
         circuit.add_resistor(&format!("{name}_Rleak"), [a, b], self.leakage_resistance)
@@ -525,7 +555,7 @@ impl Memristor {
             MemristorWindow::Quadratic => format!("(4 * {w_cl} * (1 - {w_cl}))"),
             MemristorWindow::Joglekar { order } => {
                 let exp = (2 * order.max(1)) as f64;
-                format!("(1 - pwr(2 * {w_cl} - 1, {exp:.1}))")
+                format!("(1 - pwr(abs(2 * {w_cl} - 1), {exp:.1}))")
             }
         };
         let dw_str = format!(

@@ -398,3 +398,50 @@ fn bipolar_hybrid_darlington_sziklai_schottky_hbt_ujt() {
     ujt.stamp(&mut ckt_u, "U1", ["e2", "b2", "0"]).unwrap();
     let _dc_u = ckt_u.operating_point(NewtonOptions::default()).unwrap();
 }
+
+#[test]
+fn regression_issue_297_hemt_validation_and_access_resistance() {
+    let base = HemtSpec::preset(HemtTechnology::EnhancementPGaN);
+    let mut bad_r = base;
+    bad_r.r_on_parasitic = ElectricalImpedance::from_base(-0.1);
+    assert!(Hemt::new(bad_r).is_none());
+    let mut bad_c = base;
+    bad_c.c_gs = Capacitance::from_base(f64::NAN);
+    assert!(Hemt::new(bad_c).is_none());
+    let mut bad_dyn = base;
+    bad_dyn.dynamic_ron_factor = Dimensionless::from_base(f64::INFINITY);
+    assert!(Hemt::new(bad_dyn).is_none());
+
+    // Higher r_on_parasitic must strictly raise drain voltage under load.
+    let h_lo = Hemt::new(HemtSpec {
+        r_on_parasitic: ElectricalImpedance::from_base(0.02),
+        ..base
+    })
+    .unwrap();
+    let h_hi = Hemt::new(HemtSpec {
+        r_on_parasitic: ElectricalImpedance::from_base(5.0),
+        ..base
+    })
+    .unwrap();
+    let mut ckt_lo = NonlinearCircuit::new(parse("VDD vdd 0 10\nVG g 0 4\nRL vdd d 2\n").unwrap());
+    h_lo.stamp(&mut ckt_lo, "H1", ["d", "g", "0"]).unwrap();
+    let vd_lo = ckt_lo
+        .operating_point(NewtonOptions::default())
+        .unwrap()
+        .voltage("d")
+        .unwrap()
+        .into_base();
+
+    let mut ckt_hi = NonlinearCircuit::new(parse("VDD vdd 0 10\nVG g 0 4\nRL vdd d 2\n").unwrap());
+    h_hi.stamp(&mut ckt_hi, "H1", ["d", "g", "0"]).unwrap();
+    let vd_hi = ckt_hi
+        .operating_point(NewtonOptions::default())
+        .unwrap()
+        .voltage("d")
+        .unwrap()
+        .into_base();
+    assert!(
+        vd_hi > vd_lo + 1.0,
+        "r_on_parasitic must drop voltage: lo={vd_lo} hi={vd_hi}"
+    );
+}

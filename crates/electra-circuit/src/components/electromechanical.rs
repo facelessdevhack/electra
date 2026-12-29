@@ -260,16 +260,30 @@ impl RtdSensor {
     pub fn temperature_c_from_r(&self, r: ElectricalImpedance) -> f64 {
         let target = r.into_base();
         let r0 = self.r0.into_base();
-        // Initial linear guess
-        let mut t = (target / r0 - 1.0) / Self::A;
-        for _ in 0..12 {
+        if !(target.is_finite() && r0.is_finite() && r0 > 0.0) {
+            return f64::NAN;
+        }
+        // Initial linear guess clamped to the physical Callendar-Van Dusen domain.
+        let mut t = ((target / r0 - 1.0) / Self::A).clamp(-250.0, 1000.0);
+        for _ in 0..16 {
             let f = self.resistance_at_c(t).into_base() - target;
             let df = if t >= 0.0 {
                 r0 * (Self::A + 2.0 * Self::B * t)
             } else {
                 r0 * (Self::A + 2.0 * Self::B * t + Self::C * (4.0 * t * t * t - 300.0 * t * t))
             };
-            t -= f / df;
+            if !df.is_finite() || df.abs() < 1e-12 {
+                break;
+            }
+            let next = (t - f / df).clamp(-250.0, 1000.0);
+            if !next.is_finite() {
+                break;
+            }
+            let converged = (next - t).abs() < 1e-10;
+            t = next;
+            if converged {
+                break;
+            }
         }
         t
     }
