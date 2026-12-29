@@ -311,3 +311,121 @@ fn nonlinear_cmut_near_pull_in_and_transient_ringdown() {
         "CMUT transient should approach w_ref1={w_ref1}, got w_end={w_end}"
     );
 }
+
+#[test]
+fn nonlinear_cmut_collapse_mode_dc_landing_and_transient_pull_in_snapback_hysteresis() {
+    use aequitas::systems::si::quantities::Time;
+    use electra_circuit::TranSpec;
+
+    let cmut = test_cmut();
+    let (v_pi, _) = cmut.pull_in();
+    let v_pi_v = v_pi.into_base();
+    let g0 = cmut.spec().cavity_gap.into_base();
+
+    // 1. Biasing strictly above V_pi (1.25 * V_pi and 1.6 * V_pi) lands smoothly on the insulator
+    //    contact stop (w ≈ g_0) without any 1/(1-u) singularity!
+    for mult in [1.25, 1.6] {
+        let v_hi = mult * v_pi_v;
+        let deck = format!("Vbias src 0 {v_hi:.12}\nRsrc src port 100\n");
+        let mut ckt = NonlinearCircuit::new(parse(&deck).unwrap());
+        let handles = stamp_cmut_nonlinear(
+            &mut ckt,
+            "CMUT_COL",
+            ["port", "0"],
+            &cmut,
+            DampingCoefficient::from_base(0.0),
+            Mass::from_base(0.0),
+        )
+        .unwrap();
+        let dc = ckt
+            .operating_point(NewtonOptions::default())
+            .expect("collapse-mode CMUT DC operating point must converge smoothly");
+        let w = handles
+            .displacement_from_voltage(dc.voltage(&handles.normalized_displacement_node).unwrap())
+            .into_base();
+        let v_vel = dc
+            .voltage(&handles.normalized_velocity_node)
+            .unwrap()
+            .into_base();
+        assert!(v_vel.abs() < 1e-10, "velocity at DC equilibrium={v_vel}");
+        assert!(
+            w >= g0 && (w - g0) / g0 < 0.02,
+            "expected collapse landing w ≈ g0={g0} at {mult}*V_pi, got w={w}"
+        );
+    }
+
+    // 2. Transient pull-in & snap-back hysteresis:
+    //    Piecewise-linear drive:
+    //      0..100 ns:    0.5 * V_pi (conventional regime, w < g_eff / 3)
+    //      100..450 ns:  ramp to 1.35 * V_pi and hold -> pulls in onto insulator stop (w ≈ g_0)
+    //      450..750 ns:  drop back to 0.5 * V_pi (above release voltage ~0.167 * V_pi) -> STAYS COLLAPSED!
+    //      750..1100 ns: drop to 0.05 * V_pi (below release voltage) -> SNAPS BACK to conventional!
+    let v_mid = 0.5 * v_pi_v;
+    let v_over = 1.35 * v_pi_v;
+    let v_low = 0.05 * v_pi_v;
+    let deck_hyst = format!(
+        "Vbias src 0 PWL(0 {v_mid:.8} 80n {v_mid:.8} 100n {v_over:.8} 450n {v_over:.8} 470n {v_mid:.8} 750n {v_mid:.8} 770n {v_low:.8} 1100n {v_low:.8})\nRsrc src port 100\n"
+    );
+    let mut ckt_h = NonlinearCircuit::new(parse(&deck_hyst).unwrap());
+    let handles_h = stamp_cmut_nonlinear(
+        &mut ckt_h,
+        "CMUT_HYST",
+        ["port", "0"],
+        &cmut,
+        DampingCoefficient::from_base(1e-5),
+        Mass::from_base(0.0),
+    )
+    .unwrap();
+    let tr = ckt_h
+        .transient_with(
+            TranSpec {
+                step: Time::from_base(2e-9),
+                stop: Time::from_base(1100e-9),
+                start: Time::from_base(0.0),
+                max_step: Some(Time::from_base(2e-9)),
+            },
+            NewtonOptions::default(),
+        )
+        .expect("transient pull-in and snap-back must converge cleanly");
+
+    let w_at = |t_target: f64| -> f64 {
+        let sample = tr
+            .samples
+            .iter()
+            .min_by(|a, b| {
+                (a.time.into_base() - t_target)
+                    .abs()
+                    .total_cmp(&(b.time.into_base() - t_target).abs())
+            })
+            .unwrap();
+        let v_u = sample
+            .volts
+            .iter()
+            .find(|(n, _)| n.eq_ignore_ascii_case(&handles_h.normalized_displacement_node))
+            .unwrap()
+            .1;
+        handles_h.displacement_from_voltage(v_u).into_base()
+    };
+
+    let w_before = w_at(70e-9); // at 0.5 * V_pi BEFORE pull-in (conventional)
+    let w_pulled = w_at(430e-9); // at 1.35 * V_pi (collapsed)
+    let w_held = w_at(730e-9); // back at 0.5 * V_pi AFTER pull-in (hysteresis: stays collapsed!)
+    let w_released = w_at(1080e-9); // at 0.05 * V_pi (snapped back!)
+
+    assert!(
+        w_before < 0.25 * g0,
+        "expected small conventional deflection before pull-in, got w_before={w_before}"
+    );
+    assert!(
+        w_pulled >= 0.98 * g0 && w_pulled <= 1.03 * g0,
+        "expected collapse onto insulator stop at 1.35*V_pi, got w_pulled={w_pulled} (g0={g0})"
+    );
+    assert!(
+        w_held >= 0.98 * g0,
+        "expected hysteresis holding membrane collapsed at 0.5*V_pi, got w_held={w_held} (g0={g0})"
+    );
+    assert!(
+        w_released < 0.1 * g0,
+        "expected snap-back release below V_snap, got w_released={w_released}"
+    );
+}

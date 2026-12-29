@@ -463,3 +463,303 @@ fn adjoint_dc_sensitivities_match_finite_differences_on_nonlinear_ekv_amplifier(
     .unwrap();
     assert!(!pf.front.is_empty());
 }
+
+#[test]
+fn spice_level_55_ekv_deck_room_temp_and_4k_dc_ac_noise_tran_and_hb() {
+    use electra_circuit::nonlinear::TransientAccuracy;
+    use electra_circuit::parse_nonlinear;
+
+    // 1. Room-temperature EKV 2.6 LEVEL=55 common-source amplifier with intrinsic TOX charges,
+    //    CGSO/CGDO overlap capacitances, RD/RS parasitics, and 1/f flicker noise (KF/AF).
+    let deck_rt = "\
+* EKV 2.6 LEVEL=55 Room-Temperature Amplifier
+.model nch_ekv NMOS (LEVEL=55 VTO=0.45 UO=500 TOX=10n GAMMA=0.45 PHI=0.72 LAMBDA=0.04 CGSO=200p CGDO=200p RD=20 RS=20 KF=1e-24 AF=1.0)
+VDD vdd 0 1.8
+VIN in 0 DC 0.85 AC 1 PULSE(0.80 0.90 2n 1n 1n 20n 50n)
+RG in gate 10k
+RD vdd drain 2k
+M1 drain gate 0 0 nch_ekv W=20u L=1u
+.ac DEC 5 1k 1G
+.tran 1n 30n
+.end
+";
+    let parsed_rt = parse_nonlinear(deck_rt).unwrap();
+    let dc_rt = parsed_rt.operating_point(NewtonOptions::default()).unwrap();
+    let v_drain_rt = dc_rt
+        .volts
+        .iter()
+        .find(|(n, _)| n.eq_ignore_ascii_case("drain"))
+        .unwrap()
+        .1
+        .into_base();
+    assert!(
+        v_drain_rt > 0.2 && v_drain_rt < 1.7,
+        "room-temp EKV V_drain={v_drain_rt}"
+    );
+
+    // AC sweep succeeds with intrinsic Ward-Dutton + overlap charges enabled (`uncharged = None`)
+    // and exhibits Miller/C_gs high-frequency gain roll-off!
+    let ac_rt = parsed_rt.ac_sweep(NewtonOptions::default()).unwrap();
+    let gain_low = ac_rt
+        .first()
+        .unwrap()
+        .volts
+        .iter()
+        .find(|(n, _)| n.eq_ignore_ascii_case("drain"))
+        .unwrap()
+        .1
+        .into_base()
+        .norm();
+    let gain_high = ac_rt
+        .last()
+        .unwrap()
+        .volts
+        .iter()
+        .find(|(n, _)| n.eq_ignore_ascii_case("drain"))
+        .unwrap()
+        .1
+        .into_base()
+        .norm();
+    assert!(
+        gain_low > 2.0 && gain_high < 0.8 * gain_low,
+        "expected AC gain rolloff from EKV Ward-Dutton charges: low={gain_low} high={gain_high}"
+    );
+
+    // Noise sweep includes both channel thermal noise AND 1/f flicker noise (higher PSD at 10 Hz than 10 MHz)!
+    let noise_rt = parsed_rt
+        .noise_sweep(
+            &NoiseSpec {
+                output_positive: "drain".into(),
+                output_negative: None,
+                input_source: Some("VIN".into()),
+                temperature: parsed_rt.temperature(),
+            },
+            &[Frequency::from_base(10.0), Frequency::from_base(10e6)],
+            NewtonOptions::default(),
+        )
+        .unwrap();
+    assert!(
+        noise_rt.points[0].output_psd_v2_hz > noise_rt.points[1].output_psd_v2_hz,
+        "expected 1/f flicker noise rise at low frequency"
+    );
+
+    // Transient analysis runs cleanly with intrinsic EKV Ward-Dutton charges!
+    let tran_rt = parsed_rt
+        .transient(NewtonOptions::default(), TransientAccuracy::default())
+        .unwrap();
+    assert!(tran_rt.samples.len() >= 10);
+
+    // Harmonic Balance runs cleanly on LEVEL=55 deck and produces 2nd harmonic distortion!
+    let hb_rt = parsed_rt
+        .harmonic_balance(
+            &HarmonicBalanceSpec {
+                fundamental: Frequency::from_base(10e6),
+                harmonics: 4,
+                source: "VIN".into(),
+                excitation: HbExcitation::Voltage {
+                    dc: ElectricPotential::from_base(0.85),
+                    amplitude: ElectricPotential::from_base(0.05),
+                    phase: Angle::from_base(0.0),
+                },
+                max_iterations: 200,
+                tolerance: Dimensionless::from_base(1e-7),
+            },
+            NewtonOptions::default(),
+        )
+        .unwrap();
+    assert!(hb_rt.harmonic("drain", 1).unwrap().into_base().norm() > 0.05);
+    assert!(hb_rt.harmonic("drain", 2).unwrap().into_base().norm() > 1e-4);
+
+    // 2. Cryo-CMOS 4.2 K (.temp -268.95) LEVEL=55 NMOS + PMOS complementary inverter deck!
+    let deck_4k = "\
+* Cryo-CMOS 4.2 K LEVEL=55 Inverter
+.temp -268.95
+.model n_cryo NMOS (LEVEL=55 VTO=0.45 KP=250u TOX=8n GAMMA=0.4 PHI=0.7 LAMBDA=0.03 CGSO=150p CGDO=150p T0=45 DVTCRYO=0.15 AMU=1.3 TCOUL=25)
+.model p_cryo PMOS (LEVEL=55 VTO=-0.45 KP=125u TOX=8n GAMMA=0.4 PHI=0.7 LAMBDA=0.03 CGSO=150p CGDO=150p T0=45 DVTCRYO=0.15 AMU=1.3 TCOUL=25)
+VDD vdd 0 1.4
+VIN in 0 DC 0.7 AC 1
+MP out in vdd vdd p_cryo W=20u L=1u
+MN out in 0 0 n_cryo W=10u L=1u
+.ac DEC 3 1k 100meg
+.end
+";
+    let parsed_4k = parse_nonlinear(deck_4k).unwrap();
+    assert!((parsed_4k.temperature().into_base() - 4.2).abs() < 1e-6);
+    let dc_4k = parsed_4k.operating_point(NewtonOptions::default()).unwrap();
+    let v_out_4k = dc_4k
+        .volts
+        .iter()
+        .find(|(n, _)| n.eq_ignore_ascii_case("out"))
+        .unwrap()
+        .1
+        .into_base();
+    // Matched 2:1 PMOS/NMOS inverter biased at VDD/2 = 0.7 V must sit right near VDD/2!
+    assert!(
+        (v_out_4k - 0.7).abs() < 0.05,
+        "4.2 K Cryo-CMOS inverter midpoint V_out={v_out_4k}"
+    );
+    let ac_4k = parsed_4k.ac_sweep(NewtonOptions::default()).unwrap();
+    let inv_gain = ac_4k
+        .first()
+        .unwrap()
+        .volts
+        .iter()
+        .find(|(n, _)| n.eq_ignore_ascii_case("out"))
+        .unwrap()
+        .1
+        .into_base()
+        .re;
+    // Inverting high-gain CMOS stage at 4.2 K!
+    assert!(
+        inv_gain < -10.0,
+        "expected strong inverting gain at 4.2 K, got {inv_gain}"
+    );
+}
+
+#[test]
+fn adjoint_dc_sensitivities_for_active_ekv_and_mosfet_beta_and_hb_sizing() {
+    use electra_circuit::optimize::{OptimizeError, adjoint_dc_sensitivities};
+    use electra_circuit::semiconductor::{ChannelGain, Mosfet, MosfetSpec, PerVolt};
+
+    // 1. Active EkvMosfet DC sensitivity dV_drain / d(beta) vs central finite difference!
+    let beta0 = 1.2e-3;
+    let eval_ekv_vd = |beta: f64| -> f64 {
+        let spec = EkvSpec {
+            gain: ChannelGain::from_base(beta),
+            ..Default::default()
+        };
+        let mos = EkvMosfet::new(&spec, ThermodynamicTemperature::from_base(300.15)).unwrap();
+        let mut ckt = NonlinearCircuit::new(
+            parse("VDD vdd 0 1.8\nVG g 0 1.0\nRD vdd d 2k\nRS s 0 500\n").unwrap(),
+        );
+        ckt.ekv_mosfet("M1", ["d", "g", "s", "0"], &mos).unwrap();
+        ckt.operating_point(NewtonOptions::default())
+            .unwrap()
+            .voltage("d")
+            .unwrap()
+            .into_base()
+    };
+    let spec_ekv0 = EkvSpec {
+        gain: ChannelGain::from_base(beta0),
+        ..Default::default()
+    };
+    let mos_ekv0 = EkvMosfet::new(&spec_ekv0, ThermodynamicTemperature::from_base(300.15)).unwrap();
+    let mut ckt_ekv0 = NonlinearCircuit::new(
+        parse("VDD vdd 0 1.8\nVG g 0 1.0\nRD vdd d 2k\nRS s 0 500\n").unwrap(),
+    );
+    ckt_ekv0
+        .ekv_mosfet("M1", ["d", "g", "s", "0"], &mos_ekv0)
+        .unwrap();
+    let ss_ekv0 = ckt_ekv0.small_signal(NewtonOptions::default()).unwrap();
+    let sens_ekv = adjoint_dc_sensitivities(&ss_ekv0, "d", None).unwrap();
+    let adj_ekv_m1 = sens_ekv
+        .iter()
+        .find(|s| s.part_name.eq_ignore_ascii_case("M1"))
+        .expect("M1 EkvMosfet beta sensitivity missing")
+        .dmag_dvalue;
+    let h_b = 1e-6 * beta0;
+    let fd_ekv_m1 = (eval_ekv_vd(beta0 + h_b) - eval_ekv_vd(beta0 - h_b)) / (2.0 * h_b);
+    assert!(
+        (adj_ekv_m1 - fd_ekv_m1).abs() / fd_ekv_m1.abs() < 1e-6,
+        "EkvMosfet dV_d/dbeta mismatch: adj={adj_ekv_m1} fd={fd_ekv_m1}"
+    );
+
+    // 2. Active Level-1 Mosfet DC sensitivity dV_drain / d(beta) vs central finite difference!
+    let eval_l1_vd = |beta: f64| -> f64 {
+        let spec = MosfetSpec {
+            threshold: ElectricPotential::from_base(0.5),
+            gain: ChannelGain::from_base(beta),
+            modulation: PerVolt::from_base(0.03),
+            body: ElectricPotential::from_base(0.16),
+            ..Default::default()
+        };
+        let mos = Mosfet::new(&spec, ThermodynamicTemperature::from_base(300.15)).unwrap();
+        let mut ckt = NonlinearCircuit::new(
+            parse("VDD vdd 0 2.5\nVG g 0 1.3\nRD vdd d 2k\nRS s 0 300\n").unwrap(),
+        );
+        ckt.mosfet("M2", ["d", "g", "s", "0"], &mos).unwrap();
+        ckt.operating_point(NewtonOptions::default())
+            .unwrap()
+            .voltage("d")
+            .unwrap()
+            .into_base()
+    };
+    let spec_l1_0 = MosfetSpec {
+        threshold: ElectricPotential::from_base(0.5),
+        gain: ChannelGain::from_base(beta0),
+        modulation: PerVolt::from_base(0.03),
+        body: ElectricPotential::from_base(0.16),
+        ..Default::default()
+    };
+    let mos_l1_0 = Mosfet::new(&spec_l1_0, ThermodynamicTemperature::from_base(300.15)).unwrap();
+    let mut ckt_l1_0 = NonlinearCircuit::new(
+        parse("VDD vdd 0 2.5\nVG g 0 1.3\nRD vdd d 2k\nRS s 0 300\n").unwrap(),
+    );
+    ckt_l1_0
+        .mosfet("M2", ["d", "g", "s", "0"], &mos_l1_0)
+        .unwrap();
+    let ss_l1_0 = ckt_l1_0.small_signal(NewtonOptions::default()).unwrap();
+    let sens_l1 = adjoint_dc_sensitivities(&ss_l1_0, "d", None).unwrap();
+    let adj_l1_m2 = sens_l1
+        .iter()
+        .find(|s| s.part_name.eq_ignore_ascii_case("M2"))
+        .expect("M2 Level-1 Mosfet beta sensitivity missing")
+        .dmag_dvalue;
+    let fd_l1_m2 = (eval_l1_vd(beta0 + h_b) - eval_l1_vd(beta0 - h_b)) / (2.0 * h_b);
+    assert!(
+        (adj_l1_m2 - fd_l1_m2).abs() / fd_l1_m2.abs() < 1e-6,
+        "Level-1 Mosfet dV_d/dbeta mismatch: adj={adj_l1_m2} fd={fd_l1_m2}"
+    );
+
+    // 3. End-to-end Harmonic Balance sizing (`optimize_sizing_fd` + `harmonic_balance`):
+    //    Size drain load resistor RD of an EKV common-source amplifier to hit a target
+    //    fundamental output swing |V_drain(f_0)| = 0.05 V under a 50 mV RF input tone!
+    let target_v1 = 0.05;
+    let hb_sized = optimize_sizing_fd(
+        &[DesignVariable {
+            name: "RD".into(),
+            lower: 500.0,
+            upper: 5000.0,
+        }],
+        &[1200.0],
+        SizingOptions {
+            max_iterations: 40,
+            grad_tolerance: 1e-7,
+            fd_rel_step: 1e-4,
+        },
+        |x| {
+            let rd = x[0];
+            let deck = format!("VDD vdd 0 2.0\nVG g 0 0.9\nRD vdd d {rd:.12e}\nRS s 0 200\n");
+            let mut ckt = NonlinearCircuit::new(parse(&deck).unwrap());
+            ckt.ekv_mosfet("M1", ["d", "g", "s", "0"], &mos_ekv0)
+                .map_err(OptimizeError::from)?;
+            let hb = ckt
+                .harmonic_balance(
+                    &HarmonicBalanceSpec {
+                        fundamental: Frequency::from_base(10e6),
+                        harmonics: 3,
+                        source: "VG".into(),
+                        excitation: HbExcitation::Voltage {
+                            dc: ElectricPotential::from_base(0.9),
+                            amplitude: ElectricPotential::from_base(0.05),
+                            phase: Angle::from_base(0.0),
+                        },
+                        max_iterations: 150,
+                        tolerance: Dimensionless::from_base(1e-7),
+                    },
+                    NewtonOptions::default(),
+                )
+                .map_err(OptimizeError::from)?;
+            let v1 = hb.harmonic("d", 1).unwrap().into_base().norm();
+            let err = v1 - target_v1;
+            Ok(0.5 * err * err)
+        },
+    )
+    .unwrap();
+    assert!(
+        hb_sized.best_objective < 1e-7,
+        "HB sizing failed to hit target fundamental swing: obj={} RD={}",
+        hb_sized.best_objective,
+        hb_sized.best_params[0]
+    );
+}

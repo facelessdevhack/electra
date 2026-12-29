@@ -205,7 +205,8 @@ pub fn check_mask_drc(cell: &GdsCell, rules: &MaskDesignRules) -> Vec<MaskViolat
     }
 
     // 3. Inter-layer enclosure rules (exact polygon containment + boundary margin for BOUNDARY
-    //    outer features, falling back to padded bbox for PATH outer features).
+    //    outer features including concave polygons via vertices, edge midpoints, and exact
+    //    inner-edge to outer-boundary segment distances/intersections; bbox fallback for PATH outers).
     for rule in &rules.enclosures {
         let req_m = length_from_nm(rule.min_enclosure.0 as f64).into_base();
         let outers: Vec<(&GdsElement, [i64; 4])> = cell
@@ -217,7 +218,8 @@ pub fn check_mask_drc(cell: &GdsCell, rules: &MaskDesignRules) -> Vec<MaskViolat
             let Some(ib) = element_bbox(elem, rule.inner_layer) else {
                 continue;
             };
-            let inner_pts = element_sample_points(elem);
+            let inner_pts = element_sample_points_with_midpoints(elem);
+            let inner_segs = element_edge_segments(elem);
             let inner_hw = match elem {
                 GdsElement::Path { width, .. } => 0.5 * (*width as f64),
                 _ => 0.0,
@@ -238,6 +240,25 @@ pub fn check_mask_drc(cell: &GdsCell, rules: &MaskDesignRules) -> Vec<MaskViolat
                                 };
                                 if signed < worst {
                                     worst = signed;
+                                }
+                            }
+                            // Check exact segment-to-outer-boundary distances and intersections so
+                            // concave outer notches encroaching on or crossing an inner edge are
+                            // caught even when all inner vertices lie strictly inside!
+                            let n_out = ring.len();
+                            for &(ia, ib_pt) in &inner_segs {
+                                for e in 0..n_out {
+                                    let oa = Point::new(Nm(ring[e].0 as i64), Nm(ring[e].1 as i64));
+                                    let ob_pt = Point::new(
+                                        Nm(ring[(e + 1) % n_out].0 as i64),
+                                        Nm(ring[(e + 1) % n_out].1 as i64),
+                                    );
+                                    let seg_d =
+                                        dist_seg_seg(ia, ib_pt, oa, ob_pt).into_base() * 1e9;
+                                    let margin = seg_d - inner_hw;
+                                    if margin < worst {
+                                        worst = margin;
+                                    }
                                 }
                             }
                             worst
@@ -269,10 +290,12 @@ pub fn check_mask_drc(cell: &GdsCell, rules: &MaskDesignRules) -> Vec<MaskViolat
         }
     }
 
-    // 4. MEMS sacrificial etch-release undercut check (polygon-masked 17x17 grid + vertices,
-    //    measuring distance to nearest etch-hole boundary rather than hole center).
+    // 4. MEMS sacrificial etch-release undercut check (adaptive polygon-masked grid
+    //    nx/ny = ceil(bbox_dim / (0.25 * max_undercut)) clamped to [16, 128] per axis plus
+    //    vertices and edge midpoints so high-aspect-ratio beams never miss under-etched zones).
     if let Some(etch) = rules.etch_release {
         let req_m = length_from_nm(etch.max_undercut.0 as f64).into_base();
+        let step_target = (0.25 * etch.max_undercut.0 as f64).max(1.0);
         let holes: Vec<(&GdsElement, [i64; 4])> = cell
             .elements
             .iter()
@@ -289,16 +312,27 @@ pub fn check_mask_drc(cell: &GdsCell, rules: &MaskDesignRules) -> Vec<MaskViolat
                 }
                 _ => None,
             };
-            let mut sample_pts: Vec<(f64, f64)> = Vec::with_capacity(289);
+            let bw_x = (mb[2] - mb[0]).max(0) as f64;
+            let bw_y = (mb[3] - mb[1]).max(0) as f64;
+            let nx = ((bw_x / step_target).ceil() as usize).clamp(16, 128);
+            let ny = ((bw_y / step_target).ceil() as usize).clamp(16, 128);
+            let mut sample_pts: Vec<(f64, f64)> = Vec::with_capacity((nx + 1) * (ny + 1));
             if let Some(ring) = mem_ring {
-                for &(vx, vy) in ring {
-                    sample_pts.push((vx as f64, vy as f64));
+                let rn = ring.len();
+                for i in 0..rn {
+                    let a = ring[i];
+                    let b = ring[(i + 1) % rn];
+                    sample_pts.push((a.0 as f64, a.1 as f64));
+                    sample_pts.push((
+                        0.5 * (a.0 as f64 + b.0 as f64),
+                        0.5 * (a.1 as f64 + b.1 as f64),
+                    ));
                 }
             }
-            for iy in 0..=16 {
-                let y = mb[1] as f64 + (mb[3] - mb[1]) as f64 * (iy as f64 / 16.0);
-                for ix in 0..=16 {
-                    let x = mb[0] as f64 + (mb[2] - mb[0]) as f64 * (ix as f64 / 16.0);
+            for iy in 0..=ny {
+                let y = mb[1] as f64 + bw_y * (iy as f64 / ny as f64);
+                for ix in 0..=nx {
+                    let x = mb[0] as f64 + bw_x * (ix as f64 / nx as f64);
                     if mem_ring.is_none_or(|ring| point_in_polygon((x, y), ring)) {
                         sample_pts.push((x, y));
                     }
@@ -522,15 +556,65 @@ fn polygon_min_width_nm(pts: &[(i32, i32)]) -> Option<f64> {
     best.is_finite().then_some(best)
 }
 
-fn element_sample_points(elem: &GdsElement) -> Vec<(f64, f64)> {
+fn element_sample_points_with_midpoints(elem: &GdsElement) -> Vec<(f64, f64)> {
     match elem {
-        GdsElement::Boundary { points, .. } => strip_closing_vertex(points)
-            .iter()
-            .map(|&(x, y)| (x as f64, y as f64))
-            .collect(),
-        GdsElement::Path { points, .. } => {
-            points.iter().map(|&(x, y)| (x as f64, y as f64)).collect()
+        GdsElement::Boundary { points, .. } => {
+            let ring = strip_closing_vertex(points);
+            let n = ring.len();
+            let mut out = Vec::with_capacity(2 * n);
+            for i in 0..n {
+                let a = ring[i];
+                let b = ring[(i + 1) % n];
+                out.push((a.0 as f64, a.1 as f64));
+                out.push((
+                    0.5 * (a.0 as f64 + b.0 as f64),
+                    0.5 * (a.1 as f64 + b.1 as f64),
+                ));
+            }
+            out
         }
+        GdsElement::Path { points, .. } => {
+            let mut out = Vec::with_capacity(2 * points.len());
+            for &(x, y) in points {
+                out.push((x as f64, y as f64));
+            }
+            for w in points.windows(2) {
+                out.push((
+                    0.5 * (w[0].0 as f64 + w[1].0 as f64),
+                    0.5 * (w[0].1 as f64 + w[1].1 as f64),
+                ));
+            }
+            out
+        }
+        _ => Vec::new(),
+    }
+}
+
+fn element_edge_segments(elem: &GdsElement) -> Vec<(Point, Point)> {
+    match elem {
+        GdsElement::Boundary { points, .. } => {
+            let ring = strip_closing_vertex(points);
+            let n = ring.len();
+            (0..n)
+                .map(|i| {
+                    let a = ring[i];
+                    let b = ring[(i + 1) % n];
+                    (
+                        Point::new(Nm(a.0 as i64), Nm(a.1 as i64)),
+                        Point::new(Nm(b.0 as i64), Nm(b.1 as i64)),
+                    )
+                })
+                .collect()
+        }
+        GdsElement::Path { points, .. } => points
+            .windows(2)
+            .map(|w| {
+                (
+                    Point::new(Nm(w[0].0 as i64), Nm(w[0].1 as i64)),
+                    Point::new(Nm(w[1].0 as i64), Nm(w[1].1 as i64)),
+                )
+            })
+            .collect(),
         _ => Vec::new(),
     }
 }

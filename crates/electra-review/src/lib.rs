@@ -27,6 +27,7 @@ pub mod board;
 mod conditions;
 mod design;
 mod finding;
+mod mask;
 mod measure;
 mod report;
 mod rules;
@@ -35,6 +36,7 @@ mod switching;
 
 pub use assumption::{Input, review_inputs};
 pub use board::{BoardReviewSubject, review_board};
+pub use mask::review_mask;
 pub use switching::{OperatingPoint, SwitchingSubject, review_supply_range, review_switching};
 
 pub use conditions::{

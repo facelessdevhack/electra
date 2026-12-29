@@ -65,9 +65,12 @@ pub struct AdjointPartSensitivity {
     pub dmag_dvalue: f64,
 }
 
-/// Compute exact adjoint DC operating-point sensitivities `d(V_dc(out_pos) - V_dc(out_neg)) / dR_k`
-/// with respect to **every** linear resistor `R_k` in a linear or nonlinear [`SmallSignal`] circuit
-/// using **a single transposed sparse DC Jacobian solve** `J_dc^T lambda = e_{out_p} - e_{out_n}`.
+/// Compute exact adjoint DC operating-point sensitivities with respect to **every** linear
+/// resistor `R_k` (`dV_out / dR_k`) and **every** active [`crate::semiconductor::EkvMosfet`]
+/// or Level-1 [`crate::semiconductor::Mosfet`] transconductance gain `beta_k`
+/// (`dV_out / d(beta_k) = -(lambda_D - lambda_S) * I_D / beta_k`) in a linear or nonlinear
+/// [`SmallSignal`] circuit using **a single transposed sparse DC Jacobian solve**
+/// `J_dc^T lambda = e_{out_p} - e_{out_n}`.
 pub fn adjoint_dc_sensitivities(
     small_signal: &SmallSignal<'_, '_>,
     output_positive: &str,
@@ -146,6 +149,15 @@ pub fn adjoint_dc_sensitivities(
                 dmag_dvalue: dv_dr,
             });
         }
+    }
+    for (name, drain, source, id, beta) in small_signal.mosfet_dc_beta_terms() {
+        let lam_ds = lambda[drain] - lambda[source];
+        let dv_dbeta = -lam_ds * (id / beta);
+        out.push(AdjointPartSensitivity {
+            part_name: name,
+            dv_dvalue: Complex64::new(dv_dbeta, 0.0),
+            dmag_dvalue: dv_dbeta,
+        });
     }
     Ok(out)
 }

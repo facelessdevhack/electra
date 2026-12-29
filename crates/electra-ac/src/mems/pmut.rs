@@ -710,31 +710,263 @@ fn solve_vacuum_omega(geometry: PmutGeometry, d: f64, mu: f64, n_r: f64) -> Resu
         }
         PmutGeometry::Square { side } => {
             let l = side.into_base();
-            // Leissa (1969) clamped square plate: lambda_sq^2 = 35.9852 => lambda_sq^4 = 1294.9346.
-            // Critical biaxial buckling load for clamped square plate: tau_crit = -52.345.
+            // Dimensionless biaxial tension parameter tau = N_r L^2 / D.
+            // Solve exact 2D symmetric clamped-plate Galerkin eigenproblem
+            //   (K_b + tau K_g) c = lambda^4 M c
+            // on [-1/2, 1/2]^2 using clamped polynomial basis phi_m(xi) = (1/4 - xi^2)^2 xi^(2m)
+            // (exact closed-form Beta-function rational integrals, 1D Cholesky mass orthonormalization,
+            // and symmetric Jacobi eigensolver).
             let tau = n_r * l * l / d;
-            const LAMBDA_P2: f64 = 35.9852;
-            const LAMBDA_P4: f64 = LAMBDA_P2 * LAMBDA_P2;
-            const BUCKLE_SQ: f64 = -52.345;
-            if tau <= BUCKLE_SQ + 1e-6 {
-                return Err(PmutError::Buckled);
-            }
-            // Smooth Rayleigh-Ritz blending between clamped plate tension coefficient (24.74,
-            // matching buckling at tau = -52.345 -> LAMBDA_P4 / 52.345 = 24.7385) and exact
-            // pure square membrane limit (2 pi^2 = 19.7392088) at large tension tau >> 1.
-            let c_plate = LAMBDA_P4 / (-BUCKLE_SQ);
-            let c_mem = 2.0 * PI * PI;
-            let c_eff = if tau >= 0.0 {
-                let w = tau / (tau + 60.0);
-                c_plate * (1.0 - w) + c_mem * w
-            } else {
-                c_plate
-            };
-            let lambda4 = LAMBDA_P4 + c_eff * tau;
+            let lambda4 = solve_square_clamped_galerkin_lambda4(tau)?;
             if !(lambda4.is_finite() && lambda4 > 0.0) {
                 return Err(PmutError::Buckled);
             }
             Ok((lambda4 * d / (mu * l.powi(4))).sqrt())
         }
     }
+}
+
+/// Exact rational Beta-function integral `int_{-1}^1 (1 - t^2)^q t^p dt` for even `p >= 0`
+/// and `q in 0..=4`: `q! * 2^(q + 1) / prod_{j=0}^q (p + 1 + 2j)` (zero subtraction error).
+fn beta_even_integral(p: usize, q: usize) -> f64 {
+    debug_assert!(p.is_multiple_of(2));
+    const NUM: [f64; 5] = [2.0, 4.0, 16.0, 96.0, 768.0];
+    let mut denom = 1.0;
+    for j in 0..=q {
+        denom *= (p + 1 + 2 * j) as f64;
+    }
+    NUM[q] / denom
+}
+
+/// Solve the fundamental eigenvalue `lambda^4 = mu omega^2 L^4 / D` of a clamped square plate
+/// under uniform biaxial tension `tau = N_r L^2 / D` via a pure-Rust symmetric 2D Galerkin
+/// formulation on `[-1/2, 1/2]^2` using clamped basis functions `phi_m(xi) = (1/4 - xi^2)^2 xi^(2m)`
+/// (equivalently `psi_m(t) = (1 - t^2)^2 t^(2m)` on `t = 2 xi in [-1, 1]`).
+#[allow(clippy::needless_range_loop)]
+fn solve_square_clamped_galerkin_lambda4(tau: f64) -> Result<f64, PmutError> {
+    if !tau.is_finite() {
+        return Err(PmutError::InvalidStack);
+    }
+    // 7 even 1D basis functions -> 28 D_4-symmetric 2D basis functions (polynomial degree up to 16).
+    const P: usize = 7;
+    const N: usize = P * (P + 1) / 2;
+
+    // 1. Exact closed-form 1D mass A, gradient B, and curvature C matrices on t in [-1, 1].
+    let mut a_mat = [[0.0_f64; P]; P];
+    let mut b_mat = [[0.0_f64; P]; P];
+    let mut c_mat = [[0.0_f64; P]; P];
+
+    // Represent psi''_m(t) = sum_k coeff * (1 - t^2)^q * t^p (3 terms per basis function).
+    let d2_terms = |m: usize| -> [(f64, usize, usize); 3] {
+        let mf = m as f64;
+        let c0 = if m >= 1 {
+            2.0 * mf * (2.0 * mf - 1.0)
+        } else {
+            0.0
+        };
+        let p0 = if m >= 1 { 2 * m - 2 } else { 0 };
+        [
+            (c0, 2, p0),
+            (-4.0 * (4.0 * mf + 1.0), 1, 2 * m),
+            (8.0, 0, 2 * m + 2),
+        ]
+    };
+
+    for m in 0..P {
+        for n in m..P {
+            let s = 2 * (m + n);
+            let a_mn = beta_even_integral(s, 4);
+            let b_mn = (if m >= 1 && n >= 1 {
+                4.0 * (m * n) as f64 * beta_even_integral(s - 2, 4)
+            } else {
+                0.0
+            }) - 8.0 * (m + n) as f64 * beta_even_integral(s, 3)
+                + 16.0 * beta_even_integral(s + 2, 2);
+
+            let tm = d2_terms(m);
+            let tn = d2_terms(n);
+            let mut c_mn = 0.0;
+            for &(cm, qm, pm) in &tm {
+                if cm == 0.0 {
+                    continue;
+                }
+                for &(cn, qn, pn) in &tn {
+                    if cn == 0.0 {
+                        continue;
+                    }
+                    c_mn += cm * cn * beta_even_integral(pm + pn, qm + qn);
+                }
+            }
+
+            a_mat[m][n] = a_mn;
+            a_mat[n][m] = a_mn;
+            b_mat[m][n] = b_mn;
+            b_mat[n][m] = b_mn;
+            c_mat[m][n] = c_mn;
+            c_mat[n][m] = c_mn;
+        }
+    }
+
+    // 2. Cholesky factorization A = L L^T of the 1D mass matrix and congruence transforms
+    //    B_hat = L^{-1} B L^{-T}, C_hat = L^{-1} C L^{-T}, making 2D mass M_hat = I_N exactly!
+    let mut l_chol = [[0.0_f64; P]; P];
+    for i in 0..P {
+        for j in 0..=i {
+            let mut sum = a_mat[i][j];
+            for k in 0..j {
+                sum -= l_chol[i][k] * l_chol[j][k];
+            }
+            if i == j {
+                if !(sum > 0.0 && sum.is_finite()) {
+                    return Err(PmutError::InvalidStack);
+                }
+                l_chol[i][j] = sum.sqrt();
+            } else {
+                l_chol[i][j] = sum / l_chol[j][j];
+            }
+        }
+    }
+
+    // Compute L^{-1} (lower triangular).
+    let mut l_inv = [[0.0_f64; P]; P];
+    for i in 0..P {
+        l_inv[i][i] = 1.0 / l_chol[i][i];
+        for j in 0..i {
+            let mut sum = 0.0;
+            for k in j..i {
+                sum += l_chol[i][k] * l_inv[k][j];
+            }
+            l_inv[i][j] = -sum / l_chol[i][i];
+        }
+    }
+
+    let congruence = |mat: &[[f64; P]; P]| -> [[f64; P]; P] {
+        let mut tmp = [[0.0_f64; P]; P];
+        for i in 0..P {
+            for j in 0..P {
+                let mut s = 0.0;
+                for k in 0..=i {
+                    s += l_inv[i][k] * mat[k][j];
+                }
+                tmp[i][j] = s;
+            }
+        }
+        let mut out = [[0.0_f64; P]; P];
+        for i in 0..P {
+            for j in i..P {
+                let mut s = 0.0;
+                for k in 0..=j {
+                    s += tmp[i][k] * l_inv[j][k];
+                }
+                out[i][j] = s;
+                out[j][i] = s;
+            }
+        }
+        out
+    };
+
+    let b_hat = congruence(&b_mat);
+    let c_hat = congruence(&c_mat);
+
+    // 3. Assemble D_4-symmetric N x N Galerkin stiffness matrix H = K_b_hat + tau * K_g_hat.
+    let mut pairs = [(0usize, 0usize); N];
+    let mut idx = 0;
+    for m in 0..P {
+        for n in m..P {
+            pairs[idx] = (m, n);
+            idx += 1;
+        }
+    }
+
+    let k_raw = |a: usize, b: usize, c: usize, d: usize| -> f64 {
+        let dac = if a == c { 1.0 } else { 0.0 };
+        let dbd = if b == d { 1.0 } else { 0.0 };
+        let kb = 16.0 * (c_hat[a][c] * dbd + 2.0 * b_hat[a][c] * b_hat[b][d] + dac * c_hat[b][d]);
+        let kg = 4.0 * (b_hat[a][c] * dbd + dac * b_hat[b][d]);
+        kb + tau * kg
+    };
+
+    let mut h_mat = [[0.0_f64; N]; N];
+    let sqrt2 = std::f64::consts::SQRT_2;
+    for i in 0..N {
+        let (m, n) = pairs[i];
+        for j in i..N {
+            let (p, q) = pairs[j];
+            let val = match (m == n, p == q) {
+                (true, true) => k_raw(m, m, p, p),
+                (true, false) => sqrt2 * k_raw(m, m, p, q),
+                (false, true) => sqrt2 * k_raw(m, n, p, p),
+                (false, false) => k_raw(m, n, p, q) + k_raw(m, n, q, p),
+            };
+            h_mat[i][j] = val;
+            h_mat[j][i] = val;
+        }
+    }
+
+    // 4. Symmetric cyclic Jacobi eigenvalue solver to extract minimum eigenvalue lambda^4.
+    let scale = h_mat
+        .iter()
+        .flatten()
+        .map(|v| v.abs())
+        .fold(0.0_f64, f64::max)
+        .max(1.0);
+    let tol = 1e-13 * scale;
+    for _sweep in 0..40 {
+        let mut max_off = 0.0_f64;
+        for p in 0..N {
+            for q in (p + 1)..N {
+                let apq = h_mat[p][q];
+                if apq.abs() > max_off {
+                    max_off = apq.abs();
+                }
+                if apq.abs() <= tol {
+                    continue;
+                }
+                let app = h_mat[p][p];
+                let aqq = h_mat[q][q];
+                let tau_j = (aqq - app) / (2.0 * apq);
+                let t = if tau_j >= 0.0 {
+                    1.0 / (tau_j + (1.0 + tau_j * tau_j).sqrt())
+                } else {
+                    -1.0 / (-tau_j + (1.0 + tau_j * tau_j).sqrt())
+                };
+                let c = 1.0 / (1.0 + t * t).sqrt();
+                let s = t * c;
+                let rho = s / (1.0 + c);
+
+                h_mat[p][p] = app - t * apq;
+                h_mat[q][q] = aqq + t * apq;
+                h_mat[p][q] = 0.0;
+                h_mat[q][p] = 0.0;
+
+                for r in 0..N {
+                    if r != p && r != q {
+                        let arp = h_mat[r][p];
+                        let arq = h_mat[r][q];
+                        let nrp = arp - s * (arq + rho * arp);
+                        let nrq = arq + s * (arp - rho * arq);
+                        h_mat[r][p] = nrp;
+                        h_mat[p][r] = nrp;
+                        h_mat[r][q] = nrq;
+                        h_mat[q][r] = nrq;
+                    }
+                }
+            }
+        }
+        if max_off <= tol {
+            break;
+        }
+    }
+
+    let mut min_eig = f64::INFINITY;
+    for (i, row) in h_mat.iter().enumerate() {
+        let e = row[i];
+        if e < min_eig {
+            min_eig = e;
+        }
+    }
+    if !(min_eig.is_finite() && min_eig > 1e-6) {
+        return Err(PmutError::Buckled);
+    }
+    Ok(min_eig)
 }

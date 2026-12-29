@@ -412,7 +412,7 @@ impl Model<4> for Mosfet {
 impl Model<4> for EkvMosfet {
     const PATHS: &'static [[usize; 2]] = &[[0, 3], [2, 3], [2, 0]];
     const JUNCTIONS: &'static [[usize; 2]] = &[[2, 3], [2, 0]];
-    const STORES: &'static [[usize; 2]] = &[[1, 3], [1, 0], [1, 2]];
+    const STORES: &'static [[usize; 2]] = &[[1, 2], [0, 2], [3, 2]];
 
     fn load(&self, volts: &[f64; 4]) -> Option<Load<4>> {
         let r = self.evaluate_raw([volts[1], volts[0], volts[2]]);
@@ -427,10 +427,44 @@ impl Model<4> for EkvMosfet {
     fn stored(&self, volts: &[f64; 4]) -> Option<Stored<4>> {
         let mut stored = Stored::ZERO;
         if self.stores() {
-            let qs = self.charges([volts[1], volts[0], volts[2]]);
-            for (at, pair, (q, c)) in [(0, [1, 3], qs[0]), (1, [1, 0], qs[1]), (2, [1, 2], qs[2])] {
-                stored.pair(at, pair, q, [(pair, c)], volts);
-            }
+            let q = self.charges([volts[1], volts[0], volts[2]]);
+            stored.pair(
+                0,
+                [1, 2],
+                q.q_g,
+                [
+                    ([1, 2], q.dq_g_bulk[0]),
+                    ([0, 2], q.dq_g_bulk[1]),
+                    ([3, 2], q.dq_g_bulk[2]),
+                    ([1, 3], q.c_gso),
+                    ([1, 0], q.c_gdo),
+                ],
+                volts,
+            );
+            stored.pair(
+                1,
+                [0, 2],
+                q.q_d,
+                [
+                    ([1, 2], q.dq_d_bulk[0]),
+                    ([0, 2], q.dq_d_bulk[1]),
+                    ([3, 2], q.dq_d_bulk[2]),
+                    ([0, 1], q.c_gdo),
+                ],
+                volts,
+            );
+            stored.pair(
+                2,
+                [3, 2],
+                q.q_s,
+                [
+                    ([1, 2], q.dq_s_bulk[0]),
+                    ([0, 2], q.dq_s_bulk[1]),
+                    ([3, 2], q.dq_s_bulk[2]),
+                    ([3, 1], q.c_gso),
+                ],
+                volts,
+            );
         }
         stored.checked()
     }
@@ -725,6 +759,39 @@ mod tests {
             let points = [[40., 5., 0.], [1., 3., 0.], [-0.5, 10., 0.]];
             check_charges(part.channel(), &points.map(|p| p.map(|v| sign * v)));
             assert!(part.stored(&[0.; 3]).is_none());
+        }
+        // EKV 2.6 + Cryo-CMOS Ward-Dutton 4-terminal charge transcapacitances across all regimes
+        // (cutoff, weak, moderate, triode, strong saturation, reverse) at 300 K and 4.2 K:
+        for (polarity, temp, cryo) in [
+            (Polarity::N, 300.15, CryoCmosParams::default()),
+            (Polarity::P, 300.15, CryoCmosParams::default()),
+            (Polarity::N, 4.2, CryoCmosParams::bulk_si_cryo()),
+            (Polarity::P, 4.2, CryoCmosParams::bulk_si_cryo()),
+        ] {
+            let sign = if polarity == Polarity::N { 1. } else { -1. };
+            let spec = EkvSpec {
+                polarity,
+                oxide_capacitance: farad(80e-15),
+                overlap_capacitance: farad(8e-15),
+                cryo,
+                ..Default::default()
+            };
+            let ekv = EkvMosfet::new(&spec, ThermodynamicTemperature::from_base(temp))
+                .unwrap()
+                .with_overlap_capacitances(6e-15, 9e-15)
+                .unwrap();
+            // Terminal order: [V_DS, V_GS, V_BS, 0].
+            let points = [
+                [0.8, -0.5, 0.0, 0.0],  // accumulation / cutoff
+                [0.5, 0.25, -0.2, 0.0], // weak inversion
+                [0.5, 0.65, -0.1, 0.0], // moderate inversion
+                [0.05, 1.5, 0.0, 0.0],  // deep triode
+                [1.2, 1.5, -0.3, 0.0],  // strong saturation
+                [-0.5, 1.2, -0.2, 0.0], // reverse drain-source
+            ];
+            let signed = points.map(|p| p.map(|v| sign * v));
+            check(&ekv, &signed);
+            check_charges(&ekv, &signed);
         }
     }
 

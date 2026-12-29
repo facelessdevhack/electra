@@ -12,4 +12,7 @@ pub mod resonator;
 pub use bbq::{
     BbqError, BbqHamiltonian, BbqMode, extract_bbq_from_admittance, extract_bbq_from_rational,
 };
-pub use resonator::{HangerResonator, ResonatorError, ResonatorFit, fit_hanger_s21};
+pub use resonator::{
+    BackgroundResonatorFit, HangerResonator, ResonatorError, ResonatorFit, fit_hanger_s21,
+    fit_hanger_s21_with_background,
+};

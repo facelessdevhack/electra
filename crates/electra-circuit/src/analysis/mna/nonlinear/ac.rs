@@ -216,6 +216,50 @@ impl<'c, 'm> SmallSignal<'c, 'm> {
         &self.dc
     }
 
+    /// Active MOSFET (`EkvMosfet` and Level-1 `Mosfet`) DC channel terms
+    /// `(device_name, drain_node, source_node, channel_current, beta)` for single-solve
+    /// DC adjoint sensitivity `dV_out / d(beta) = -(lambda_D - lambda_S) * I_D / beta`.
+    pub(crate) fn mosfet_dc_beta_terms(&self) -> Vec<(String, usize, usize, f64, f64)> {
+        let closed = &self.net.net;
+        let v_dc = |node: usize| -> f64 {
+            if node == 0 {
+                0.0
+            } else {
+                self.dc
+                    .voltage(closed.circuit.names.get(node))
+                    .map_or(0.0, |v| v.into_base())
+            }
+        };
+        let dev_name = |at: usize| {
+            let device = closed.ends.partition_point(|end| *end < at);
+            closed.names.get(device).to_owned()
+        };
+        let mut terms = Vec::with_capacity(closed.mosfets.len() + closed.ekv_mosfets.len());
+        for m in &closed.mosfets {
+            let [d, g, b, s] = m.nodes;
+            let vs = v_dc(s);
+            let beta = m.model.effective_gain();
+            if beta > 0.0
+                && let Some([channel, _]) =
+                    m.model.evaluate([v_dc(g) - vs, v_dc(d) - vs, v_dc(b) - vs])
+            {
+                terms.push((dev_name(m.at), d, s, channel[0], beta));
+            }
+        }
+        for m in &closed.ekv_mosfets {
+            let [d, g, b, s] = m.nodes;
+            let vs = v_dc(s);
+            let beta = m.model.effective_gain().into_base();
+            if beta > 0.0 {
+                let raw = m
+                    .model
+                    .evaluate_raw([v_dc(g) - vs, v_dc(d) - vs, v_dc(b) - vs]);
+                terms.push((dev_name(m.at), d, s, raw.id, beta));
+            }
+        }
+        terms
+    }
+
     /// Set the phasor of an independent source, found without regard to ASCII case. Every
     /// source starts at zero.
     pub fn set_source(

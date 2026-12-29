@@ -444,3 +444,73 @@ fn pmut_radiation_impedance_is_continuous_across_ka_and_matches_monopole_power()
         "R_rad mismatch: extracted={r_rad_extracted} monopole={r_rad_monopole} (ka={ka})"
     );
 }
+
+#[test]
+fn square_pmut_2d_galerkin_matches_leissa_buckling_intermediate_and_membrane_limit() {
+    let l: f64 = 200e-6;
+    let h: f64 = 2e-6;
+    let e = 160e9;
+    let nu = 0.22;
+    let rho = 2330.0;
+    let d_ref = (e / (1.0 - nu * nu)) * h.powi(3) / 12.0;
+    let mu_ref = rho * h;
+
+    let make_sq = |tau: f64| {
+        let sigma = (tau * d_ref) / (l * l * h);
+        PmutMembrane::new(
+            PmutGeometry::Square {
+                side: Length::from_base(l),
+            },
+            &[PmutLayer {
+                thickness: Length::from_base(h),
+                youngs_modulus: ElasticModulus::from_base(e),
+                poisson_ratio: Dimensionless::from_base(nu),
+                density: MassDensity::from_base(rho),
+                residual_stress: Stress::from_base(sigma),
+                piezo: Some(PiezoLayerSpec {
+                    e31_f_c_per_m2: -1.0,
+                    permittivity: Permittivity::from_base(10.0 * *VACUUM_PERMITTIVITY.as_base()),
+                }),
+            }],
+            Dimensionless::from_base(0.65),
+            Dimensionless::from_base(100.0),
+            BimorphWiring::Parallel,
+        )
+    };
+
+    let lambda4_of = |tau: f64| -> f64 {
+        let w = TAU * make_sq(tau).unwrap().vacuum_frequency().into_base();
+        w * w * mu_ref * l.powi(4) / d_ref
+    };
+
+    // 1. Exact agreement with Leissa (1969) pure clamped square plate at tau = 0: lambda^2 = 35.9852.
+    let lam2_zero = lambda4_of(0.0).sqrt();
+    assert!(
+        (lam2_zero - 35.9852).abs() / 35.9852 < 1e-4,
+        "Leissa square plate lambda^2 mismatch: got {lam2_zero}"
+    );
+
+    // 2. Biaxial compressive buckling around tau_crit ≈ -52.345 (Taylor 1933 / Timoshenko).
+    assert_eq!(make_sq(-52.6).unwrap_err(), PmutError::Buckled);
+    let lam4_near_buckle = lambda4_of(-52.0);
+    assert!(
+        lam4_near_buckle > 0.0 && lam4_near_buckle < 20.0,
+        "near buckling lambda^4={lam4_near_buckle}"
+    );
+
+    // 3. Smooth strictly monotonic increase across compressive -> intermediate -> tensile regimes.
+    let taus = [-40.0, -10.0, 0.0, 20.0, 100.0, 500.0, 2000.0];
+    let vals: Vec<f64> = taus.iter().map(|&t| lambda4_of(t)).collect();
+    for w in vals.windows(2) {
+        assert!(w[1] > w[0], "non-monotonic lambda^4: {vals:?}");
+    }
+
+    // 4. High-tension pure square membrane limit: lambda^4 / tau -> 2 pi^2 = 19.7392088.
+    let tau_hi = 50_000.0;
+    let ratio = lambda4_of(tau_hi) / tau_hi;
+    let exact_mem = 2.0 * PI * PI;
+    assert!(
+        (ratio - exact_mem).abs() / exact_mem < 0.025,
+        "high-tension membrane limit ratio={ratio} vs 2*pi^2={exact_mem}"
+    );
+}

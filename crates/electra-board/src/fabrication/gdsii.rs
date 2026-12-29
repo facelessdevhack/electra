@@ -364,6 +364,7 @@ impl GdsLibrary {
                         origin,
                         transform,
                     } => {
+                        validate_transform(*transform)?;
                         write_empty_rec(&mut buf, REC_SREF);
                         write_ascii_rec(&mut buf, REC_SNAME, cell_name)?;
                         write_transform(&mut buf, *transform);
@@ -382,6 +383,7 @@ impl GdsLibrary {
                                 "AREF columns and rows must be > 0".into(),
                             ));
                         }
+                        validate_transform(*transform)?;
                         write_empty_rec(&mut buf, REC_AREF);
                         write_ascii_rec(&mut buf, REC_SNAME, cell_name)?;
                         write_transform(&mut buf, *transform);
@@ -554,24 +556,45 @@ fn read_element(kind: u16, bytes: &[u8], cursor: &mut usize) -> Result<GdsElemen
                 }
             }
             REC_ENDEL => break,
+            REC_ENDSTR | REC_ENDLIB | REC_BGNSTR | REC_BOUNDARY | REC_PATH | REC_SREF
+            | REC_AREF => {
+                return Err(GdsError::InvalidFormat(
+                    "missing ENDEL before structural or element record".into(),
+                ));
+            }
             _ => {}
         }
     }
 
     match kind {
-        REC_BOUNDARY => Ok(GdsElement::Boundary {
-            layer,
-            datatype,
-            points,
-        }),
-        REC_PATH => Ok(GdsElement::Path {
-            layer,
-            datatype,
-            width,
-            path_type,
-            points,
-        }),
+        REC_BOUNDARY => {
+            if points.len() < 4 {
+                return Err(GdsError::InvalidFormat(
+                    "BOUNDARY requires >= 4 XY points".into(),
+                ));
+            }
+            Ok(GdsElement::Boundary {
+                layer,
+                datatype,
+                points,
+            })
+        }
+        REC_PATH => {
+            if points.len() < 2 {
+                return Err(GdsError::InvalidFormat(
+                    "PATH requires >= 2 XY points".into(),
+                ));
+            }
+            Ok(GdsElement::Path {
+                layer,
+                datatype,
+                width,
+                path_type,
+                points,
+            })
+        }
         REC_SREF => {
+            validate_transform(transform)?;
             let origin = *points
                 .first()
                 .ok_or_else(|| GdsError::InvalidFormat("SREF missing XY origin".into()))?;
@@ -582,6 +605,12 @@ fn read_element(kind: u16, bytes: &[u8], cursor: &mut usize) -> Result<GdsElemen
             })
         }
         REC_AREF => {
+            validate_transform(transform)?;
+            if colrow.0 <= 0 || colrow.1 <= 0 {
+                return Err(GdsError::InvalidFormat(
+                    "AREF columns and rows must be > 0".into(),
+                ));
+            }
             if points.len() != 3 {
                 return Err(GdsError::InvalidFormat(
                     "AREF requires 3 XY reference points".into(),
@@ -597,6 +626,16 @@ fn read_element(kind: u16, bytes: &[u8], cursor: &mut usize) -> Result<GdsElemen
         }
         _ => unreachable!(),
     }
+}
+
+fn validate_transform(tr: GdsTransform) -> Result<(), GdsError> {
+    if !(tr.magnification.is_finite() && tr.magnification > 0.0 && tr.angle_deg.is_finite()) {
+        return Err(GdsError::InvalidFormat(
+            "GdsTransform magnification must be finite and > 0, and angle_deg must be finite"
+                .into(),
+        ));
+    }
+    Ok(())
 }
 
 fn write_empty_rec(buf: &mut Vec<u8>, code: u16) {

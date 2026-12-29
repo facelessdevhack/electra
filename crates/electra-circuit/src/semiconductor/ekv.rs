@@ -144,7 +144,8 @@ pub struct EkvMosfet {
     lambda: f64,
     u_t: f64,
     c_ox: f64,
-    c_ov: f64,
+    c_gso: f64,
+    c_gdo: f64,
 }
 
 impl EkvMosfet {
@@ -205,8 +206,21 @@ impl EkvMosfet {
             lambda,
             u_t,
             c_ox,
-            c_ov,
+            c_gso: c_ov,
+            c_gdo: c_ov,
         })
+    }
+
+    /// Override independent gate-source and gate-drain overlap capacitances (used by SPICE
+    /// `.model LEVEL=55` cards when `CGSO` and `CGDO` differ).
+    #[must_use]
+    pub(crate) fn with_overlap_capacitances(mut self, c_gso: f64, c_gdo: f64) -> Option<Self> {
+        if !not_negative(c_gso) || !not_negative(c_gdo) {
+            return None;
+        }
+        self.c_gso = c_gso;
+        self.c_gdo = c_gdo;
+        Some(self)
     }
 
     /// Polarity sign (`+1` for NMOS, `-1` for PMOS).
@@ -354,23 +368,159 @@ impl EkvMosfet {
     /// Whether intrinsic/overlap charge storage is enabled.
     #[must_use]
     pub(crate) fn stores(&self) -> bool {
-        self.c_ox > 0.0 || self.c_ov > 0.0
+        self.c_ox > 0.0 || self.c_gso > 0.0 || self.c_gdo > 0.0
     }
 
-    /// Evaluate linear/intrinsic gate-source, gate-drain, and gate-bulk terminal charges
-    /// `[Q_gs, Q_gd, Q_gb]` and their exact derivatives wrt `[vgs, vds, vbs]`.
-    pub(crate) fn charges(&self, [vgs, vds, vbs]: [f64; 3]) -> [(f64, f64); 3] {
-        // Simple charge-conserving Meyer/EKV capacitance partition (overlap + intrinsic channel
-        // split smoothly by saturation ratio):
-        // To guarantee exact charge conservation (dQ/dV == C strictly), we use exact potential-only
-        // pair charges Q_gs(V_gs), Q_gd(V_gd), Q_gb(V_gb) with constant/smooth capacitances!
-        let c_gs = self.c_ov + (2.0 / 3.0) * self.c_ox;
-        let c_gd = self.c_ov + (1.0 / 3.0) * self.c_ox;
-        let c_gb = 0.1 * self.c_ox;
-        let vgd = vgs - vds;
+    /// Evaluate the charge-conserving EKV 2.6 Ward–Dutton 4-terminal intrinsic charges
+    /// `(Q_G, Q_D, Q_S)` (with `Q_B = -(Q_G + Q_D + Q_S)` identically) plus overlap charges,
+    /// together with exact analytical partial derivatives with respect to bulk-referenced
+    /// `[V_GB, V_DB, V_SB]` and overlap capacitances `(c_gso, c_gdo)`.
+    pub(crate) fn charges(&self, [vgs, vds, vbs]: [f64; 3]) -> EkvCharges {
+        let s = self.sign;
         let vgb = vgs - vbs;
-        [(c_gs * vgs, c_gs), (c_gd * vgd, c_gd), (c_gb * vgb, c_gb)]
+        let vdb = vds - vbs;
+        let vsb = -vbs;
+        let vgd = vgs - vds;
+
+        // Bulk-referenced N-equivalent potentials.
+        let vg = s * vgb;
+        let vd = s * vdb;
+        let vs = s * vsb;
+
+        let mut qg_int = 0.0;
+        let mut qd_int = 0.0;
+        let mut qs_int = 0.0;
+        let mut dqg = [0.0; 3]; // wrt [V_GB, V_DB, V_SB]
+        let mut dqd = [0.0; 3];
+        let mut dqs = [0.0; 3];
+
+        if self.c_ox > 0.0 {
+            let root_phi = self.phi.sqrt();
+            let eps_g = 4.0 * self.u_t;
+            let v_shift = vg - self.vt0 + self.phi + self.gamma * root_phi;
+            let sq_g = v_shift.hypot(eps_g);
+            let vg_prime = 0.5 * (v_shift + sq_g);
+            let dvgp_dvg = 0.5 * (1.0 + v_shift / sq_g);
+
+            let g2 = 0.5 * self.gamma;
+            let rad_p = (vg_prime + g2 * g2).sqrt();
+            let vp = vg_prime - self.phi - self.gamma * (rad_p - g2);
+            let dvp_dvg = (1.0 - self.gamma / (2.0 * rad_p)) * dvgp_dvg;
+
+            let sq_p = vp.hypot(eps_g);
+            let vp_pos = 0.5 * (vp + sq_p);
+            let dvpp_dvp = 0.5 * (1.0 + vp / sq_p);
+            let rad_n = (vp_pos + self.phi + 4.0 * self.u_t).sqrt();
+            let n = 1.0 + self.gamma / (2.0 * rad_n);
+            let dn_dvg = -(self.gamma / (4.0 * rad_n * rad_n * rad_n)) * dvpp_dvp * dvp_dvg;
+
+            let inv_2ut = 1.0 / (2.0 * self.u_t);
+            let (if_norm, dif_duf) = ekv_interp((vp - vs) * inv_2ut);
+            let (ir_norm, dir_dur) = ekv_interp((vp - vd) * inv_2ut);
+
+            // EKV 2.6 charge-sheet variables x_f = sqrt(1/4 + i_f), x_r = sqrt(1/4 + i_r) >= 0.5.
+            let xf = (0.25 + if_norm).sqrt();
+            let xr = (0.25 + ir_norm).sqrt();
+            let dxf_duf = dif_duf / (2.0 * xf);
+            let dxr_dur = dir_dur / (2.0 * xr);
+
+            let dxf_dvg = dxf_duf * inv_2ut * dvp_dvg;
+            let dxf_dvs = -dxf_duf * inv_2ut;
+            let dxr_dvg = dxr_dur * inv_2ut * dvp_dvg;
+            let dxr_dvd = -dxr_dur * inv_2ut;
+
+            // Exact Ward–Dutton channel charge partition (40/60 in saturation, 50/50 in deep triode,
+            // identically 0 in cutoff where xf = xr = 0.5):
+            //   n_D = (2/15) * (2 xf^3 + 4 xf^2 xr + 6 xf xr^2 + 3 xr^3) / (xf + xr)^2 - 1/4
+            //   n_S = (2/15) * (3 xf^3 + 6 xf^2 xr + 4 xf xr^2 + 2 xr^3) / (xf + xr)^2 - 1/4
+            //   n_I = n_D + n_S
+            let sx = xf + xr;
+            let sx2 = sx * sx;
+            let sx3 = sx2 * sx;
+            let xf2 = xf * xf;
+            let xr2 = xr * xr;
+            let xf3 = xf2 * xf;
+            let xr3 = xr2 * xr;
+
+            let p_d = 2.0 * xf3 + 4.0 * xf2 * xr + 6.0 * xf * xr2 + 3.0 * xr3;
+            let dp_d_dxf = 6.0 * xf2 + 8.0 * xf * xr + 6.0 * xr2;
+            let dp_d_dxr = 4.0 * xf2 + 12.0 * xf * xr + 9.0 * xr2;
+
+            let p_s = 3.0 * xf3 + 6.0 * xf2 * xr + 4.0 * xf * xr2 + 2.0 * xr3;
+            let dp_s_dxf = 9.0 * xf2 + 12.0 * xf * xr + 4.0 * xr2;
+            let dp_s_dxr = 6.0 * xf2 + 8.0 * xf * xr + 6.0 * xr2;
+
+            const C_WD: f64 = 2.0 / 15.0;
+            let n_d = C_WD * (p_d / sx2) - 0.25;
+            let n_s = C_WD * (p_s / sx2) - 0.25;
+            let n_i = n_d + n_s;
+
+            let dnd_dxf = C_WD * (sx * dp_d_dxf - 2.0 * p_d) / sx3;
+            let dnd_dxr = C_WD * (sx * dp_d_dxr - 2.0 * p_d) / sx3;
+            let dns_dxf = C_WD * (sx * dp_s_dxf - 2.0 * p_s) / sx3;
+            let dns_dxr = C_WD * (sx * dp_s_dxr - 2.0 * p_s) / sx3;
+            let dni_dxf = dnd_dxf + dns_dxf;
+            let dni_dxr = dnd_dxr + dns_dxr;
+
+            let scale_2ut = 2.0 * self.c_ox * self.u_t;
+            // Gate charge: Q_G_int = C_ox * (v_shift - V_P - phi + 2 U_T n_I)
+            //   (smoothly covers accumulation, depletion, weak/moderate/strong inversion!).
+            qg_int = self.c_ox * (v_shift - vp - self.phi) + scale_2ut * n_i;
+            dqg = [
+                self.c_ox * (1.0 - dvp_dvg) + scale_2ut * (dni_dxf * dxf_dvg + dni_dxr * dxr_dvg),
+                scale_2ut * dni_dxr * dxr_dvd,
+                scale_2ut * dni_dxf * dxf_dvs,
+            ];
+
+            // Drain and source inversion charges: Q_D = -2 n C_ox U_T n_D, Q_S = -2 n C_ox U_T n_S.
+            qd_int = -scale_2ut * n * n_d;
+            dqd = [
+                -scale_2ut * (dn_dvg * n_d + n * (dnd_dxf * dxf_dvg + dnd_dxr * dxr_dvg)),
+                -scale_2ut * n * dnd_dxr * dxr_dvd,
+                -scale_2ut * n * dnd_dxf * dxf_dvs,
+            ];
+
+            qs_int = -scale_2ut * n * n_s;
+            dqs = [
+                -scale_2ut * (dn_dvg * n_s + n * (dns_dxf * dxf_dvg + dns_dxr * dxr_dvg)),
+                -scale_2ut * n * dns_dxr * dxr_dvd,
+                -scale_2ut * n * dns_dxf * dxf_dvs,
+            ];
+        }
+
+        // Physical charges: Q_k_phys = s * Q_k_int + overlap terms.
+        // Because Q_k_phys(V) = s * Q_k_int(s * V), derivatives dQ_k_phys/dV_j = s^2 * dQ_k_int/dv_j = +dQ_k_int/dv_j!
+        EkvCharges {
+            q_g: s * qg_int + self.c_gso * vgs + self.c_gdo * vgd,
+            q_d: s * qd_int - self.c_gdo * vgd,
+            q_s: s * qs_int - self.c_gso * vgs,
+            dq_g_bulk: dqg,
+            dq_d_bulk: dqd,
+            dq_s_bulk: dqs,
+            c_gso: self.c_gso,
+            c_gdo: self.c_gdo,
+        }
     }
+}
+
+/// Charge-conserving EKV 2.6 Ward–Dutton terminal charges and exact partial derivatives.
+pub(crate) struct EkvCharges {
+    /// Total gate charge `Q_G` (intrinsic + overlap).
+    pub q_g: f64,
+    /// Total drain charge `Q_D` (intrinsic - gate-drain overlap).
+    pub q_d: f64,
+    /// Total source charge `Q_S` (intrinsic - gate-source overlap).
+    pub q_s: f64,
+    /// Intrinsic partial derivatives `[dQ_G/dV_GB, dQ_G/dV_DB, dQ_G/dV_SB]`.
+    pub dq_g_bulk: [f64; 3],
+    /// Intrinsic partial derivatives `[dQ_D/dV_GB, dQ_D/dV_DB, dQ_D/dV_SB]`.
+    pub dq_d_bulk: [f64; 3],
+    /// Intrinsic partial derivatives `[dQ_S/dV_GB, dQ_S/dV_DB, dQ_S/dV_SB]`.
+    pub dq_s_bulk: [f64; 3],
+    /// Gate-source overlap capacitance `C_gso`.
+    pub c_gso: f64,
+    /// Gate-drain overlap capacitance `C_gdo`.
+    pub c_gdo: f64,
 }
 
 pub(crate) struct EkvRaw {
@@ -452,5 +602,69 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn ekv_ward_dutton_charges_match_physical_limits() {
+        let c_ox = 100e-15;
+        let spec = EkvSpec {
+            polarity: Polarity::N,
+            threshold: ElectricPotential::from_base(0.5),
+            gain: ChannelGain::from_base(1e-3),
+            body_gamma_sqrt_v: 0.4,
+            surface_potential: ElectricPotential::from_base(0.7),
+            modulation: PerVolt::from_base(0.0),
+            oxide_capacitance: Capacitance::from_base(c_ox),
+            overlap_capacitance: Capacitance::from_base(0.0),
+            cryo: CryoCmosParams::default(),
+        };
+        let mos = EkvMosfet::new(&spec, ThermodynamicTemperature::from_base(300.15)).unwrap();
+
+        // 1. Strong saturation (V_GS = 2.5 V, V_DS = 2.5 V, V_BS = 0):
+        //    C_gs = -dQ_G/dV_S ≈ (2/3) C_ox, C_gd = -dQ_G/dV_D ≈ 0, and 40/60 Q_D/Q_S partition!
+        let sat = mos.charges([2.5, 2.5, 0.0]);
+        let c_gs_sat = -sat.dq_g_bulk[2];
+        let c_gd_sat = -sat.dq_g_bulk[1];
+        assert!(
+            (c_gs_sat - (2.0 / 3.0) * c_ox).abs() / c_ox < 0.03,
+            "strong sat C_gs={c_gs_sat} vs (2/3)C_ox={}",
+            (2.0 / 3.0) * c_ox
+        );
+        assert!(
+            c_gd_sat.abs() / c_ox < 1e-3,
+            "strong sat C_gd should vanish, got {c_gd_sat}"
+        );
+        let q_inv_sat = sat.q_d + sat.q_s;
+        let drain_frac = sat.q_d / q_inv_sat;
+        assert!(
+            (drain_frac - 0.4).abs() < 0.03,
+            "Ward-Dutton 40/60 partition in saturation: Q_D/Q_I={drain_frac}"
+        );
+
+        // 2. Deep triode (V_GS = 2.5 V, V_DS = 0 V, V_BS = 0):
+        //    C_gs == C_gd ≈ (1/2) C_ox and Q_D == Q_S (50/50 symmetry)!
+        let tri = mos.charges([2.5, 0.0, 0.0]);
+        let c_gs_tri = -tri.dq_g_bulk[2];
+        let c_gd_tri = -tri.dq_g_bulk[1];
+        assert!(
+            (c_gs_tri - 0.5 * c_ox).abs() / c_ox < 0.03,
+            "deep triode C_gs={c_gs_tri} vs 0.5*C_ox={}",
+            0.5 * c_ox
+        );
+        assert!(
+            (c_gd_tri - 0.5 * c_ox).abs() / c_ox < 0.03,
+            "deep triode C_gd={c_gd_tri} vs 0.5*C_ox={}",
+            0.5 * c_ox
+        );
+        assert!((tri.q_d - tri.q_s).abs() <= 1e-24);
+
+        // 3. Cutoff (V_GS = -0.5 V, V_DS = 0.5 V, V_BS = 0): inversion charges Q_D, Q_S vanish!
+        let cut = mos.charges([-0.5, 0.5, 0.0]);
+        assert!(
+            cut.q_d.abs() < 1e-18 && cut.q_s.abs() < 1e-18,
+            "cutoff inversion charge must vanish: q_d={} q_s={}",
+            cut.q_d,
+            cut.q_s
+        );
     }
 }

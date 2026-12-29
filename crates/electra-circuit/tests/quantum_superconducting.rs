@@ -450,3 +450,199 @@ fn josephson_junction_mna_transient_plasma_ringdown() {
         "JJ phase must settle to asin(0.25)={phi_target}, got {phi_end}"
     );
 }
+
+#[test]
+fn josephson_junction_mna_transient_voltage_state_phase_slips_match_analytic_iv() {
+    use electra_circuit::TranSpec;
+
+    let ic = 100e-6;
+    let rn = 5.0;
+    let jj = JosephsonJunction::new(JosephsonSpec {
+        critical_current: ElectricCurrent::from_base(ic),
+        capacitance: Capacitance::from_base(0.0), // overdamped beta_C = 0 -> exact <V> = R_N sqrt(I^2 - I_c^2)
+        shunt_resistance: ElectricalImpedance::from_base(rn),
+    })
+    .unwrap();
+
+    let i_bias = 1.5 * ic; // 150 uA > I_c -> continuous 2*pi phase slips!
+    let deck = format!("Iin 0 node PULSE(0 {i_bias:.12e} 2p 2p 2p 500p 1n)\n");
+    let mut ckt = NonlinearCircuit::new(parse(&deck).unwrap());
+    let handles = jj.stamp(&mut ckt, "JVS", ["node", "0"]).unwrap();
+
+    let tr = ckt
+        .transient_with(
+            TranSpec {
+                step: Time::from_base(0.05e-12),
+                stop: Time::from_base(80e-12),
+                start: Time::from_base(0.0),
+                max_step: Some(Time::from_base(0.05e-12)),
+            },
+            NewtonOptions::default(),
+        )
+        .expect("voltage-state phase-slip transient must converge cleanly");
+
+    // Extract (t, V(node), phi) in steady voltage state [20 ps, 80 ps] (~16 full 2*pi slips).
+    let mut ts = Vec::new();
+    let mut vs = Vec::new();
+    let mut phis = Vec::new();
+    for s in &tr.samples {
+        let t = s.time.into_base();
+        if t >= 20e-12 {
+            let v = s
+                .volts
+                .iter()
+                .find(|(n, _)| n.eq_ignore_ascii_case("node"))
+                .unwrap()
+                .1
+                .into_base();
+            let phi = s
+                .volts
+                .iter()
+                .find(|(n, _)| n.eq_ignore_ascii_case(&handles.phase_node))
+                .unwrap()
+                .1
+                .into_base();
+            ts.push(t);
+            vs.push(v);
+            phis.push(phi);
+        }
+    }
+    assert!(ts.len() >= 100);
+
+    // Phase must advance continuously by > 10 full 2*pi flux quanta!
+    let dphi = phis.last().unwrap() - phis[0];
+    let dt = ts.last().unwrap() - ts[0];
+    assert!(
+        dphi > 10.0 * TAU,
+        "expected > 10 phase slips, got dphi={} rad ({} slips)",
+        dphi,
+        dphi / TAU
+    );
+
+    // Trapezoidal time-average of V(t) and Josephson relation phi_0_bar * dphi / dt must both
+    // match analytic overdamped <V> = R_N * sqrt(I^2 - I_c^2)!
+    let mut v_int = 0.0;
+    for i in 1..ts.len() {
+        v_int += 0.5 * (vs[i - 1] + vs[i]) * (ts[i] - ts[i - 1]);
+    }
+    let v_avg = v_int / dt;
+    let v_from_phi = reduced_flux_quantum().into_base() * dphi / dt;
+    let v_ref = rn * (i_bias * i_bias - ic * ic).sqrt();
+    assert!(
+        (v_avg - v_ref).abs() / v_ref < 0.03,
+        "transient <V>={v_avg} vs analytic R_N*sqrt(I^2-Ic^2)={v_ref}"
+    );
+    assert!(
+        (v_from_phi - v_ref).abs() / v_ref < 0.03,
+        "Josephson phi_0*<dphi/dt>={v_from_phi} vs analytic={v_ref}"
+    );
+}
+
+#[test]
+fn finite_inductance_dc_squid_stamp_matches_exact_dc_circulating_current_and_ac_impedance() {
+    let ic = 15e-6;
+    let cj = 20e-15;
+    let rn = 500.0;
+    let l_loop = 120e-12; // 120 pH -> screening beta_L = 2 L I_c / Phi_0 ~ 1.74
+    let phi_ext_frac = 0.25; // Phi_ext = Phi_0 / 4 -> phi_ext = pi / 2
+    let phi_ext_rad = TAU * phi_ext_frac;
+    let phi0_bar = reduced_flux_quantum().into_base();
+
+    let j = JosephsonJunction::new(JosephsonSpec {
+        critical_current: ElectricCurrent::from_base(ic),
+        capacitance: Capacitance::from_base(cj),
+        shunt_resistance: ElectricalImpedance::from_base(rn),
+    })
+    .unwrap();
+    let squid = DcSquid::new(SquidSpec {
+        junction_1: j,
+        junction_2: j,
+        loop_inductance: Inductance::from_base(l_loop),
+        external_flux: MagneticFlux::from_base(phi_ext_frac * flux_quantum().into_base()),
+    })
+    .unwrap();
+
+    // 1. Exact analytical DC equilibrium for symmetric SQUID at I_bias = 5 uA:
+    //    I_1 = I_c sin(phi_1), I_2 = I_c sin(phi_2), I_1 + I_2 = I_bias,
+    //    phi_2 - phi_1 = phi_ext + (L / (2 phi_0_bar)) * (I_1 - I_2).
+    let i_bias = 5e-6;
+    let mut ckt = NonlinearCircuit::new(parse(&format!("Iin 0 a {i_bias:.12e}\n")).unwrap());
+    let handles = squid.stamp(&mut ckt, "SQEX", ["a", "0"]).unwrap();
+    let dc = ckt.operating_point(NewtonOptions::default()).unwrap();
+
+    let phi1_sim = dc.voltage(&handles.phase_node).unwrap().into_base();
+    let i1_sim = dc.voltage("SQEX_i1").unwrap().into_base();
+    let i2_sim = dc.voltage("SQEX_i2").unwrap().into_base();
+    let j_circ_sim = 0.5 * (i2_sim - i1_sim);
+
+    // Solve exact 2D nonlinear DC system via Newton to 1e-14 precision for analytical reference:
+    let k_f = (0.5 * l_loop) / phi0_bar;
+    let mut p1 = 0.0_f64;
+    let mut p2 = 0.5 * phi_ext_rad;
+    for _ in 0..40 {
+        let f1 = ic * p1.sin() + ic * p2.sin() - i_bias;
+        let f2 = (p2 - p1) - phi_ext_rad - k_f * ic * (p1.sin() - p2.sin());
+        let j11 = ic * p1.cos();
+        let j12 = ic * p2.cos();
+        let j21 = -1.0 - k_f * ic * p1.cos();
+        let j22 = 1.0 + k_f * ic * p2.cos();
+        let det = j11 * j22 - j12 * j21;
+        let dp1 = -(j22 * f1 - j12 * f2) / det;
+        let dp2 = -(-j21 * f1 + j11 * f2) / det;
+        p1 += dp1;
+        p2 += dp2;
+        if dp1.abs().max(dp2.abs()) < 1e-15 {
+            break;
+        }
+    }
+    let i1_ref = ic * p1.sin();
+    let i2_ref = ic * p2.sin();
+    let j_circ_ref = 0.5 * (i2_ref - i1_ref);
+
+    assert!(
+        (phi1_sim - p1).abs() < 1e-9,
+        "phi1 mismatch: sim={phi1_sim} ref={p1}"
+    );
+    assert!(
+        (i1_sim - i1_ref).abs() < 1e-12 && (i2_sim - i2_ref).abs() < 1e-12,
+        "arm currents mismatch: sim=({i1_sim},{i2_sim}) ref=({i1_ref},{i2_ref})"
+    );
+    assert!(
+        (j_circ_sim - j_circ_ref).abs() / j_circ_ref.abs() < 1e-9,
+        "DC circulating current mismatch: sim={j_circ_sim} ref={j_circ_ref}"
+    );
+
+    // 2. Exact analytical small-signal AC impedance of the two-arm finite-inductance SQUID:
+    //    Each arm k in {1, 2} is L_loop/2 in series with (L_Jk || C_J || R_N),
+    //    where L_Jk = phi_0_bar / (I_c cos(phi_k)), and the two arms are in parallel!
+    let ss = ckt
+        .small_signal(NewtonOptions::default())
+        .unwrap()
+        .with_source(
+            "Iin",
+            AcExcitation::Current(ElectricCurrent::from_base(Complex64::new(1.0, 0.0))),
+        )
+        .unwrap();
+    let lj1 = phi0_bar / (ic * p1.cos());
+    let lj2 = phi0_bar / (ic * p2.cos());
+    for f_hz in [1.0e9, 4.0e9, 10.0e9] {
+        let w = TAU * f_hz;
+        let z_sim = ss
+            .solve(Frequency::from_base(f_hz))
+            .unwrap()
+            .voltage("a")
+            .unwrap()
+            .into_base();
+        let y_j1 = Complex64::new(1.0 / rn, w * cj - 1.0 / (w * lj1));
+        let y_j2 = Complex64::new(1.0 / rn, w * cj - 1.0 / (w * lj2));
+        let z_arm1 = Complex64::new(0.0, w * 0.5 * l_loop) + Complex64::new(1.0, 0.0) / y_j1;
+        let z_arm2 = Complex64::new(0.0, w * 0.5 * l_loop) + Complex64::new(1.0, 0.0) / y_j2;
+        let z_ref = Complex64::new(1.0, 0.0)
+            / (Complex64::new(1.0, 0.0) / z_arm1 + Complex64::new(1.0, 0.0) / z_arm2);
+        let rel = (z_sim - z_ref).norm() / z_ref.norm();
+        assert!(
+            rel < 1e-7,
+            "finite-L SQUID AC impedance mismatch at {f_hz} Hz: sim={z_sim:?} ref={z_ref:?} rel={rel}"
+        );
+    }
+}

@@ -9,7 +9,7 @@ use super::{
     device::Source,
     expr::{self, Params},
     flat,
-    model::{Arguments, Card, Kind, MosfetParts, Setting},
+    model::{Arguments, Card, Kind, MosfetModel, MosfetParts, Setting},
     title,
     value::{Unit, Value},
 };
@@ -20,7 +20,7 @@ use crate::analysis::mna::nonlinear::{
     PoleZeroResult, PoleZeroSpec, ShootingResult, ShootingSpec, SmallSignal, SmallSignalPoint,
     TransientAccuracy, TwoToneHbPoint, TwoToneHbSpec,
 };
-use crate::semiconductor::{Bipolar, DiodeModel, Mosfet, ThermodynamicTemperature};
+use crate::semiconductor::{Bipolar, DiodeModel, EkvMosfet, Mosfet, ThermodynamicTemperature};
 use crate::{
     Dimensionless, ElectricConductance, ElectricCurrent, ElectricPotential, TranSpec, Transient,
 };
@@ -55,6 +55,11 @@ enum DeviceSpec {
         nodes: [String; 4],
         model: usize,
     },
+    EkvMosfet {
+        name: String,
+        nodes: [String; 4],
+        model: usize,
+    },
     Behavioral {
         name: String,
         nodes: [String; 2],
@@ -79,6 +84,7 @@ pub struct NonlinearDeck {
     diodes: Vec<DiodeModel>,
     bipolars: Vec<Bipolar>,
     mosfets: Vec<Mosfet>,
+    ekv_mosfets: Vec<EkvMosfet>,
     devices: Vec<DeviceSpec>,
     /// A device and the parameter whose charge its model leaves out.
     uncharged: Option<(String, &'static str)>,
@@ -1168,6 +1174,7 @@ impl NonlinearDeck {
             diodes: Vec::new(),
             bipolars: Vec::new(),
             mosfets: Vec::new(),
+            ekv_mosfets: Vec::new(),
             devices: std::mem::take(&mut parts.behavioral),
             uncharged: None,
             parameters: HashMap::new(),
@@ -1256,7 +1263,6 @@ impl NonlinearDeck {
                     },
                     uncharged,
                 ) = card.mosfet(polarity, &arguments, setting)?;
-                self.mosfets.push(model);
                 for (at, end, ohms) in [(0, "drain", ohms[0]), (2, "source", ohms[1])] {
                     if ohms > 0. {
                         let inner = format!("{name}#{end}");
@@ -1265,11 +1271,25 @@ impl NonlinearDeck {
                         nodes[at] = inner;
                     }
                 }
-                self.devices.push(DeviceSpec::Mosfet {
-                    name: name.clone(),
-                    nodes: nodes.try_into().map_err(missing)?,
-                    model: self.mosfets.len() - 1,
-                });
+                let nodes = nodes.try_into().map_err(missing)?;
+                match model {
+                    MosfetModel::Level1(m) => {
+                        self.mosfets.push(m);
+                        self.devices.push(DeviceSpec::Mosfet {
+                            name: name.clone(),
+                            nodes,
+                            model: self.mosfets.len() - 1,
+                        });
+                    }
+                    MosfetModel::Ekv(m) => {
+                        self.ekv_mosfets.push(m);
+                        self.devices.push(DeviceSpec::EkvMosfet {
+                            name: name.clone(),
+                            nodes,
+                            model: self.ekv_mosfets.len() - 1,
+                        });
+                    }
+                }
                 uncharged
             }
         };
@@ -1370,6 +1390,13 @@ impl NonlinearDeck {
                         name,
                         [&nodes[0], &nodes[1], &nodes[2], &nodes[3]],
                         &self.mosfets[*model],
+                    )?;
+                }
+                DeviceSpec::EkvMosfet { name, nodes, model } => {
+                    net.ekv_mosfet(
+                        name,
+                        [&nodes[0], &nodes[1], &nodes[2], &nodes[3]],
+                        &self.ekv_mosfets[*model],
                     )?;
                 }
                 DeviceSpec::Behavioral {

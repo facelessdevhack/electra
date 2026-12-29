@@ -222,3 +222,158 @@ fn multilayer_3d_explicit_anchor_beats_edge_dirichlet() {
         "CG dt1={dt1_cg} exact={dt1_exact}"
     );
 }
+
+#[test]
+fn pareto_board_cooptimization_returns_nondominated_front_and_supports_static_audit() {
+    use electra_board::{
+        audit::AuditPolicy,
+        board::{Board, LayerId, NetClassKind},
+        geom::Point,
+        place::{
+            AnnealParams, Axis, Component, FootprintDef, PadDef, PlaceConfig, PlaceWeights,
+            Placement, Role, Rot,
+        },
+        rules::DesignRules,
+    };
+    use electra_board_field::pipeline::{CoOpt, cooptimize_pareto, cooptimize_pareto_with_audit};
+
+    let spec = GridSpec::cover(Nm::from_mm(30.0), Nm::from_mm(20.0), Nm::from_mm(1.0), 2).unwrap();
+    let mut tmpl = Board::new(spec);
+    let n0 = tmpl.add_net("N0", NetClassKind::Signal);
+    let n1 = tmpl.add_net("N1", NetClassKind::Signal);
+
+    let fp = FootprintDef::new(
+        "IC",
+        (Nm::from_mm(3.0), Nm::from_mm(3.0)),
+        Role::ActiveIc,
+        vec![
+            PadDef {
+                offset: Point::new(-Nm::from_mm(1.0), Nm(0)),
+                size: (Nm::from_mm(0.8), Nm::from_mm(0.8)),
+                layers: vec![LayerId(0)],
+                power_pin: false,
+            },
+            PadDef {
+                offset: Point::new(Nm::from_mm(1.0), Nm(0)),
+                size: (Nm::from_mm(0.8), Nm::from_mm(0.8)),
+                layers: vec![LayerId(0)],
+                power_pin: false,
+            },
+        ],
+    );
+    let lib = vec![fp];
+    let mk = |a, b, x, y, refdes: &str| Component {
+        fp: 0,
+        nets: vec![Some(a), Some(b)],
+        refdes: refdes.into(),
+        placement: Placement {
+            pos: Point::new(Nm::from_mm(x), Nm::from_mm(y)),
+            rot: Rot::R0,
+        },
+        ..Default::default()
+    };
+    let comps = vec![
+        mk(n0, n1, 6.0, 6.0, "U1"),
+        mk(n1, n0, 18.0, 6.0, "U2"),
+        mk(n0, n1, 12.0, 14.0, "U3"),
+    ];
+
+    let cfg = CoOpt {
+        rounds: 1,
+        patience: 1,
+        place: PlaceConfig {
+            board: (Nm::from_mm(30.0), Nm::from_mm(20.0)),
+            margin: Nm::from_mm(1.0),
+            thermal_spacing: Nm::from_mm(5.0),
+            courtyard_clearance: Nm::from_mm(0.5),
+            weights: PlaceWeights::default(),
+            isolation_axis: Axis::X,
+        },
+        anneal: AnnealParams {
+            steps: 500,
+            ..Default::default()
+        },
+        emi_weight: 0.0,
+        ..Default::default()
+    };
+
+    let sizes = [
+        (Nm::from_mm(26.0), Nm::from_mm(20.0)),
+        (Nm::from_mm(36.0), Nm::from_mm(26.0)),
+    ];
+    let layers = [2usize];
+    let thermal_weights = [0.0_f64, 2.0_f64];
+
+    let front = cooptimize_pareto(
+        &tmpl,
+        &comps,
+        &lib,
+        &DesignRules::holohv(),
+        &cfg,
+        &sizes,
+        &layers,
+        &thermal_weights,
+    );
+    assert!(!front.is_empty(), "Pareto front must be non-empty");
+    for c in &front {
+        assert!(c.area.into_base() > 0.0);
+        assert!(c.peak_temp_rise.into_base() > 0.0);
+        assert!(c.wirelength.into_base() >= 0.0);
+        assert!(c.risk_score.is_finite());
+    }
+    // Verify strict non-dominance across every pair on the Pareto front!
+    for (i, a) in front.iter().enumerate() {
+        let oa = [
+            a.area.into_base(),
+            a.peak_temp_rise.into_base(),
+            a.risk_score,
+            a.wirelength.into_base(),
+        ];
+        for (j, b) in front.iter().enumerate() {
+            if i == j {
+                continue;
+            }
+            let ob = [
+                b.area.into_base(),
+                b.peak_temp_rise.into_base(),
+                b.risk_score,
+                b.wirelength.into_base(),
+            ];
+            let a_dom_b = oa.iter().zip(ob).all(|(&x, y)| x <= y + 1e-12)
+                && oa.iter().zip(ob).any(|(&x, y)| x + 1e-12 < y);
+            assert!(
+                !a_dom_b,
+                "candidate {i} dominated candidate {j} on returned Pareto front: {oa:?} vs {ob:?}"
+            );
+        }
+    }
+
+    // Verify static-dispatch `cooptimize_pareto_with_audit` invokes custom domain overlay!
+    struct AddRisk(f64);
+    impl electra_board_field::pipeline::DomainAudit for AddRisk {
+        fn overlay(
+            &self,
+            _board: &Board<GridSpec>,
+            _comps: &[Component],
+            _lib: &[FootprintDef],
+            _rules: &DesignRules,
+            report: &mut electra_board::audit::FaultReport,
+        ) {
+            report.risk_score += self.0;
+        }
+    }
+    let front_audited = cooptimize_pareto_with_audit(
+        &tmpl,
+        &comps,
+        &lib,
+        &DesignRules::holohv(),
+        &cfg,
+        &AuditPolicy::default(),
+        &AddRisk(1.5),
+        &sizes[..1],
+        &layers,
+        &[0.0],
+    );
+    assert_eq!(front_audited.len(), 1);
+    assert!(front_audited[0].risk_score >= 1.5);
+}

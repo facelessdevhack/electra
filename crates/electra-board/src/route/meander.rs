@@ -561,9 +561,66 @@ fn build_trombone_polyline(
     world
 }
 
+/// Maximum extra length (in nanometres) that a single straight segment of length `span_nm` can
+/// absorb using [`synthesize_meander_sided`] under `(bend_radius, max_amplitude, lead_margin, bend_style)`.
+pub(super) fn max_meander_extra_nm(
+    span_nm: f64,
+    bend_radius: Nm,
+    max_amplitude: Nm,
+    lead_margin: Nm,
+    bend_style: BendStyle,
+) -> f64 {
+    let r = bend_radius.0 as f64;
+    let max_amp = max_amplitude.0 as f64;
+    let lead = lead_margin.0 as f64;
+    let usable_span = span_nm - 2.0 * lead;
+    if !(usable_span > 1.0 && bend_radius.0 > 0 && max_amplitude.0 > bend_radius.0) {
+        return 0.0;
+    }
+    let (dx90, dy90, len90, dy180, len180) = turn_metrics(bend_radius, bend_style);
+    let apex_y = match bend_style {
+        BendStyle::Circular => r,
+        BendStyle::Euler => {
+            let b = EulerBend::new(
+                Point::default(),
+                Angle::from_base(FRAC_PI_2),
+                Angle::from_base(-PI),
+                bend_radius,
+            )
+            .unwrap();
+            (b.point_at(0.5).y.0 as f64).abs()
+        }
+    };
+    let w_lobe = 2.0 * dx90 + dy180;
+    let base_extra_per_lobe = (2.0 * len90 + len180) - w_lobe;
+    let max_lobes = (usable_span / w_lobe).floor() as usize;
+    let leg_max = max_amp - dy90 - apex_y;
+    if max_lobes > 0 && leg_max >= 0.0 {
+        return (max_lobes as f64) * (base_extra_per_lobe + 2.0 * leg_max);
+    }
+    // Otherwise check the maximum shallow 3-turn bump that fits inside usable_span and max_amp.
+    let mut lo = 0.0_f64;
+    let mut hi = FRAC_PI_2;
+    for _ in 0..40 {
+        let mid = 0.5 * (lo + hi);
+        let (w_b, y_b, _) = shallow_bump_metrics(bend_radius, bend_style, mid);
+        if w_b <= usable_span && y_b <= max_amp {
+            lo = mid;
+        } else {
+            hi = mid;
+        }
+    }
+    if lo <= 1e-4 {
+        0.0
+    } else {
+        shallow_bump_metrics(bend_radius, bend_style, lo).2
+    }
+}
+
 /// Synthesize a folded superconducting CPW resonator meander (quarter-wave or half-wave)
 /// starting with a straight coupling run of length `coupling_length` adjacent to the feedline
-/// and folding back-and-forth inside `box_width` until `target_length` is matched.
+/// and folding back-and-forth strictly inside `[origin.x, origin.x + box_width]` until
+/// `target_length` is matched.
 pub fn synthesize_cpw_resonator(
     origin: Point,
     target_length: Length,
@@ -587,9 +644,59 @@ pub fn synthesize_cpw_resonator(
         return Err(MeanderError::InvalidGeometry);
     }
 
-    let (_, _, _, dy180, len180) = turn_metrics(bend_radius, bend_style);
-    // Start at `origin` heading +x for `coup_nm`, then fold horizontally back and forth in `-y`
-    // steps of `dy180`, each horizontal run of length `run_len = bw - dy180`.
+    let (_, _, _, _, len180) = turn_metrics(bend_radius, bend_style);
+    let turn_ext_x = match bend_style {
+        BendStyle::Circular => bend_radius.0 as f64,
+        BendStyle::Euler => {
+            let b = EulerBend::new(
+                Point::default(),
+                Angle::from_base(0.0),
+                Angle::from_base(-PI),
+                bend_radius,
+            )
+            .unwrap();
+            (b.point_at(0.5).x.0 as f64).abs()
+        }
+    };
+    let x_min = origin.x.0 as f64;
+    let x_max = x_min + bw;
+    let x_left_turn = x_min + turn_ext_x;
+    let x_right_turn = x_max - turn_ext_x;
+    let run_max = x_right_turn - x_left_turn;
+    if run_max <= 1.0 || coup_nm + turn_ext_x > bw + 0.5 || coup_nm < turn_ext_x - 0.5 {
+        return Err(MeanderError::InvalidGeometry);
+    }
+
+    let append_180 = |pts: &mut Vec<Point>, start_pt: Point, heading_rad: f64| -> Point {
+        // If heading +x (0), turn right (-pi) moves to -y; if heading -x (pi), turn left (+pi) moves to -y.
+        let turn = if heading_rad.cos() > 0.0 { -PI } else { PI };
+        let sampled = match bend_style {
+            BendStyle::Circular => CircularArc::tangent_turn(
+                start_pt,
+                Angle::from_base(heading_rad),
+                Angle::from_base(turn),
+                bend_radius,
+            )
+            .unwrap()
+            .tessellate(chord_error),
+            BendStyle::Euler => EulerBend::new(
+                start_pt,
+                Angle::from_base(heading_rad),
+                Angle::from_base(turn),
+                bend_radius,
+            )
+            .unwrap()
+            .tessellate(chord_error),
+        };
+        let mut last = start_pt;
+        for p in sampled.into_iter().skip(1) {
+            pts.push(p);
+            last = p;
+        }
+        last
+    };
+
+    // Start at `origin` heading +x for `coup_nm`.
     let mut pts: Vec<Point> = vec![origin];
     let mut cur = Point::new(Nm(origin.x.0 + coup_nm.round() as i64), origin.y);
     pts.push(cur);
@@ -597,50 +704,95 @@ pub fn synthesize_cpw_resonator(
     let mut heading = 0.0_f64; // +x
     let mut rem = target_nm - polyline_length_nm(&pts);
     let mut folds = 0usize;
-    let run_max = (bw - dy180).max(1.0);
 
-    while rem > len180 + 10.0 && folds < 256 {
-        // 180-deg turn downward (-y):
-        // If heading +x (0), turn right (-pi) moves to -y; if heading -x (pi), turn left (+pi) moves to -y!
-        let turn = if heading.cos() > 0.0 { -PI } else { PI };
-        let sampled = match bend_style {
-            BendStyle::Circular => CircularArc::tangent_turn(
-                cur,
-                Angle::from_base(heading),
-                Angle::from_base(turn),
-                bend_radius,
-            )
-            .unwrap()
-            .tessellate(chord_error),
-            BendStyle::Euler => EulerBend::new(
-                cur,
-                Angle::from_base(heading),
-                Angle::from_base(turn),
-                bend_radius,
-            )
-            .unwrap()
-            .tessellate(chord_error),
-        };
-        for p in sampled.into_iter().skip(1) {
-            pts.push(p);
-            cur = p;
+    // First fold immediately after the coupling run unless remaining length fits straight inside the box
+    // and is shorter than a single 180-deg turn.
+    if rem > 1.0 {
+        let avail_init = (x_max - cur.x.0 as f64).max(0.0);
+        if rem < len180 && rem <= avail_init {
+            cur = Point::new(Nm(cur.x.0 + rem.round() as i64), cur.y);
+            pts.push(cur);
+            rem = 0.0;
+        } else {
+            if rem < len180 {
+                return Err(MeanderError::CannotFitLength);
+            }
+            cur = append_180(&mut pts, cur, heading);
+            heading = PI;
+            folds += 1;
+            rem = target_nm - polyline_length_nm(&pts);
         }
+    }
+
+    while rem > 1.0 && folds < 256 {
+        let dir = if heading.cos() > 0.0 { 1.0 } else { -1.0 };
+        let avail_edge = if dir > 0.0 {
+            (x_max - cur.x.0 as f64).max(0.0)
+        } else {
+            (cur.x.0 as f64 - x_min).max(0.0)
+        };
+        let avail_turn = if dir > 0.0 {
+            (x_right_turn - cur.x.0 as f64).max(0.0)
+        } else {
+            (cur.x.0 as f64 - x_left_turn).max(0.0)
+        };
+
+        if rem <= avail_edge + 0.5 {
+            // Remaining length fits strictly inside `[x_min, x_max]` along the current run!
+            let step = rem.min(avail_edge);
+            let next_x = (cur.x.0 as f64 + dir * step).clamp(x_min, x_max);
+            cur = Point::new(Nm(next_x.round() as i64), cur.y);
+            pts.push(cur);
+            break;
+        }
+
+        if rem < len180 {
+            // Cannot fit another 180-deg fold without overshooting target length, yet straight run
+            // would exit the box: terminate with a 90-deg turn downward into -y + vertical tail.
+            let turn90 = if dir > 0.0 { -FRAC_PI_2 } else { FRAC_PI_2 };
+            let sampled = match bend_style {
+                BendStyle::Circular => CircularArc::tangent_turn(
+                    cur,
+                    Angle::from_base(heading),
+                    Angle::from_base(turn90),
+                    bend_radius,
+                )
+                .unwrap()
+                .tessellate(chord_error),
+                BendStyle::Euler => EulerBend::new(
+                    cur,
+                    Angle::from_base(heading),
+                    Angle::from_base(turn90),
+                    bend_radius,
+                )
+                .unwrap()
+                .tessellate(chord_error),
+            };
+            for p in sampled.into_iter().skip(1) {
+                pts.push(p);
+                cur = p;
+            }
+            let rem_tail = target_nm - polyline_length_nm(&pts);
+            if rem_tail > 1.0 {
+                cur = Point::new(cur.x, Nm(cur.y.0 - rem_tail.round() as i64));
+                pts.push(cur);
+            }
+            break;
+        }
+
+        // Advance horizontally before the next 180-deg fold, reserving enough budget for `len180`
+        // and stopping at or before `x_left_turn`/`x_right_turn` so the fold apex stays inside the box!
+        let step = (rem - len180).clamp(0.0, avail_turn);
+        if step > 0.5 {
+            let next_x = (cur.x.0 as f64 + dir * step).clamp(x_left_turn, x_right_turn);
+            cur = Point::new(Nm(next_x.round() as i64), cur.y);
+            pts.push(cur);
+        }
+
+        cur = append_180(&mut pts, cur, heading);
         heading = if heading.cos() > 0.0 { PI } else { 0.0 };
         folds += 1;
         rem = target_nm - polyline_length_nm(&pts);
-        if rem <= 1.0 {
-            break;
-        }
-        let step_len = rem.min(run_max);
-        let dir = if heading.cos() > 0.0 { 1.0 } else { -1.0 };
-        cur = Point::new(Nm(cur.x.0 + (dir * step_len).round() as i64), cur.y);
-        pts.push(cur);
-        rem = target_nm - polyline_length_nm(&pts);
-    }
-    if rem > 1.0 {
-        let dir = if heading.cos() > 0.0 { 1.0 } else { -1.0 };
-        cur = Point::new(Nm(cur.x.0 + (dir * rem).round() as i64), cur.y);
-        pts.push(cur);
     }
 
     let achieved = polyline_length_nm(&pts);

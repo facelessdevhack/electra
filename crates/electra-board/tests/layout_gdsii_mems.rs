@@ -100,6 +100,12 @@ fn active_meander_cpw_resonator_and_coupled_diff_pair_match_target_lengths() {
     .unwrap();
     assert!(cpw.lobes >= 4);
     assert!(cpw.length_error.into_base().abs() < 1e-6);
+    for p in &cpw.points {
+        assert!(
+            p.x.0 >= -5 && p.x.0 <= 1_000_005,
+            "CPW point {p:?} escaped [0, 1_000_000] box!"
+        );
+    }
 
     // 3. Coupled differential pair around a 90-degree bend: inner rail is initially shorter by
     //    2 * (w + s) ~ 400 um; router automatically phase-matches skew down to <= 2 um!
@@ -431,4 +437,401 @@ fn mask_drc_handles_circular_membranes_non_bbox_enclosure_and_nested_space() {
     unclosed.extend_from_slice(&[0x00, 0x04, 0x05, 0x02]); // BGNSTR (empty body)
     unclosed.extend_from_slice(&[0x00, 0x04, 0x04, 0x00]); // ENDLIB without ENDSTR
     assert!(GdsLibrary::from_bytes(&unclosed).is_err());
+}
+
+#[test]
+fn cpw_resonator_stays_strictly_inside_box_across_coupling_and_tail_regimes() {
+    let origin = Point::new(Nm(100_000), Nm(200_000));
+    let box_w = Nm(1_000_000);
+    // Test Circular & Euler, short coupling_length < run_max, and target lengths hitting every
+    // tail phase (including avail_edge < rem < avail_turn + len180).
+    for style in [BendStyle::Circular, BendStyle::Euler] {
+        for &target_mm in &[3.5, 4.9, 5.0, 5.15, 5.2, 5.3, 6.0] {
+            let cpw = synthesize_cpw_resonator(
+                origin,
+                Length::from_base(target_mm * 1e-3),
+                Length::from_base(300e-6), // strictly smaller than run_max!
+                box_w,
+                Nm(50_000),
+                style,
+                Nm(100),
+            )
+            .unwrap();
+            assert!(
+                cpw.length_error.into_base().abs() < 2e-6,
+                "CPW length error {} m for style={style:?} target={target_mm} mm",
+                cpw.length_error.into_base()
+            );
+            for p in &cpw.points {
+                assert!(
+                    p.x.0 >= origin.x.0 - 5 && p.x.0 <= origin.x.0 + box_w.0 + 5,
+                    "CPW vertex {p:?} outside [{}, {}] for style={style:?} target={target_mm} mm",
+                    origin.x.0,
+                    origin.x.0 + box_w.0
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn diff_pair_distributes_skew_across_multiple_segments_when_single_segment_insufficient() {
+    use electra_board::geom::dist_seg_seg;
+    // True 4-turn clockwise spiral with generous loop clearance: all 4 turns are 90-deg right turns,
+    // accumulating ~1.6 mm of skew on the inner (NEG) rail across 5 segments of 1.6..2.8 mm each.
+    // With bump_radius = 80 um and max_bump_amplitude = 175 um (leg_max = 15 um), even the longest
+    // segment holds at most ~1.4 mm extra length (< 1.6 mm), so NO single segment suffices alone!
+    let centerline = vec![
+        Point::new(Nm(0), Nm(0)),
+        Point::new(Nm(1_800_000), Nm(0)),
+        Point::new(Nm(1_800_000), Nm(-1_800_000)),
+        Point::new(Nm(-1_000_000), Nm(-1_800_000)),
+        Point::new(Nm(-1_000_000), Nm(1_000_000)),
+        Point::new(Nm(1_000_000), Nm(1_000_000)),
+    ];
+    let pair = route_diff_pair(&DiffPairRouteSpec {
+        centerline,
+        trace_width: Nm(100_000),
+        pair_gap: Nm(100_000),
+        max_skew: Nm(3_000),
+        bump_radius: Nm(80_000),
+        max_bump_amplitude: Nm(175_000),
+        bend_style: BendStyle::Circular,
+        chord_error: Nm(100),
+    })
+    .expect("multi-segment skew distribution must succeed");
+    assert!(
+        pair.initial_skew.into_base() > 1.4e-3,
+        "initial skew={}",
+        pair.initial_skew.into_base()
+    );
+    assert!(pair.phase_matched);
+    assert!(
+        pair.final_skew.into_base() <= 3.1e-6,
+        "final skew {} m exceeds budget",
+        pair.final_skew.into_base()
+    );
+    // Ensure rails do not cross each other.
+    let mut min_dist = f64::INFINITY;
+    for wp in pair.positive.windows(2) {
+        for wn in pair.negative.windows(2) {
+            min_dist = min_dist.min(dist_seg_seg(wp[0], wp[1], wn[0], wn[1]).into_base());
+        }
+    }
+    assert!(
+        min_dist >= 180e-6,
+        "multi-segment diff pair crossed or violated pitch: min_dist={min_dist} m"
+    );
+}
+
+#[test]
+fn mask_drc_catches_concave_outer_enclosure_and_high_aspect_ratio_mems_etch_undercut() {
+    // 1. Concave U-shaped outer polygon on layer 10 with a re-entrant notch dipping down to y = 6 um:
+    //    Outer occupies [0, 40] x [0, 20] minus notch [15, 25] x [6, 20].
+    //    Inner rect on layer 11 is [2, 38] x [2, 10]: all 4 corners (2,2), (38,2), (38,10), (2,10)
+    //    lie strictly INSIDE the U-shape by >= 2 um, YET its top edge crosses RIGHT THROUGH the notch!
+    let mut concave_cell = GdsCell::new("CONCAVE_ENCL");
+    concave_cell.elements.push(GdsElement::Boundary {
+        layer: 10,
+        datatype: 0,
+        points: vec![
+            (0, 0),
+            (40_000, 0),
+            (40_000, 20_000),
+            (25_000, 20_000),
+            (25_000, 6_000),
+            (15_000, 6_000),
+            (15_000, 20_000),
+            (0, 20_000),
+            (0, 0),
+        ],
+    });
+    concave_cell.add_rect(11, 0, 2_000, 2_000, 38_000, 10_000);
+    let encl_rules = MaskDesignRules {
+        enclosures: vec![EnclosureRule {
+            outer_layer: 10,
+            inner_layer: 11,
+            min_enclosure: Nm(1_500),
+        }],
+        ..Default::default()
+    };
+    let v_encl = check_mask_drc(&concave_cell, &encl_rules);
+    assert!(
+        v_encl
+            .iter()
+            .any(|x| x.kind == MaskViolationKind::MinEnclosure),
+        "concave outer notch crossing inner edge was missed: {v_encl:?}"
+    );
+
+    // 2. High-aspect-ratio (30:1) MEMS beam: 300 um long x 10 um wide on layer 10,
+    //    max_undercut = 6 um. Etch holes every 10 um along the beam EXCEPT a missing gap
+    //    between x = 140 um and x = 160 um (center at x = 150 um is 9.5 um > 6 um from holes!).
+    //    A fixed 17x17 grid has x-spacing 300/16 = 18.75 um and could step right over the gap;
+    //    adaptive sampling (nx = 128, spacing 2.34 um) MUST catch it!
+    let mut beam_cell = GdsCell::new("BEAM_30_1");
+    beam_cell.add_rect(10, 0, 0, 0, 300_000, 10_000);
+    for k in 0..=30 {
+        let hx = k * 10_000;
+        if hx == 150_000 {
+            continue; // missing etch hole in the middle of the 30:1 beam!
+        }
+        beam_cell.add_rect(12, 0, hx - 500, 4_500, hx + 500, 5_500);
+    }
+    let etch_rules = MaskDesignRules {
+        etch_release: Some(EtchReleaseRule {
+            membrane_layer: 10,
+            etch_hole_layer: 12,
+            max_undercut: Nm(6_000),
+        }),
+        ..Default::default()
+    };
+    let v_beam = check_mask_drc(&beam_cell, &etch_rules);
+    assert!(
+        v_beam
+            .iter()
+            .any(|x| x.kind == MaskViolationKind::EtchUndercutExceeded),
+        "30:1 high-aspect-ratio MEMS beam under-etched zone was missed: {v_beam:?}"
+    );
+}
+
+#[test]
+fn independent_strict_calma_gdsii_v6_binary_grammar_verifier_and_validation() {
+    // 1. Exact official IBM System/360 Excess-64 bit patterns!
+    assert_eq!(
+        u64::from_be_bytes(encode_ibm_real8(1.0)),
+        0x4110_0000_0000_0000
+    );
+    assert_eq!(
+        u64::from_be_bytes(encode_ibm_real8(-1.0)),
+        0xC110_0000_0000_0000
+    );
+    assert_eq!(
+        u64::from_be_bytes(encode_ibm_real8(0.5)),
+        0x4080_0000_0000_0000
+    );
+    assert_eq!(u64::from_be_bytes(encode_ibm_real8(0.0)), 0);
+
+    // 2. Build a full-featured library with odd-length ASCII names, BOUNDARY, PATH, SREF
+    //    (with STRANS+MAG+ANGLE), and AREF (with COLROW).
+    let mut lib = GdsLibrary::new_nm("ODD_LIB"); // 7 bytes -> must null-pad to 8!
+    let mut unit = GdsCell::new("CELL1"); // 5 bytes -> must null-pad to 6!
+    unit.add_rect(1, 0, -500, -250, 500, 250);
+    unit.add_nm_path(
+        2,
+        1,
+        Nm(1_000),
+        GdsPathType::Round,
+        &[Point::new(Nm(0), Nm(0)), Point::new(Nm(10_000), Nm(5_000))],
+    )
+    .unwrap();
+    let mut top = GdsCell::new("TOP");
+    top.elements.push(GdsElement::CellRef {
+        cell_name: "CELL1".into(),
+        origin: (1_000, 2_000),
+        transform: GdsTransform {
+            reflect_x: true,
+            magnification: 2.0,
+            angle_deg: 45.0,
+        },
+    });
+    top.elements.push(GdsElement::ArrayRef {
+        cell_name: "CELL1".into(),
+        columns: 3,
+        rows: 2,
+        reference_points: [(0, 0), (30_000, 0), (0, 20_000)],
+        transform: GdsTransform {
+            reflect_x: false,
+            magnification: 1.0,
+            angle_deg: 90.0,
+        },
+    });
+    lib.cells.push(unit);
+    lib.cells.push(top);
+
+    let bytes = lib.to_bytes().unwrap();
+
+    // Independent strict Calma GDSII v6.0 BNF grammar verifier (does NOT call GdsLibrary::from_bytes):
+    let mut pos = 0usize;
+    fn next_rec<'a>(buf: &'a [u8], cur: &mut usize) -> (u16, &'a [u8]) {
+        assert!(*cur + 4 <= buf.len(), "truncated record header at {}", *cur);
+        let len = u16::from_be_bytes([buf[*cur], buf[*cur + 1]]) as usize;
+        assert!(
+            len >= 4 && len.is_multiple_of(2),
+            "record length {len} must be >= 4 and even"
+        );
+        assert!(
+            *cur + len <= buf.len(),
+            "record overflows buffer at {}",
+            *cur
+        );
+        let code = u16::from_be_bytes([buf[*cur + 2], buf[*cur + 3]]);
+        let payload = &buf[*cur + 4..*cur + len];
+        *cur += len;
+        (code, payload)
+    }
+    let expect = |buf: &[u8], cur: &mut usize, want: u16| -> Vec<u8> {
+        let (code, payload) = next_rec(buf, cur);
+        assert_eq!(
+            code, want,
+            "Calma v6.0 BNF mismatch: expected 0x{want:04X}, got 0x{code:04X}"
+        );
+        payload.to_vec()
+    };
+
+    // Library header BNF: HEADER -> BGNLIB -> LIBNAME -> UNITS
+    let hdr = expect(&bytes, &mut pos, 0x0002);
+    assert_eq!(hdr, 600_i16.to_be_bytes());
+    let bgnlib = expect(&bytes, &mut pos, 0x0102);
+    assert_eq!(bgnlib.len(), 24);
+    let libname = expect(&bytes, &mut pos, 0x0206);
+    assert_eq!(libname, b"ODD_LIB\0"); // exact even-byte null padding!
+    let units = expect(&bytes, &mut pos, 0x0305);
+    assert_eq!(units.len(), 16);
+
+    // Structures: { BGNSTR -> STRNAME -> { element }* -> ENDSTR }* -> ENDLIB
+    let mut struct_count = 0usize;
+    let mut elem_count = 0usize;
+    loop {
+        let (code, payload) = next_rec(&bytes, &mut pos);
+        if code == 0x0400 {
+            // ENDLIB
+            assert!(payload.is_empty());
+            break;
+        }
+        assert_eq!(code, 0x0502, "expected BGNSTR (0x0502), got 0x{code:04X}");
+        assert_eq!(payload.len(), 24);
+        let strname = expect(&bytes, &mut pos, 0x0606);
+        assert!(!strname.is_empty() && strname.len() % 2 == 0);
+        struct_count += 1;
+
+        loop {
+            let (ecode, epay) = next_rec(&bytes, &mut pos);
+            if ecode == 0x0700 {
+                // ENDSTR
+                assert!(epay.is_empty());
+                break;
+            }
+            assert!(
+                epay.is_empty(),
+                "element opener 0x{ecode:04X} must have empty payload"
+            );
+            elem_count += 1;
+            match ecode {
+                0x0800 => {
+                    // BOUNDARY: LAYER -> DATATYPE -> XY (>= 4 closed pts) -> ENDEL
+                    assert_eq!(expect(&bytes, &mut pos, 0x0D02).len(), 2);
+                    assert_eq!(expect(&bytes, &mut pos, 0x0E02).len(), 2);
+                    let xy = expect(&bytes, &mut pos, 0x1003);
+                    assert!(xy.len() >= 32 && xy.len() % 8 == 0);
+                    assert_eq!(
+                        &xy[0..8],
+                        &xy[xy.len() - 8..],
+                        "BOUNDARY ring must be closed"
+                    );
+                    assert!(expect(&bytes, &mut pos, 0x1100).is_empty());
+                }
+                0x0900 => {
+                    // PATH: LAYER -> DATATYPE -> [PATHTYPE] -> [WIDTH] -> XY (>= 2 pts) -> ENDEL
+                    assert_eq!(expect(&bytes, &mut pos, 0x0D02).len(), 2);
+                    assert_eq!(expect(&bytes, &mut pos, 0x0E02).len(), 2);
+                    let (mut c, mut p) = next_rec(&bytes, &mut pos);
+                    if c == 0x2102 {
+                        assert_eq!(p.len(), 2);
+                        (c, p) = next_rec(&bytes, &mut pos);
+                    }
+                    if c == 0x0F03 {
+                        assert_eq!(p.len(), 4);
+                        (c, p) = next_rec(&bytes, &mut pos);
+                    }
+                    assert_eq!(c, 0x1003, "PATH expected XY");
+                    assert!(p.len() >= 16 && p.len() % 8 == 0);
+                    assert!(expect(&bytes, &mut pos, 0x1100).is_empty());
+                }
+                0x0A00 => {
+                    // SREF: SNAME -> [STRANS [MAG] [ANGLE]] -> XY (1 pt) -> ENDEL
+                    let sname = expect(&bytes, &mut pos, 0x1206);
+                    assert_eq!(sname, b"CELL1\0");
+                    let (mut c, mut p) = next_rec(&bytes, &mut pos);
+                    if c == 0x1A01 {
+                        assert_eq!(p.len(), 2);
+                        (c, p) = next_rec(&bytes, &mut pos);
+                        if c == 0x1B05 {
+                            assert_eq!(p.len(), 8);
+                            (c, p) = next_rec(&bytes, &mut pos);
+                        }
+                        if c == 0x1C05 {
+                            assert_eq!(p.len(), 8);
+                            (c, p) = next_rec(&bytes, &mut pos);
+                        }
+                    }
+                    assert_eq!(c, 0x1003, "SREF expected XY");
+                    assert_eq!(p.len(), 8, "SREF XY must be 1 point");
+                    assert!(expect(&bytes, &mut pos, 0x1100).is_empty());
+                }
+                0x0B00 => {
+                    // AREF: SNAME -> [STRANS [MAG] [ANGLE]] -> COLROW -> XY (3 pts) -> ENDEL
+                    let sname = expect(&bytes, &mut pos, 0x1206);
+                    assert_eq!(sname, b"CELL1\0");
+                    let (mut c, mut p) = next_rec(&bytes, &mut pos);
+                    if c == 0x1A01 {
+                        assert_eq!(p.len(), 2);
+                        (c, p) = next_rec(&bytes, &mut pos);
+                        if c == 0x1B05 {
+                            assert_eq!(p.len(), 8);
+                            (c, p) = next_rec(&bytes, &mut pos);
+                        }
+                        if c == 0x1C05 {
+                            assert_eq!(p.len(), 8);
+                            (c, p) = next_rec(&bytes, &mut pos);
+                        }
+                    }
+                    assert_eq!(c, 0x1302, "AREF expected COLROW");
+                    assert_eq!(p.len(), 4);
+                    let xy = expect(&bytes, &mut pos, 0x1003);
+                    assert_eq!(xy.len(), 24, "AREF XY must be 3 points");
+                    assert!(expect(&bytes, &mut pos, 0x1100).is_empty());
+                }
+                other => panic!("unexpected element opener 0x{other:04X}"),
+            }
+        }
+    }
+    assert_eq!(pos, bytes.len(), "trailing bytes after ENDLIB");
+    assert_eq!(struct_count, 2);
+    assert_eq!(elem_count, 4);
+
+    // 3. Negative validation checks: invalid GdsTransform, missing ENDEL, short BOUNDARY/PATH, invalid AREF.
+    let mut bad_tr = GdsLibrary::new_nm("BAD_TR");
+    let mut c_tr = GdsCell::new("T");
+    c_tr.elements.push(GdsElement::CellRef {
+        cell_name: "X".into(),
+        origin: (0, 0),
+        transform: GdsTransform {
+            reflect_x: false,
+            magnification: 0.0,
+            angle_deg: 0.0,
+        },
+    });
+    bad_tr.cells.push(c_tr);
+    assert!(bad_tr.to_bytes().is_err());
+
+    // Stream with BOUNDARY missing ENDEL (directly followed by ENDSTR) -> must fail!
+    let mut missing_endel = Vec::new();
+    missing_endel.extend_from_slice(&[0x00, 0x06, 0x00, 0x02, 0x02, 0x58]); // HEADER 600
+    missing_endel.extend_from_slice(&[0x00, 0x04, 0x05, 0x02]); // BGNSTR
+    missing_endel.extend_from_slice(&[0x00, 0x04, 0x08, 0x00]); // BOUNDARY
+    missing_endel.extend_from_slice(&[0x00, 0x04, 0x07, 0x00]); // ENDSTR (no ENDEL!)
+    missing_endel.extend_from_slice(&[0x00, 0x04, 0x04, 0x00]); // ENDLIB
+    assert!(GdsLibrary::from_bytes(&missing_endel).is_err());
+
+    // Stream with BOUNDARY having only 2 points -> must fail!
+    let mut short_bnd = Vec::new();
+    short_bnd.extend_from_slice(&[0x00, 0x06, 0x00, 0x02, 0x02, 0x58]); // HEADER 600
+    short_bnd.extend_from_slice(&[0x00, 0x04, 0x05, 0x02]); // BGNSTR
+    short_bnd.extend_from_slice(&[0x00, 0x04, 0x08, 0x00]); // BOUNDARY
+    short_bnd.extend_from_slice(&[0x00, 0x14, 0x10, 0x03]); // XY (2 pts = 16 bytes)
+    short_bnd.extend_from_slice(&[0u8; 16]);
+    short_bnd.extend_from_slice(&[0x00, 0x04, 0x11, 0x00]); // ENDEL
+    short_bnd.extend_from_slice(&[0x00, 0x04, 0x07, 0x00]); // ENDSTR
+    short_bnd.extend_from_slice(&[0x00, 0x04, 0x04, 0x00]); // ENDLIB
+    assert!(GdsLibrary::from_bytes(&short_bnd).is_err());
 }

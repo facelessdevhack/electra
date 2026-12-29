@@ -102,17 +102,21 @@ pub fn stamp_cmut_linearized(
 /// added fluid mass `m_rad`.
 ///
 /// The stamp introduces two normalized mechanical state nodes:
-/// - `{name}_u`: normalized displacement `u = w / g_eff` (`0 <= u < 1`),
+/// - `{name}_u`: normalized displacement `u = w / g_eff`,
 /// - `{name}_vel`: normalized velocity `v = du/dt` (`1/s`),
 ///
-/// satisfying:
+/// with a smooth unilateral insulator contact stop at `u_stop = (g_0 / g_eff).min(0.98)`:
+/// - `g_rem(u) = (1 - u_stop) + uramp(u_stop - u)` (identically `1 - u` for `u <= u_stop`,
+///   saturating smoothly at the insulator dielectric floor `1 - u_stop >= 0.02` so Newton trial
+///   steps never divide by zero),
 /// - `du/dt = v`
 /// - `((m_eff + m_rad) / k_1) dv/dt + ((b_m + r_rad) / k_1) v + u + (k_3 g_eff^2 / k_1) u^3
-///    = (eps_0 A / (2 k_1 g_eff^3)) * V(pos, neg)^2 / (1 - u)^2`
-/// - `I(pos -> neg) = d/dt [ C_0(0) * V(pos, neg) / (1 - u) ]`
+///    + k_contact * uramp(u - u_stop)^2 = (eps_0 A / (2 k_1 g_eff^3)) * V(pos, neg)^2 / g_rem(u)^2`
+/// - `I(pos -> neg) = d/dt [ C_0(0) * V(pos, neg) / g_rem(u) ]`
 ///
-/// Works seamlessly across DC operating point / pull-in sweep, small-signal AC (reproducing
-/// exact spring softening and Mason impedance), large-signal transient, and harmonic balance.
+/// Works seamlessly across conventional DC operating point / pull-in sweep, collapse-mode DC
+/// landing (`V > V_pi`), small-signal AC (reproducing exact spring softening and Mason impedance),
+/// large-signal transient pull-in and snap-back hysteresis, and harmonic balance.
 pub fn stamp_cmut_nonlinear(
     circuit: &mut NonlinearCircuit<'_>,
     name: &str,
@@ -122,6 +126,7 @@ pub fn stamp_cmut_nonlinear(
     m_rad: Mass,
 ) -> Result<NonlinearCmutNodes, NonlinearError> {
     let spec = cmut.spec();
+    let g_0 = spec.cavity_gap.into_base();
     let g_eff = cmut.effective_gap().into_base();
     let a = spec.area.into_base();
     let k1 = spec.linear_stiffness.into_base();
@@ -154,7 +159,7 @@ pub fn stamp_cmut_nonlinear(
 
     // 2. Normalized mechanical force balance on `vel`:
     //    (m_tot / k1) d(vel)/dt + (b_tot / k1) vel + 1.0 * u + alpha_k3 * u^3
-    //      - alpha_es * V(pos, neg)^2 / (1 - u)^2 = 0.
+    //      + k_contact * uramp(u - u_stop)^2 - alpha_es * V(pos, neg)^2 / g_rem(u)^2 = 0.
     circuit.add_capacitor(
         &format!("{name}_Cm"),
         [&vel_node, "0"],
@@ -176,16 +181,25 @@ pub fn stamp_cmut_nonlinear(
         ElectricConductance::from_base(1.0),
     )?;
 
+    let u_stop = (g_0 / g_eff).clamp(1e-6, 0.98);
+    let g_min = 1.0 - u_stop;
+    // Scale contact penalty against the insulator-stop electrostatic pressure scale 1 / g_min^2
+    // so penetration past u_stop stays < ~1% across realistic overdrive voltages while keeping
+    // the Jacobian well-conditioned for DC Newton and transient integration.
+    let k_contact = 1.0e4 / (g_min * g_min);
+    let g_rem = format!("({g_min:.17e} + uramp({u_stop:.17e} - V({u_node})))");
+    let pen = format!("uramp(V({u_node}) - {u_stop:.17e})");
+
     let alpha_es = (EPS_0 * a) / (2.0 * k1 * g_eff.powi(3));
     let alpha_k3 = (k3 * g_eff * g_eff) / k1;
     let v_term = format_voltage_diff(pos, neg);
     let force_src = if alpha_k3 > 0.0 {
         format!(
-            "{alpha_es:.17e} * ({v_term}) * ({v_term}) / ((1 - V({u_node})) * (1 - V({u_node}))) - {alpha_k3:.17e} * V({u_node}) * V({u_node}) * V({u_node})"
+            "{alpha_es:.17e} * ({v_term}) * ({v_term}) / ({g_rem} * {g_rem}) - {alpha_k3:.17e} * V({u_node}) * V({u_node}) * V({u_node}) - {k_contact:.17e} * {pen} * {pen}"
         )
     } else {
         format!(
-            "{alpha_es:.17e} * ({v_term}) * ({v_term}) / ((1 - V({u_node})) * (1 - V({u_node})))"
+            "{alpha_es:.17e} * ({v_term}) * ({v_term}) / ({g_rem} * {g_rem}) - {k_contact:.17e} * {pen} * {pen}"
         )
     };
     let force_expr = BehavioralExpr::parse(&force_src).map_err(NonlinearError::Source)?;
@@ -193,9 +207,9 @@ pub fn stamp_cmut_nonlinear(
     circuit.behavioral_current(&format!("{name}_Bes"), ["0", &vel_node], force_expr)?;
 
     // 3. Exact nonlinear electrical charge-differentiator:
-    //    V(q) = V(pos, neg) / (1 - u); C0_zero from `q` to `qs`; 0 V sense source `qs` -> 0;
-    //    unity CCCS from `pos` to `neg` mirrors I(sense) = d/dt [C0_zero * V(pos, neg) / (1 - u)].
-    let q_src = format!("({v_term}) / (1 - V({u_node}))");
+    //    V(q) = V(pos, neg) / g_rem(u); C0_zero from `q` to `qs`; 0 V sense source `qs` -> 0;
+    //    unity CCCS from `pos` to `neg` mirrors I(sense) = d/dt [C0_zero * V(pos, neg) / g_rem(u)].
+    let q_src = format!("({v_term}) / {g_rem}");
     let q_expr = BehavioralExpr::parse(&q_src).map_err(NonlinearError::Source)?;
     circuit.behavioral_voltage(&format!("{name}_Bq"), [&q_node, "0"], q_expr)?;
     let c0_zero = cmut.zero_bias_capacitance();

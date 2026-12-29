@@ -5,7 +5,8 @@
 //! measures the exact differential skew `|L_P - L_N|`, and automatically inserts a smooth
 //! phase-matching trombone bump into the shorter rail until `|L_P - L_N| <= max_skew`.
 use super::meander::{
-    BendStyle, MeanderSide, MeanderSpec, polyline_length_nm, synthesize_meander_sided,
+    BendStyle, MeanderSide, MeanderSpec, max_meander_extra_nm, polyline_length_nm,
+    synthesize_meander_sided,
 };
 use crate::geom::{Nm, Point, length_from_nm};
 use aequitas::systems::si::quantities::Length;
@@ -94,7 +95,7 @@ pub fn route_diff_pair(spec: &DiffPairRouteSpec) -> Result<RoutedDiffPair, DiffP
 
     let mut phase_matched = false;
     if initial_skew > spec.max_skew.0 as f64 {
-        let delta = initial_skew;
+        let mut rem_delta = initial_skew;
         let (shorter, bump_side) = if lp0 < ln0 {
             // `pos` is offset to the left (+half_pitch), so bumps must protrude strictly Left (outward).
             (&mut pos, MeanderSide::Left)
@@ -102,37 +103,95 @@ pub fn route_diff_pair(spec: &DiffPairRouteSpec) -> Result<RoutedDiffPair, DiffP
             // `neg` is offset to the right (-half_pitch), so bumps must protrude strictly Right (outward).
             (&mut neg, MeanderSide::Right)
         };
-        // Pick the longest straight segment on the shorter rail to host the trombone phase-matching bump.
-        let (best_idx, best_len) = shorter
+
+        // Rank all straight segments on the shorter rail in descending length order and
+        // distribute skew across as many segments as needed when no single segment suffices alone.
+        let seg_count = shorter.len().saturating_sub(1);
+        if seg_count == 0 {
+            return Err(DiffPairError::InvalidGeometry);
+        }
+        let mut seg_order: Vec<(usize, f64)> = shorter
             .windows(2)
             .enumerate()
             .map(|(i, w)| (i, w[0].euclid_nm(w[1])))
-            .max_by(|a, b| a.1.total_cmp(&b.1))
-            .ok_or(DiffPairError::InvalidGeometry)?;
+            .collect();
+        seg_order.sort_by(|a, b| b.1.total_cmp(&a.1));
 
-        let a = shorter[best_idx];
-        let b = shorter[best_idx + 1];
-        let meander = synthesize_meander_sided(
-            MeanderSpec {
-                start: a,
-                end: b,
-                target_length: length_from_nm(best_len + delta),
-                bend_radius: spec.bump_radius,
-                max_amplitude: spec.max_bump_amplitude,
-                lead_margin: Nm(0),
-                bend_style: spec.bend_style,
-                chord_error: spec.chord_error,
-            },
-            bump_side,
-        )
-        .map_err(|_| DiffPairError::SkewNotMatched)?;
+        let mut replacements: Vec<Option<Vec<Point>>> = vec![None; seg_count];
+        for (seg_idx, seg_len) in seg_order {
+            if rem_delta <= spec.max_skew.0 as f64 {
+                break;
+            }
+            let a = shorter[seg_idx];
+            let b = shorter[seg_idx + 1];
+            // Try absorbing the entire remaining skew in this segment first; if it exceeds
+            // capacity, absorb up to this segment's maximum safe capacity and continue!
+            let direct = synthesize_meander_sided(
+                MeanderSpec {
+                    start: a,
+                    end: b,
+                    target_length: length_from_nm(seg_len + rem_delta),
+                    bend_radius: spec.bump_radius,
+                    max_amplitude: spec.max_bump_amplitude,
+                    lead_margin: Nm(0),
+                    bend_style: spec.bend_style,
+                    chord_error: spec.chord_error,
+                },
+                bump_side,
+            );
+            let chosen = match direct {
+                Ok(m) => Some(m),
+                Err(_) => {
+                    let cap = max_meander_extra_nm(
+                        seg_len,
+                        spec.bump_radius,
+                        spec.max_bump_amplitude,
+                        Nm(0),
+                        spec.bend_style,
+                    );
+                    if cap > 10.0 {
+                        let req = rem_delta.min(0.98 * cap);
+                        synthesize_meander_sided(
+                            MeanderSpec {
+                                start: a,
+                                end: b,
+                                target_length: length_from_nm(seg_len + req),
+                                bend_radius: spec.bump_radius,
+                                max_amplitude: spec.max_bump_amplitude,
+                                lead_margin: Nm(0),
+                                bend_style: spec.bend_style,
+                                chord_error: spec.chord_error,
+                            },
+                            bump_side,
+                        )
+                        .ok()
+                    } else {
+                        None
+                    }
+                }
+            };
+            if let Some(meander) = chosen {
+                let added = (meander.achieved_length.into_base() * 1e9 - seg_len).max(0.0);
+                rem_delta = (rem_delta - added).max(0.0);
+                replacements[seg_idx] = Some(meander.points);
+                phase_matched = true;
+            }
+        }
 
-        let mut updated = Vec::with_capacity(shorter.len() + meander.points.len());
-        updated.extend_from_slice(&shorter[..best_idx]);
-        updated.extend_from_slice(&meander.points);
-        updated.extend_from_slice(&shorter[best_idx + 2..]);
+        if !phase_matched {
+            return Err(DiffPairError::SkewNotMatched);
+        }
+
+        let mut updated: Vec<Point> = Vec::with_capacity(shorter.len() + 32);
+        updated.push(shorter[0]);
+        for (i, rep) in replacements.into_iter().enumerate() {
+            if let Some(pts) = rep {
+                updated.extend_from_slice(&pts[1..]);
+            } else {
+                updated.push(shorter[i + 1]);
+            }
+        }
         *shorter = updated;
-        phase_matched = true;
     }
 
     let lp = polyline_length_nm(&pos);

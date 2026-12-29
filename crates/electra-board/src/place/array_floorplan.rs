@@ -297,10 +297,17 @@ impl ArrayFloorplan {
         let mut poly = Vec::with_capacity(sides + 1);
         for k in 0..=sides {
             let ang = TAU * (k as f64 / sides as f64);
-            poly.push((
-                (r * ang.cos()).round() as i32,
-                (r * ang.sin()).round() as i32,
-            ));
+            let vx = i32::try_from((r * ang.cos()).round() as i64).map_err(|_| {
+                crate::fabrication::gdsii::GdsError::InvalidFormat(
+                    "unit cell vertex exceeds 32-bit GDSII dbu".into(),
+                )
+            })?;
+            let vy = i32::try_from((r * ang.sin()).round() as i64).map_err(|_| {
+                crate::fabrication::gdsii::GdsError::InvalidFormat(
+                    "unit cell vertex exceeds 32-bit GDSII dbu".into(),
+                )
+            })?;
+            poly.push((vx, vy));
         }
         unit.elements.push(GdsElement::Boundary {
             layer: element_layer,

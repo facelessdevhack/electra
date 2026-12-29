@@ -227,3 +227,88 @@ fn bbq_finds_weakly_coupled_high_q_resonator_mode_with_coarse_scan() {
         bbq.modes.len()
     );
 }
+
+#[test]
+fn hanger_resonator_uncalibrated_vna_fit_recovers_delay_gain_phase_and_asymmetric_q() {
+    use aequitas::systems::si::quantities::Time;
+    use electra_ac::quantum::fit_hanger_s21_with_background;
+
+    let fr_true = 6.25e9;
+    let qi_true = 180_000.0;
+    let qc_true = 35_000.0; // overcoupled (Q_i > Q_c => full 2*pi phase wrap across resonance!)
+    let phi_true = -0.28; // nonzero impedance mismatch asymmetry
+    let gain_true = 0.42; // -7.5 dB feedline insertion loss (a != 1)
+    let alpha_true = 1.15; // nonzero background phase offset
+    let tau_true = 47.3e-9; // 47.3 ns VNA cable electrical delay (wraps > 180 deg across sweep!)
+
+    let res = HangerResonator {
+        resonant_frequency: Frequency::from_base(fr_true),
+        internal_q: qi_true,
+        coupling_q_mag: qc_true,
+        mismatch_phase_rad: phi_true,
+        feedline_gain: gain_true,
+        feedline_phase_rad: alpha_true,
+        electrical_delay: Time::from_base(tau_true),
+    };
+    res.validate().unwrap();
+
+    // Sample across +/- 5 linewidths (around +/- 1 MHz) on an uncalibrated VNA sweep.
+    let bw = res.linewidth().into_base();
+    let samples: Vec<(Frequency, Complex64)> = (-40..=40)
+        .map(|k| {
+            let f = Frequency::from_base(fr_true + (k as f64 / 40.0) * 5.0 * bw);
+            (f, res.s21(f))
+        })
+        .collect();
+
+    let fit = fit_hanger_s21_with_background(&samples).unwrap();
+    assert!(
+        (fit.resonant_frequency.into_base() - fr_true).abs() / fr_true < 1e-10,
+        "f_r mismatch: fit={} true={fr_true}",
+        fit.resonant_frequency.into_base()
+    );
+    assert!(
+        (fit.loaded_q - res.loaded_q()).abs() / res.loaded_q() < 1e-7,
+        "Q_l mismatch: fit={} true={}",
+        fit.loaded_q,
+        res.loaded_q()
+    );
+    assert!(
+        (fit.internal_q - qi_true).abs() / qi_true < 1e-6,
+        "Q_i mismatch: fit={} true={qi_true}",
+        fit.internal_q
+    );
+    assert!(
+        (fit.coupling_q_mag - qc_true).abs() / qc_true < 1e-6,
+        "|Q_c| mismatch: fit={} true={qc_true}",
+        fit.coupling_q_mag
+    );
+    assert!(
+        (fit.mismatch_phase_rad - phi_true).abs() < 1e-6,
+        "phi mismatch: fit={} true={phi_true}",
+        fit.mismatch_phase_rad
+    );
+    assert!(
+        (fit.feedline_gain - gain_true).abs() / gain_true < 1e-7,
+        "gain a mismatch: fit={} true={gain_true}",
+        fit.feedline_gain
+    );
+    assert!(
+        (fit.electrical_delay.into_base() - tau_true).abs() / tau_true < 1e-7,
+        "delay tau mismatch: fit={} true={tau_true}",
+        fit.electrical_delay.into_base()
+    );
+    // Check background phase alpha (modulo 2*pi):
+    let d_alpha = (fit.feedline_phase_rad - alpha_true + std::f64::consts::PI).rem_euclid(TAU)
+        - std::f64::consts::PI;
+    assert!(
+        d_alpha.abs() < 1e-3,
+        "background phase alpha mismatch: fit={} true={alpha_true} diff={d_alpha}",
+        fit.feedline_phase_rad
+    );
+    assert!(
+        fit.rms_residual < 1e-10,
+        "expected tiny RMS residual, got {}",
+        fit.rms_residual
+    );
+}

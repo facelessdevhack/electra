@@ -324,3 +324,405 @@ pub fn fit_hanger_s21(samples: &[(Frequency, Complex64)]) -> Result<ResonatorFit
         rms_residual,
     })
 }
+
+/// Fitted hanger-resonator and uncalibrated feedline background parameters returned by
+/// [`fit_hanger_s21_with_background`].
+#[derive(Clone, Copy, Debug)]
+pub struct BackgroundResonatorFit {
+    /// Extracted resonant frequency `f_r`.
+    pub resonant_frequency: Frequency,
+    /// Extracted loaded quality factor `Q_l`.
+    pub loaded_q: f64,
+    /// Extracted diameter-corrected internal quality factor `Q_i`.
+    pub internal_q: f64,
+    /// Extracted complex coupling quality factor magnitude `|Q_c|`.
+    pub coupling_q_mag: f64,
+    /// Extracted impedance-mismatch asymmetry phase `phi` (rad).
+    pub mismatch_phase_rad: f64,
+    /// Extracted feedline insertion amplitude scale `a > 0`.
+    pub feedline_gain: f64,
+    /// Extracted feedline constant phase offset `alpha` wrapped to `(-pi, pi]` (rad).
+    pub feedline_phase_rad: f64,
+    /// Extracted feedline cable electrical delay `tau`.
+    pub electrical_delay: Time,
+    /// RMS complex `S_21` residual over the input samples.
+    pub rms_residual: f64,
+}
+
+impl BackgroundResonatorFit {
+    /// Construct a [`HangerResonator`] from the fitted parameters.
+    #[must_use]
+    pub fn to_resonator(&self) -> HangerResonator {
+        HangerResonator {
+            resonant_frequency: self.resonant_frequency,
+            internal_q: self.internal_q,
+            coupling_q_mag: self.coupling_q_mag,
+            mismatch_phase_rad: self.mismatch_phase_rad,
+            feedline_gain: self.feedline_gain,
+            feedline_phase_rad: self.feedline_phase_rad,
+            electrical_delay: self.electrical_delay,
+        }
+    }
+}
+
+/// Extract cable delay `tau`, insertion amplitude `a`, background phase `alpha`, and
+/// diameter-corrected `(f_r, Q_l, Q_i, |Q_c|, phi)` directly from an uncalibrated VNA
+/// `S_21(f)` sweep:
+/// ```text
+/// S_21(f) = a * exp(j (alpha - 2 pi f tau)) * [ 1 - (Q_l / |Q_c|) e^{j phi} / (1 + 2 j Q_l (f/f_r - 1)) ]
+/// ```
+///
+/// Uses wing-slope unwrapped phase estimation (immune to `2 pi` overcoupled resonance wraps)
+/// followed by variable-projection complex rational least squares and 1D Gauss–Newton
+/// refinement over `tau`.
+pub fn fit_hanger_s21_with_background(
+    samples: &[(Frequency, Complex64)],
+) -> Result<BackgroundResonatorFit, ResonatorError> {
+    if samples.len() < 7 {
+        return Err(ResonatorError::InsufficientData);
+    }
+    let mut sorted: Vec<(f64, Complex64)> = Vec::with_capacity(samples.len());
+    for &(f, s) in samples {
+        let hz = f.into_base();
+        if !(hz.is_finite() && hz > 0.0 && s.re.is_finite() && s.im.is_finite()) {
+            return Err(ResonatorError::InvalidParameter);
+        }
+        sorted.push((hz, s));
+    }
+    sorted.sort_by(|a, b| a.0.total_cmp(&b.0));
+
+    let n = sorted.len();
+    let f_min = sorted[0].0;
+    let f_max = sorted[n - 1].0;
+    let span = f_max - f_min;
+    if !(span > 0.0 && span.is_finite()) {
+        return Err(ResonatorError::InvalidParameter);
+    }
+    let f_mean = sorted.iter().map(|&(f, _)| f).sum::<f64>() / n as f64;
+
+    // 1. Estimate initial cable delay tau_0 from linear phase slopes on the outer frequency wings
+    //    separately (immune to 2*pi phase wraps across an overcoupled resonance!).
+    let wing = (n / 5).clamp(2, n / 2);
+    let slope_of = |slice: &[(f64, Complex64)]| -> Option<f64> {
+        if slice.len() < 2 {
+            return None;
+        }
+        let mut phases = Vec::with_capacity(slice.len());
+        let mut prev = slice[0].1.im.atan2(slice[0].1.re);
+        phases.push(prev);
+        for &(_, s) in &slice[1..] {
+            let raw = s.im.atan2(s.re);
+            let mut delta = raw - prev;
+            while delta > PI {
+                delta -= TAU;
+            }
+            while delta < -PI {
+                delta += TAU;
+            }
+            prev += delta;
+            phases.push(prev);
+        }
+        let m = slice.len() as f64;
+        let fm = slice.iter().map(|&(f, _)| f).sum::<f64>() / m;
+        let pm = phases.iter().sum::<f64>() / m;
+        let mut num = 0.0;
+        let mut den = 0.0;
+        for (&(f, _), &p) in slice.iter().zip(&phases) {
+            let df = f - fm;
+            num += df * (p - pm);
+            den += df * df;
+        }
+        (den > 0.0).then_some(num / den)
+    };
+    let s_left = slope_of(&sorted[..wing]);
+    let s_right = slope_of(&sorted[n - wing..]);
+    let tau_init = match (s_left, s_right) {
+        (Some(a), Some(b)) => -0.5 * (a + b) / TAU,
+        (Some(a), None) | (None, Some(a)) => -a / TAU,
+        (None, None) => 0.0,
+    };
+
+    // Inner variable-projection solver: for a fixed cable delay `tau`, solve the exact 3x3
+    // complex linear system for Z(x) = C_bg + R / (x - p) with 2 Sanathanan-Koerner IRLS passes.
+    let eval_tau = |tau: f64| -> Option<(BackgroundResonatorFit, Vec<Complex64>)> {
+        let mut z_rot = Vec::with_capacity(n);
+        let mut xs = Vec::with_capacity(n);
+        for &(f, s) in &sorted {
+            let df = f - f_mean;
+            let ang = TAU * df * tau;
+            let rot = Complex64::new(ang.cos(), ang.sin());
+            z_rot.push(s * rot);
+            xs.push(df / f_mean);
+        }
+
+        let mut weights = vec![1.0_f64; n];
+        let mut u = [Complex64::new(0.0, 0.0); 3];
+        for pass in 0..3 {
+            // Normal equations A^H W A u = A^H W b where row_i = [x_i, 1, Z_i], b_i = x_i * Z_i.
+            let mut ata = [[Complex64::new(0.0, 0.0); 3]; 3];
+            let mut atb = [Complex64::new(0.0, 0.0); 3];
+            for i in 0..n {
+                let row = [
+                    Complex64::new(xs[i], 0.0),
+                    Complex64::new(1.0, 0.0),
+                    z_rot[i],
+                ];
+                let rhs = z_rot[i] * xs[i];
+                let w = weights[i];
+                for r in 0..3 {
+                    let rc = row[r].conj() * w;
+                    atb[r] += rc * rhs;
+                    for c in 0..3 {
+                        ata[r][c] += rc * row[c];
+                    }
+                }
+            }
+            u = solve_complex_3x3(ata, atb)?;
+            if pass < 2 {
+                let pole = u[2];
+                for i in 0..n {
+                    let d2 = (Complex64::new(xs[i], 0.0) - pole).norm_sqr().max(1e-24);
+                    weights[i] = 1.0 / d2;
+                }
+            }
+        }
+
+        let c_bg_centered = u[0];
+        let pole = u[2];
+        let r_res = u[1] + pole * c_bg_centered;
+        let a_gain = c_bg_centered.norm();
+        if !(a_gain.is_finite() && a_gain > 0.0) {
+            return None;
+        }
+        let fr = f_mean * (1.0 + pole.re);
+        let ql = fr / (2.0 * f_mean * pole.im);
+        if !(fr.is_finite() && fr > 0.0 && ql.is_finite() && ql > 0.0) {
+            return None;
+        }
+        // d_0 = (Q_l / |Q_c|) e^{j phi} = -j * (R / C_bg) * (2 Q_l f_mean / f_r).
+        let rc = r_res / c_bg_centered;
+        let fac = (2.0 * ql * f_mean) / fr;
+        let d0 = Complex64::new(rc.im * fac, -rc.re * fac);
+        let d0_mag = d0.norm();
+        if !(d0_mag.is_finite() && d0_mag > 1e-15) {
+            return None;
+        }
+        let qc_mag = ql / d0_mag;
+        let phi = d0.im.atan2(d0.re);
+        if !(phi.is_finite() && phi.abs() < 0.5 * PI) {
+            return None;
+        }
+        let inv_qi = ql.recip() - phi.cos() / qc_mag;
+        if !(inv_qi.is_finite() && inv_qi > 0.0) {
+            return None;
+        }
+        let qi = inv_qi.recip();
+
+        // Recover absolute feedline phase alpha = arg(C_bg_centered) + 2 pi f_mean tau (mod 2 pi).
+        let alpha_centered = c_bg_centered.im.atan2(c_bg_centered.re);
+        let cycles = f_mean * tau;
+        let frac_cycles = cycles - cycles.floor();
+        let alpha = wrap_angle_pi(alpha_centered + TAU * frac_cycles);
+
+        // Compute residuals against the exact centered S_21 model (avoiding large-phase cancellation).
+        let mut residuals = Vec::with_capacity(n);
+        let mut err2 = 0.0;
+        for &(f, s) in &sorted {
+            let df = f - f_mean;
+            let phase_bg = alpha_centered - TAU * df * tau;
+            let bg = Complex64::new(phase_bg.cos(), phase_bg.sin()) * a_gain;
+            let den = Complex64::new(1.0, 2.0 * ql * (f / fr - 1.0));
+            let s_hat = bg * (Complex64::new(1.0, 0.0) - d0 / den);
+            let r = s_hat - s;
+            err2 += r.norm_sqr();
+            residuals.push(r);
+        }
+        let rms_residual = (err2 / n as f64).sqrt();
+
+        Some((
+            BackgroundResonatorFit {
+                resonant_frequency: Frequency::from_base(fr),
+                loaded_q: ql,
+                internal_q: qi,
+                coupling_q_mag: qc_mag,
+                mismatch_phase_rad: phi,
+                feedline_gain: a_gain,
+                feedline_phase_rad: alpha,
+                electrical_delay: Time::from_base(tau),
+                rms_residual,
+            },
+            residuals,
+        ))
+    };
+
+    // 2. Coarse bracket + golden-section search around `tau_init` (and `0.0` fallback) to land
+    //    inside the quadratic basin of the global minimum.
+    let tau_scale = 0.25 / span;
+    let mut best_tau = tau_init;
+    let mut best_rms = eval_tau(tau_init)
+        .map(|(f, _)| f.rms_residual)
+        .unwrap_or(f64::INFINITY);
+
+    for candidate in [
+        0.0,
+        tau_init - tau_scale,
+        tau_init - 0.25 * tau_scale,
+        tau_init + 0.25 * tau_scale,
+        tau_init + tau_scale,
+    ] {
+        if let Some((f, _)) = eval_tau(candidate)
+            && f.rms_residual < best_rms
+        {
+            best_rms = f.rms_residual;
+            best_tau = candidate;
+        }
+    }
+
+    // Golden-section narrowing on [best_tau - half_w, best_tau + half_w].
+    let mut lo = best_tau - tau_scale;
+    let mut hi = best_tau + tau_scale;
+    let phi_g = 0.5 * (5.0_f64.sqrt() - 1.0);
+    let mut x1 = hi - phi_g * (hi - lo);
+    let mut x2 = lo + phi_g * (hi - lo);
+    let mut f1 = eval_tau(x1)
+        .map(|(f, _)| f.rms_residual)
+        .unwrap_or(f64::INFINITY);
+    let mut f2 = eval_tau(x2)
+        .map(|(f, _)| f.rms_residual)
+        .unwrap_or(f64::INFINITY);
+    for _ in 0..35 {
+        if f1 < f2 {
+            hi = x2;
+            x2 = x1;
+            f2 = f1;
+            x1 = hi - phi_g * (hi - lo);
+            f1 = eval_tau(x1)
+                .map(|(f, _)| f.rms_residual)
+                .unwrap_or(f64::INFINITY);
+        } else {
+            lo = x1;
+            x1 = x2;
+            f1 = f2;
+            x2 = lo + phi_g * (hi - lo);
+            f2 = eval_tau(x2)
+                .map(|(f, _)| f.rms_residual)
+                .unwrap_or(f64::INFINITY);
+        }
+    }
+    let tau_gs = 0.5 * (lo + hi);
+    if let Some((f, _)) = eval_tau(tau_gs)
+        && f.rms_residual < best_rms
+    {
+        best_tau = tau_gs;
+        best_rms = f.rms_residual;
+    }
+
+    // 3. Variable-projection 1D Gauss-Newton polish on the complex residual vector r(tau)
+    //    for machine-precision delay and phase recovery!
+    let mut tau = best_tau;
+    let (mut cur_fit, mut cur_res) = eval_tau(tau).ok_or(ResonatorError::FitFailed)?;
+    let _ = best_rms;
+    for _ in 0..15 {
+        if cur_fit.rms_residual < 1e-14 {
+            break;
+        }
+        let h = (1e-8 / (TAU * span)).max(1e-18 * tau.abs().max(1e-12));
+        let (Some((_, rp)), Some((_, rm))) = (eval_tau(tau + h), eval_tau(tau - h)) else {
+            break;
+        };
+        let mut jt_r = 0.0;
+        let mut jt_j = 0.0;
+        for i in 0..n {
+            let dr = (rp[i] - rm[i]) / (2.0 * h);
+            let r = cur_res[i];
+            jt_r += dr.re * r.re + dr.im * r.im;
+            jt_j += dr.norm_sqr();
+        }
+        if !(jt_j > 0.0 && jt_j.is_finite()) {
+            break;
+        }
+        let step = -jt_r / jt_j;
+        if !step.is_finite() || step.abs() <= 1e-22 {
+            break;
+        }
+        let mut alpha_ls = 1.0;
+        let mut improved = false;
+        for _ in 0..12 {
+            let cand_tau = tau + alpha_ls * step;
+            if let Some((cand_fit, cand_res)) = eval_tau(cand_tau)
+                && cand_fit.rms_residual < cur_fit.rms_residual
+            {
+                tau = cand_tau;
+                cur_fit = cand_fit;
+                cur_res = cand_res;
+                improved = true;
+                break;
+            }
+            alpha_ls *= 0.5;
+        }
+        if !improved {
+            break;
+        }
+    }
+
+    // Recompute exact RMS residual directly through `HangerResonator::s21` for consistency.
+    let model = cur_fit.to_resonator();
+    model.validate()?;
+    let mut err2 = 0.0;
+    for &(f, s) in samples {
+        err2 += (model.s21(f) - s).norm_sqr();
+    }
+    cur_fit.rms_residual = (err2 / samples.len() as f64).sqrt();
+    Ok(cur_fit)
+}
+
+fn wrap_angle_pi(angle: f64) -> f64 {
+    let mut a = (angle + PI).rem_euclid(TAU) - PI;
+    if a <= -PI {
+        a += TAU;
+    }
+    a
+}
+
+#[allow(clippy::needless_range_loop)]
+fn solve_complex_3x3(mut a: [[Complex64; 3]; 3], mut b: [Complex64; 3]) -> Option<[Complex64; 3]> {
+    for col in 0..3 {
+        let mut piv = col;
+        let mut piv_norm = a[col][col].norm_sqr();
+        for (r, row) in a.iter().enumerate().skip(col + 1) {
+            let n2 = row[col].norm_sqr();
+            if n2 > piv_norm {
+                piv_norm = n2;
+                piv = r;
+            }
+        }
+        if !(piv_norm > 1e-36 && piv_norm.is_finite()) {
+            return None;
+        }
+        if piv != col {
+            a.swap(col, piv);
+            b.swap(col, piv);
+        }
+        let diag = a[col][col];
+        for r in (col + 1)..3 {
+            let factor = a[r][col] / diag;
+            a[r][col] = Complex64::new(0.0, 0.0);
+            for c in (col + 1)..3 {
+                a[r][c] -= factor * a[col][c];
+            }
+            b[r] -= factor * b[col];
+        }
+    }
+    let mut x = [Complex64::new(0.0, 0.0); 3];
+    for r in (0..3).rev() {
+        let mut sum = b[r];
+        for c in (r + 1)..3 {
+            sum -= a[r][c] * x[c];
+        }
+        x[r] = sum / a[r][r];
+        if !(x[r].re.is_finite() && x[r].im.is_finite()) {
+            return None;
+        }
+    }
+    Some(x)
+}
