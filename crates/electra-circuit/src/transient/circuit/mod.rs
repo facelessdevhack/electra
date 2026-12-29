@@ -12,7 +12,8 @@
 //! decides itself: a diode that starts or stops, a switch that enters or leaves
 //! its current limit. Between events the solution is exact, so there is no time
 //! step. [`SwitchedCircuit::periodic`] solves for the periodic state of a gate
-//! pattern by Newton's method through those events. [`qualify`] then asks what the
+//! pattern by Newton's method through those events, and [`Run::timed`] for the
+//! durations of the pattern as well. [`qualify`] then asks what the
 //! circuit does when a gate, a driver or a part is not as wanted.
 //!
 //! ```
@@ -48,6 +49,7 @@ mod orbit;
 mod phase;
 pub mod qualify;
 mod run;
+mod times;
 
 use super::ModeError;
 pub use curve::{CapacitanceCurve, CurvePoint, InductanceCurve, StorageCurve};
@@ -59,6 +61,7 @@ pub use orbit::Orbit;
 pub use phase::{CurrentOutput, Output, Phase, VoltageOutput};
 pub use run::{Conduction, Interval, Level, Run, SwitchState};
 use std::fmt;
+pub use times::{Aim, Search, TimedOrbit};
 
 /// A part that cannot be connected, or a circuit without a solution.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -91,6 +94,11 @@ pub enum CircuitError {
     Events,
     /// The periodic state did not settle.
     Periodic,
+    /// The unknown durations, their shares and the aims do not fit each other, or a
+    /// number is not finite.
+    Aims,
+    /// No durations were found that meet every aim in a periodic state.
+    Times,
     /// The exact propagation of one phase failed.
     Mode(ModeError),
 }
@@ -116,6 +124,8 @@ impl fmt::Display for CircuitError {
             Self::Conduction => "no consistent conduction pattern",
             Self::Events => "too many events in one interval",
             Self::Periodic => "periodic state did not settle",
+            Self::Aims => "aims do not fit the unknown durations",
+            Self::Times => "no switching times meet the aims",
             Self::Mode(error) => return error.fmt(f),
         })
     }

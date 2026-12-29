@@ -40,9 +40,9 @@ impl<'a, const STATES: usize> Orbit<'a, STATES> {
     }
 }
 
-type Matrix<const N: usize> = [[f64; N]; N];
+pub(super) type Matrix<const N: usize> = [[f64; N]; N];
 /// Accepted change over one period, relative to the largest value of each state.
-const CLOSED: f64 = 1e-9;
+pub(super) const CLOSED: f64 = 1e-9;
 /// Change at which the search stops. Below the accepted change it also stops
 /// when a step no longer helps.
 const EXACT: f64 = 1e-14;
@@ -76,13 +76,13 @@ fn then<const N: usize>(delta: &mut Matrix<N>, m: &Matrix<N>) {
 }
 
 /// One period: its intervals, end state, sensitivity minus the identity and closure.
-struct Lap<'a, const N: usize> {
-    intervals: Vec<Interval<'a, N>>,
-    end: [f64; N],
-    delta: Matrix<N>,
+pub(super) struct Lap<'a, const N: usize> {
+    pub(super) intervals: Vec<Interval<'a, N>>,
+    pub(super) end: [f64; N],
+    pub(super) delta: Matrix<N>,
     closure: f64,
     /// Largest size of each state, and the size that its rounding follows.
-    sizes: [[f64; N]; 2],
+    pub(super) sizes: [[f64; N]; 2],
 }
 
 /// Entry of an elimination with the largest term that added up in it.
@@ -114,7 +114,16 @@ impl Entry {
     }
 }
 
-impl<const N: usize> Lap<'_, N> {
+impl<'a, const N: usize> Lap<'a, N> {
+    /// The lap as a pattern in its periodic state, reached from `start`.
+    pub(super) fn into_orbit(self, start: &[f64; N], period: Time) -> Orbit<'a, N> {
+        Orbit {
+            closure: self.gap(start),
+            intervals: self.intervals,
+            period,
+        }
+    }
+
     /// Newton's step to the state that comes back after a period, (I - J) dx = x(T) - x(0).
     ///
     /// Some directions keep every change, such as the voltage of a capacitor without a path or
@@ -166,7 +175,7 @@ impl<const N: usize> Lap<'_, N> {
     }
 
     /// Largest change over the period. States of rounding count by the size of the others.
-    fn gap(&self, start: &[f64; N]) -> f64 {
+    pub(super) fn gap(&self, start: &[f64; N]) -> f64 {
         let size = |i: usize| self.sizes[0][i].max(ROUNDING / CLOSED * self.sizes[1][i]);
         (0..N)
             .map(|i| (self.end[i] - start[i]).abs() / size(i).max(f64::MIN_POSITIVE))
@@ -277,11 +286,7 @@ impl<'a, const STATES: usize> Run<'a, STATES> {
                 Err(error) => return Err(error),
             };
         }
-        Ok(Orbit {
-            closure: lap.gap(&x),
-            intervals: lap.intervals,
-            period,
-        })
+        Ok(lap.into_orbit(&x, period))
     }
 
     /// Periodic state that a circuit with one state reaches from `x`, or the closest that was
@@ -402,6 +407,19 @@ impl<'a, const STATES: usize> Run<'a, STATES> {
         pattern: &[(Conduction, Time)],
         start: [f64; STATES],
     ) -> Result<Lap<'a, STATES>, CircuitError> {
+        self.lap_with(pattern, start, |_, _, _| {})
+    }
+
+    /// Run the pattern once from `start`. `each` receives every map that changes a small
+    /// deviation of the state, minus the identity, and [`Self::lap`] adds them up. After each
+    /// step of the pattern it receives no map, the last interval and the sensitivity to the
+    /// start so far.
+    pub(super) fn lap_with(
+        &mut self,
+        pattern: &[(Conduction, Time)],
+        start: [f64; STATES],
+        mut each: impl FnMut(Option<&Matrix<STATES>>, Option<&Interval<'a, STATES>>, &Matrix<STATES>),
+    ) -> Result<Lap<'a, STATES>, CircuitError> {
         self.restart(start)?;
         let mut intervals: Vec<Interval<'a, STATES>> = Vec::new();
         let mut delta: Matrix<STATES> = [[0.; STATES]; STATES];
@@ -431,11 +449,13 @@ impl<'a, const STATES: usize> Run<'a, STATES> {
                                 std::array::from_fn(|j| (after[i] - before[i]) * weight[j] / speed)
                             });
                             then(&mut delta, &shift);
+                            each(Some(&shift), None, &delta);
                         }
                     }
                 }
                 if let Some(map) = map {
                     then(&mut delta, &map.delta);
+                    each(Some(&map.delta), None, &delta);
                 }
                 event = match end {
                     End::Time => None,
@@ -443,6 +463,7 @@ impl<'a, const STATES: usize> Run<'a, STATES> {
                 };
                 intervals.push(interval);
             })?;
+            each(None, intervals.last(), &delta);
         }
         let end = *self.state();
         widen(&end);

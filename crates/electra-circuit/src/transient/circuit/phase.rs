@@ -159,6 +159,9 @@ impl<const N: usize> Sized<N> {
     pub(super) fn at(&self, x: &[f64; N]) -> f64 {
         value(&self.weight, self.offset, x)
     }
+    pub(super) fn parts(&self) -> ([f64; N], f64) {
+        (self.weight, self.offset)
+    }
     /// Event search for this output in one mode.
     pub(super) fn probe(
         &self,
