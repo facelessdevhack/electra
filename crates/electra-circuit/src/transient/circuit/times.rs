@@ -82,15 +82,20 @@ impl<const N: usize, const U: usize> Trial<'_, N, U> {
 
     /// Change of the start state and of the unknowns that closes the period and meets the
     /// aims to first order. Unknowns count in units of `period`.
-    fn step(&self, x: &[f64; N], aims: &[Aim; U], period: f64) -> ([f64; N], [f64; U]) {
+    fn step(
+        &self,
+        x: &[f64; N],
+        aims: &[Aim; U],
+        period: f64,
+        rounding: f64,
+    ) -> ([f64; N], [f64; U]) {
         let unit = &self.lap.sizes[1];
         let last = &self.stops[self.stops.len() - 1];
         let width = N + U + 1;
         let mut rows = vec![Entry::new(0., 0.); (N + U) * width];
-        let rounding = self.lap.rounding();
         for (i, row) in rows.chunks_exact_mut(width).enumerate() {
             if i < N {
-                row[..N].copy_from_slice(&self.lap.row(i, 1.));
+                row[..N].copy_from_slice(&self.lap.row(i, 1., rounding));
                 for j in 0..U {
                     row[N + j] = Entry::new(last.columns[j][i] * period / unit[i], rounding);
                 }
@@ -258,7 +263,22 @@ impl<'a, const STATES: usize> Run<'a, STATES> {
         x: &[f64; STATES],
         u: &[f64; U],
     ) -> Option<([f64; STATES], [f64; U], Trial<'a, STATES, U>)> {
-        let (dx, du) = trial.step(x, search.aims, search.period(u)?);
+        // First without the directions whose change can be rounding, see `Lap::steps`.
+        [trial.lap.rounding(), 0.]
+            .into_iter()
+            .find_map(|rounding| self.along(search, steps, trial, x, u, rounding))
+    }
+
+    fn along<const U: usize>(
+        &mut self,
+        search: &Search<'_, U>,
+        steps: &mut [(Conduction, Time)],
+        trial: &Trial<'a, STATES, U>,
+        x: &[f64; STATES],
+        u: &[f64; U],
+        rounding: f64,
+    ) -> Option<([f64; STATES], [f64; U], Trial<'a, STATES, U>)> {
+        let (dx, du) = trial.step(x, search.aims, search.period(u)?, rounding);
         let largest = du.iter().fold(0_f64, |a, v| a.max(v.abs()));
         let mut part = (search.reach.into_base() / largest).min(1.);
         for _ in 0..HALVINGS {

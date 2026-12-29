@@ -9,10 +9,13 @@ Electra Review 0.1.0 is a new crate and command that reviews a KiCad schematic. 
 
 Electra Circuit gains `transient::Pattern`, which finds the durations of a switching pattern for conditions on the state, such as arrival at zero voltage with zero current, from a given or a periodic start. It returns the exact slopes for a controller. Released in 0.15.0. [Switching times](docs/switched-linear.md#switching-times)
 
+Next release after Electra Circuit 0.17.0 (breaking: the onsets and stops of a campaign take `transient::Instant`):
+
+- Circuit: `periodic` and `timed` tell a charge that every period keeps from a drift by the rounding of all intervals, and extrapolate from the laps so far where a diode conducts less and less. Circuits with many states and pieces, such as nodes between open transistors, no longer fail or take minutes. Breaking: the onsets of a `Fault`, `Fault::Stop` and `Campaign::stops` take a `transient::Instant`. New: `SwitchedCircuit::state` builds a start from typed voltages and currents.
+
 Next release of Electra Circuit (0.16.0) and Electra Review:
 
 - Circuit: `Run::timed` finds the durations of a gate pattern that bring a circuit from a netlist to wanted voltages and currents in its periodic state, through every diode, current limit and curved part. [Switching times of a circuit](docs/switched-linear.md#switching-times-of-a-circuit) Breaking: `CircuitError` has the new variants `Aims` and `Times`.
-- Circuit: `periodic` and `timed` tell a charge that every period keeps from a drift by the rounding of all intervals, and extrapolate from the laps so far where a diode conducts less and less. Circuits with many states and pieces, such as nodes between open transistors, no longer fail or take minutes. Breaking: the onsets of a `Fault`, `Fault::Stop` and `Campaign::stops` take a `transient::Instant`. New: `SwitchedCircuit::state` builds a start from typed voltages and currents.
 - Circuit and review: faults of the load and of a gate driver in a campaign (`Fault::Bridged`, `Broken`, `Dropped`), the charge through each part, open findings for kinds of faults that no run contains, and `review_supply_range`, which asks for a campaign at both ends of a supply range. [Switching review guide](docs/switching-review.md) Breaking: `Stress` has a new field and is `#[non_exhaustive]`; `Campaign::run` refuses a stuck or shorted switch that starts after the end of the run, and a stuck switch of another netlist.
 
 Electra Circuit 0.15.0, AC 0.12.4, Network 0.12.1, Board 0.10.0, Board Field 0.13.0 and Schematic 0.9.22 add detail to the models and release the reviews of all crates.

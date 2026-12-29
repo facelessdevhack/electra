@@ -62,6 +62,8 @@ const LEAP: f64 = 1e10;
 const HALVINGS: usize = 200;
 /// Share of the way before a periodic state at which it is tested to be the first one.
 const PROBE: f64 = 1e-3;
+/// Number of free periods after a step that changes which parts conduct.
+const PASSING: u32 = 8;
 /// Largest number of free periods between two Newton steps.
 const LONGEST: u32 = 2048;
 
@@ -263,16 +265,18 @@ impl<'a, const N: usize> Lap<'a, N> {
     /// the current of coils across a source, and `I - J` is singular but for its rounding. They
     /// stay where they are if nothing moves them. If something does, no state comes back and
     /// there is no step.
-    fn step(&self, start: &[f64; N]) -> Option<[f64; N]> {
+    ///
+    /// `rounding` is the part of the largest value that counts as rounding, see [`Self::steps`].
+    fn step(&self, start: &[f64; N], rounding: f64) -> Option<[f64; N]> {
         let unit = &self.sizes[1];
         let width = N + 1;
         let mut rows = vec![Entry::new(0., 0.); N * width];
         for (i, row) in rows.chunks_exact_mut(width).enumerate() {
-            row[..N].copy_from_slice(&self.row(i, -1.));
+            row[..N].copy_from_slice(&self.row(i, -1., rounding));
             row[N] = Entry::new((self.end[i] - start[i]) / unit[i], 0.);
         }
         let (step, rank) = eliminate(&mut rows, N);
-        let least = STILL[0].max(self.rounding());
+        let least = STILL[0].max(rounding);
         let still = |b: &Entry| b.value.abs() <= least.max(STILL[1] * b.term);
         if !rows[rank * width..]
             .chunks_exact(width)
@@ -287,9 +291,16 @@ impl<'a, const N: usize> Lap<'a, N> {
     /// Row `i` of `sign * delta` in units of the largest value of each state. The energy bounds
     /// each map by one in these units, so every entry holds the rounding of terms of that size,
     /// also where they cancel.
-    pub(super) fn row(&self, i: usize, sign: f64) -> [Entry; N] {
-        let (unit, rounding) = (&self.sizes[1], self.rounding());
+    pub(super) fn row(&self, i: usize, sign: f64, rounding: f64) -> [Entry; N] {
+        let unit = &self.sizes[1];
         std::array::from_fn(|j| Entry::new(sign * self.delta[i][j] * (unit[j] / unit[i]), rounding))
+    }
+
+    /// Newton's steps to try one after the other. The first drops every direction whose change
+    /// could be the rounding of all intervals: a charge that comes back each period, but also a
+    /// state that settles over some 1e10 periods. The second one takes all changes for real.
+    fn steps(&self, start: &[f64; N]) -> [Option<[f64; N]>; 2] {
+        [self.rounding(), 0.].map(|rounding| self.step(start, rounding))
     }
 
     pub(super) fn rounding(&self) -> f64 {
@@ -370,8 +381,12 @@ impl<'a, const STATES: usize> Run<'a, STATES> {
             }
             history.push(&x, &lap);
             let mut next = None;
-            let step = lap.step(&x);
-            if let Some(step) = &step {
+            let steps = lap.steps(&x);
+            'steps: for (k, step) in steps.iter().enumerate() {
+                let Some(step) = step else { continue };
+                if k == 1 && steps[0] == steps[1] {
+                    break;
+                }
                 let mut part = 1.;
                 for _ in 0..6 {
                     let trial = std::array::from_fn(|i| x[i] + part * step[i]);
@@ -380,7 +395,7 @@ impl<'a, const STATES: usize> Run<'a, STATES> {
                         && l.closure < 0.9 * lap.closure
                     {
                         next = Some((trial, l));
-                        break;
+                        break 'steps;
                     }
                     part *= 0.5;
                 }
@@ -394,11 +409,22 @@ impl<'a, const STATES: usize> Run<'a, STATES> {
             {
                 next = Some((trial, l));
             }
+            // After the whole step a diode can conduct for some periods, as when the level that it
+            // clamps to has moved. Let that pass before the comparison.
+            if next.is_none()
+                && let Some(step) = steps[0]
+                && let trial = std::array::from_fn(|i| x[i] + step[i])
+                && let Ok(l) = self.settled(pattern, trial, PASSING)
+                && l.1.closure < 0.5 * lap.closure
+            {
+                next = Some(l);
+            }
             if let Some(next) = next {
                 (x, lap) = next;
                 continue;
             }
-            if lap.closure <= CLOSED || step.is_some_and(|step| lap.exhausted(&step)) {
+            // A direction that the first step dropped can still drift.
+            if lap.closure <= CLOSED || steps[1].is_some_and(|step| lap.exhausted(&step)) {
                 break;
             }
             if free > LONGEST {
@@ -461,7 +487,7 @@ impl<'a, const STATES: usize> Run<'a, STATES> {
                     far - if probe { PROBE } else { 0.5 } * (far - near)
                 }
                 (Some(far), _) => {
-                    let newton = lap.step(&x).map(|step| x[0] + step[0]);
+                    let newton = lap.step(&x, 0.).map(|step| x[0] + step[0]);
                     let meets = |next: f64| (next - far).abs() <= PROBE * (far - near).abs();
                     if found.is_some() && x[0] == near && newton.is_some_and(meets) {
                         if probed {
@@ -482,7 +508,7 @@ impl<'a, const STATES: usize> Run<'a, STATES> {
                 // Go beyond the solution, further each time. A state that keeps every change has
                 // none.
                 (None, _) => {
-                    let Some(step) = lap.step(&x) else { break };
+                    let Some(step) = lap.step(&x, 0.) else { break };
                     let next = x[0] + reach * step[0];
                     reach *= 2.;
                     next

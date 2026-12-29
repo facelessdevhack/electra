@@ -3,7 +3,9 @@ use electra_circuit::{
     Dimensionless, ElectricCurrent, ElectricPotential, ElectricalImpedance,
     transient::{
         Capacitance, Inductance, Time,
-        circuit::{CircuitError, Conduction, GROUND, SwitchedCircuit, SwitchedNetlist},
+        circuit::{
+            Capacitor, CircuitError, Conduction, GROUND, Node, SwitchedCircuit, SwitchedNetlist,
+        },
     },
 };
 
@@ -496,5 +498,73 @@ fn a_circuit_with_one_state_stays_at_the_first_periodic_state_ahead() {
                 "{k} from {start}: {state} is not {end}"
             );
         }
+    }
+}
+
+/// A converter for `cycles` periods of 10 us, beside a part that `add` connects.
+fn beside_a_converter<const N: usize>(
+    cycles: usize,
+    add: impl FnOnce(&mut SwitchedNetlist, Node) -> Capacitor,
+) -> Result<f64, CircuitError> {
+    let mut net = SwitchedNetlist::new();
+    let (bus, swing, out) = (net.node(), net.node(), net.node());
+    net.voltage(bus, GROUND, volt(12.)).unwrap();
+    let high = net.switch(bus, swing, ohm(0.05)).unwrap();
+    net.diode(GROUND, swing, volt(0.4), ohm(0.05)).unwrap();
+    net.inductor(swing, out, henry(100e-6)).unwrap();
+    net.capacitor(out, GROUND, farad(100e-6)).unwrap();
+    net.resistor(out, GROUND, ohm(3.)).unwrap();
+    let slow = add(&mut net, bus);
+    let circuit = net.prepare::<N>().unwrap();
+    let cycle = [
+        (circuit.gates(&[high]), sec(2.5e-6)),
+        (circuit.gates(&[]), sec(7.5e-6)),
+    ];
+    let pattern: Vec<_> = std::iter::repeat_n(cycle, cycles).flatten().collect();
+    let mut one = circuit.rest();
+    circuit.set_voltage(&mut one, slow, volt(1.)).unwrap();
+    let index = one.iter().position(|v| *v == 1.).unwrap();
+    let orbit = circuit.periodic(&pattern, circuit.rest());
+    orbit.map(|o| o.intervals()[0].start[index])
+}
+
+/// A state that settles within some 1e10 to 1e13 periods changes by less than the rounding of a
+/// long pattern, and still has a level of its own.
+#[test]
+fn a_state_far_slower_than_the_pattern_finds_its_level() {
+    for cycles in [1, 40, 400] {
+        for periods in [1e6, 1e9, 1e11, 1e12] {
+            let c = 1e-6;
+            let r = 2. * periods * 10e-6 * cycles as f64 / c;
+            let level = beside_a_converter::<3>(cycles, |net, bus| {
+                let middle = net.node();
+                net.resistor(bus, middle, ohm(r)).unwrap();
+                net.resistor(middle, GROUND, ohm(r)).unwrap();
+                net.capacitor(middle, GROUND, farad(c)).unwrap()
+            });
+            let level = level.unwrap_or_else(|e| panic!("{cycles} cycles, {periods:e}: {e}"));
+            assert!(
+                (level - 6.).abs() < 1e-2,
+                "{cycles}, {periods:e}: {level} V"
+            );
+        }
+    }
+}
+
+/// A capacitor that a current charges by 1 nV or more in each period has no periodic state.
+#[test]
+fn a_slow_drift_in_a_long_pattern_has_no_period() {
+    for (cycles, rise) in [(1, 1e-9), (50, 1e-9), (400, 1e-8)] {
+        let c = 100e-12;
+        let current = c * rise / (10e-6 * cycles as f64);
+        let level = beside_a_converter::<3>(cycles, |net, _| {
+            let node = net.node();
+            net.current(GROUND, node, amp(current)).unwrap();
+            net.capacitor(node, GROUND, farad(c)).unwrap()
+        });
+        assert!(
+            matches!(level, Err(CircuitError::Periodic)),
+            "{cycles} cycles, {rise:e} V: {level:?}"
+        );
     }
 }
