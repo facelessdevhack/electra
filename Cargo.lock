@@ -4,9 +4,9 @@ version = 4
 
 [[package]]
 name = "aequitas"
-version = "0.14.0"
+version = "0.14.4"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "c9d3de224411dfa8748443c096de82a673a875611ce6e506381d4e777651bba3"
+checksum = "01a9056974be1a07c31c70e1dc112e510618acc9bf03ed5232537091709d2013"
 dependencies = [
  "eunomia",
  "typenum",
@@ -14,23 +14,17 @@ dependencies = [
 
 [[package]]
 name = "athena-core"
-version = "0.8.0"
+version = "0.9.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "f6ec58b2a1f471ba29312314d46bfe0d9db2ad8cf46f6275d9f29a41f1c04164"
+checksum = "06e4aa238ab4cb8ca77a7ea6d62e7fc1b358f31e32adb4a49824e68481350319"
 dependencies = [
  "aequitas",
  "eunomia",
 ]
 
 [[package]]
-name = "bytemuck"
-version = "1.25.2"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "95832e849adfb21180ccb6826a99da14e5d266ae5c2e668e1602cf234f153797"
-
-[[package]]
 name = "electra-ac"
-version = "0.12.7"
+version = "0.13.0"
 dependencies = [
  "aequitas",
  "electra-network",
@@ -40,7 +34,7 @@ dependencies = [
 
 [[package]]
 name = "electra-board"
-version = "0.11.0"
+version = "0.12.0"
 dependencies = [
  "aequitas",
  "tyche-core",
@@ -48,7 +42,7 @@ dependencies = [
 
 [[package]]
 name = "electra-board-field"
-version = "0.14.0"
+version = "0.15.0"
 dependencies = [
  "aequitas",
  "electra-ac",
@@ -59,7 +53,7 @@ dependencies = [
 
 [[package]]
 name = "electra-circuit"
-version = "0.16.0"
+version = "0.17.0"
 dependencies = [
  "aequitas",
  "athena-core",
@@ -70,14 +64,14 @@ dependencies = [
 
 [[package]]
 name = "electra-network"
-version = "0.12.1"
+version = "0.12.2"
 dependencies = [
  "aequitas",
 ]
 
 [[package]]
 name = "electra-review"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "aequitas",
  "electra-board",
@@ -92,11 +86,10 @@ version = "0.9.23"
 
 [[package]]
 name = "eunomia"
-version = "0.13.18"
+version = "0.14.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "66b927aee7e1ebe3a99fe9de2bce11520de8fe940a06a486f8f7331e01534608"
+checksum = "620c451f2d519bc3fe36957d1dd0f94ddf2e65bf08dd4ede4bc99406bbe5e21e"
 dependencies = [
- "bytemuck",
  "libm",
 ]
 
@@ -108,9 +101,9 @@ checksum = "b6d2cec3eae94f9f509c767b45932f1ada8350c4bdb85af2fcab4a3c14807981"
 
 [[package]]
 name = "proteus-mat"
-version = "0.8.1"
+version = "0.8.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "1d81b96a805efb9185b0799b02b1c46c34612141c0981143e4b4646248c0325b"
+checksum = "19cc18a0e663f6b275f6df8078682f35b054f354bc087e04f6b431ac93f7a5a9"
 dependencies = [
  "aequitas",
  "eunomia",
@@ -118,9 +111,9 @@ dependencies = [
 
 [[package]]
 name = "tyche-core"
-version = "0.7.16"
+version = "0.8.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "e7f555ceaa7e9e1e2bf1a53ef8c107a828f2cd776921defbfdfc6a6e6f9353ee"
+checksum = "518ac28a446cb5195576c3fa2c87a90589e0b954ec32023bf7df9557832bbb7e"
 dependencies = [
  "eunomia",
 ]
