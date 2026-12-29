@@ -4,7 +4,8 @@ use electra_circuit::{
     transient::{
         Capacitance, Inductance, Time,
         circuit::{
-            Capacitor, CircuitError, Conduction, GROUND, Node, SwitchedCircuit, SwitchedNetlist,
+            Capacitor, CircuitError, Conduction, GROUND, Node, Switch, SwitchedCircuit,
+            SwitchedNetlist,
         },
     },
 };
@@ -684,4 +685,79 @@ fn a_node_between_capacitors_keeps_its_charge() {
             orbit.closure()
         );
     }
+}
+
+/// Two stores fill at their own pace. The one that is full first stays at its level.
+#[test]
+fn stores_that_fill_one_after_the_other_end_at_their_levels() {
+    for (rises, from) in [
+        ([0.1, 0.02], [0., 0.]),
+        ([0.1, 0.02], [6., 0.]),
+        ([0.1, 0.03], [0., 0.]),
+        ([0.03, 0.03], [0., 9.]),
+    ] {
+        for branches in [0, 5] {
+            let mut net = SwitchedNetlist::new();
+            let [bus, swing, out] = [(); 3].map(|()| net.node());
+            net.voltage(bus, GROUND, volt(12.)).unwrap();
+            let high = net.switch(bus, swing, ohm(0.05)).unwrap();
+            net.diode(GROUND, swing, volt(0.4), ohm(0.05)).unwrap();
+            net.inductor(swing, out, henry(100e-6)).unwrap();
+            net.capacitor(out, GROUND, farad(100e-6)).unwrap();
+            net.resistor(out, GROUND, ohm(3.)).unwrap();
+            let mut on = vec![high];
+            let stores = rises.map(|rise| {
+                let [top, store] = [(); 2].map(|()| net.node());
+                let limit = amp(1e-6 * rise / 2.5e-6);
+                on.push(net.limited_switch(bus, top, ohm(1.), limit).unwrap());
+                net.diode(top, store, volt(0.4), ohm(0.1)).unwrap();
+                net.capacitor(store, GROUND, farad(1e-6)).unwrap()
+            });
+            let [a, b, pumped] = [(); 3].map(|()| net.node());
+            net.resistor(swing, a, ohm(10.)).unwrap();
+            net.capacitor(a, b, farad(1e-9)).unwrap();
+            net.diode(GROUND, b, volt(0.4), ohm(0.1)).unwrap();
+            net.diode(b, pumped, volt(0.4), ohm(0.1)).unwrap();
+            net.capacitor(pumped, GROUND, farad(100e-9)).unwrap();
+            for k in 1..=branches {
+                let [a, middle] = [(); 2].map(|()| net.node());
+                net.resistor(swing, a, ohm(50.)).unwrap();
+                net.capacitor(a, middle, farad(1e-9 * f64::from(k)))
+                    .unwrap();
+                net.capacitor(middle, GROUND, farad(2e-9)).unwrap();
+            }
+            let levels = if branches == 0 {
+                levels_of::<6>(&net, &on, stores, from)
+            } else {
+                levels_of::<16>(&net, &on, stores, from)
+            };
+            for level in levels {
+                let near = (level - 11.6).abs() < 1e-3;
+                assert!(near, "{rises:?} {from:?} {branches}: {levels:?}");
+            }
+        }
+    }
+}
+
+fn levels_of<const N: usize>(
+    net: &SwitchedNetlist,
+    on: &[Switch],
+    stores: [Capacitor; 2],
+    from: [f64; 2],
+) -> [f64; 2] {
+    let circuit = net.clone().prepare::<N>().unwrap();
+    let pattern = [
+        (circuit.gates(on), sec(2.5e-6)),
+        (circuit.gates(&[]), sec(7.5e-6)),
+    ];
+    let mut start = circuit.rest();
+    for (store, from) in stores.into_iter().zip(from) {
+        circuit.set_voltage(&mut start, store, volt(from)).unwrap();
+    }
+    let orbit = circuit.periodic(&pattern, start).unwrap();
+    stores.map(|store| {
+        let mut mark = circuit.rest();
+        circuit.set_voltage(&mut mark, store, volt(1.)).unwrap();
+        orbit.intervals()[0].start[mark.iter().position(|v| *v == 1.).unwrap()]
+    })
 }

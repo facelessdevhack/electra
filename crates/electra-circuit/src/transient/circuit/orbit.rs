@@ -66,6 +66,8 @@ const PROBE: f64 = 1e-3;
 const PASSING: u32 = 8;
 /// Number of periods in a row that a search runs before it leaps.
 const WALK: u32 = 32;
+/// How many times as many periods as the state that changes most another one may be carried.
+const MORE: f64 = 10.;
 /// Number of steps in a row that may bring less than a tenth.
 const SHORT: u32 = 8;
 /// Largest number of free periods between two Newton steps.
@@ -359,6 +361,20 @@ impl<'a, const N: usize> Lap<'a, N> {
     pub(super) fn rounding(&self) -> f64 {
         rounding(N, self.intervals.len())
     }
+    /// The jump from `start` to `trial` without what the change over the period does not support.
+    /// A state goes the way that it goes by itself, for at most `MORE` times as many periods as
+    /// the state that changes most. A store that is full stays full, whatever earlier laps did.
+    fn along(&self, start: &[f64; N], trial: [f64; N]) -> [f64; N] {
+        let change = |i: usize| self.end[i] - start[i];
+        let size = |i: usize| change(i).abs() / self.sizes[1][i];
+        let most = (0..N).fold(0, |a, i| if size(i) > size(a) { i } else { a });
+        let periods = (trial[most] - start[most]) / change(most);
+        std::array::from_fn(|i| {
+            let reach = MORE * periods.max(0.) * change(i);
+            let way = trial[i] - start[i];
+            start[i] + way.clamp(reach.min(0.), reach.max(0.))
+        })
+    }
     /// Largest change over the period in units of the states of `scale`. The closure is a fraction
     /// of the values of the lap itself, so a steady drift looks smaller the further it has led.
     fn drift(&self, start: &[f64; N], scale: &Self) -> f64 {
@@ -469,6 +485,7 @@ impl<'a, const STATES: usize> Run<'a, STATES> {
             // limit, has no slope to go by. The laps so far still show where they lead.
             if next.is_none()
                 && let Some(trial) = history.ahead(&lap)
+                && let trial = lap.along(&x, trial)
             {
                 next = self.jumped(pattern, (&x, &lap), trial, 1, 0.5);
             }
