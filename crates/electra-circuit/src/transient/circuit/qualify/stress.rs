@@ -5,7 +5,7 @@ use super::super::{
     phase::{Row, value},
 };
 use crate::{ElectricCurrent, ElectricPotential, ElectricalImpedance, transient::Time};
-use aequitas::systems::si::quantities::Energy;
+use aequitas::systems::si::quantities::{ElectricCharge, Energy};
 
 /// Limits of a device that a design allows, both as magnitudes.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -90,6 +90,10 @@ pub struct Stress {
     pub over: Time,
     /// Energy turned into heat.
     pub heat: Energy,
+    /// Charge that passed, in either direction. A junction diode gives back at most what
+    /// passed it, so this times the reverse voltage bounds the loss of its recovery, which
+    /// the model of a switched circuit leaves out.
+    pub charge: ElectricCharge,
 }
 impl Stress {
     /// Whether both values are within a rating.
@@ -265,6 +269,12 @@ impl Piece {
         values.fold(ends, |[low, high], y| [low.min(y), high.max(y)])
     }
 
+    /// Integral of the cubic over its length.
+    fn area(&self) -> f64 {
+        let ([y0, y1], [d0, d1]) = (self.ends, self.slopes);
+        self.length * (0.5 * (y0 + y1) + (d0 - d1) / 12.)
+    }
+
     /// Time for which the magnitude of the cubic is above a limit.
     fn above(&self, limit: f64) -> f64 {
         // The cubic crosses a level at most once between two turns.
@@ -433,6 +443,7 @@ impl<'a> Watch<'a> {
                 return;
             }
             stress.current = stress.current.max(ElectricCurrent::from_base(most));
+            stress.charge += ElectricCharge::from_base(piece.area().abs());
             let limit = devices[n / 2].rating.current.into_base();
             if most > limit {
                 stress.over += Time::from_base(piece.above(limit));

@@ -1337,3 +1337,137 @@ fn the_number_of_periods_does_not_change_a_span() {
         }
     }
 }
+
+#[test]
+fn a_shorted_and_a_broken_load_match_their_closed_forms() {
+    // 48 V through 0.1 ohm and a switch of 0.05 ohm onto 10 ohm beside 1 nF.
+    let mut net = SwitchedNetlist::new();
+    let [bus, node, load] = std::array::from_fn(|_| net.node());
+    net.voltage(bus, GROUND, volt(48.)).unwrap();
+    let feed = net.switch(bus, node, ohm(0.05)).unwrap();
+    let lead = net.resistor(node, load, ohm(0.1)).unwrap();
+    net.capacitor(node, GROUND, farad(1e-9)).unwrap();
+    net.resistor(load, GROUND, ohm(10.)).unwrap();
+    let rating = Rating {
+        voltage: volt(60.),
+        current: amp(10.),
+        spike: Time::default(),
+    };
+    let devices = [net.device("feed", &[feed.into()], rating).unwrap()];
+    let other = [
+        net.device("feed", &[feed.into()], rating).unwrap(),
+        net.device("lead", &[lead.into()], rating).unwrap(),
+    ];
+    let gates = Timeline::periodic(&[window(feed, 0., 900.)], ns(1000.), 1).unwrap();
+    let campaign = Campaign {
+        net: &net,
+        gates: &gates,
+        devices: &devices,
+        protection: Protection::default(),
+        step: ns(1.),
+        length: ns(800.),
+    };
+    let start = [48. * 10.1 / 10.15];
+    let short = Fault::Bridged {
+        nodes: [load, GROUND],
+        through: ohm(0.02),
+        from: ns(300.),
+    };
+    let open = Fault::Broken {
+        resistor: lead,
+        from: ns(300.),
+    };
+    let report = campaign
+        .run(start, [Fault::None, short, open.clone()])
+        .unwrap();
+    let whole = 48. / 10.15;
+    let [none, shorted, broken] = std::array::from_fn(|k| report.cases[k].stress[0]);
+    let charge = |s: electra_circuit::transient::circuit::qualify::Stress| s.charge.into_base();
+    assert!((none.current.into_base() / whole - 1.).abs() < 1e-6);
+    assert!((charge(none) / (whole * 800e-9) - 1.).abs() < 1e-6);
+    // The bridge lies beside the 10 ohm.
+    let current = 48. / (0.15 + 1. / (1. / 0.02 + 0.1));
+    assert!(
+        (shorted.current.into_base() / current - 1.).abs() < 1e-4,
+        "{shorted:?}"
+    );
+    assert!((shorted.over.into_base() / 500e-9 - 1.).abs() < 2e-3);
+    // The current ends with the connection; 1 nF then rises by the drop on the switch.
+    let wanted = whole * 300e-9 + 1e-9 * whole * 0.05;
+    assert!((charge(broken) / wanted - 1.).abs() < 1e-4, "{broken:?}");
+    // The connection itself carries nothing once the added switch has taken its place.
+    let watched = Campaign {
+        devices: &other,
+        ..campaign
+    };
+    let lead = watched.run(start, [open]).unwrap().cases[0].stress[1];
+    assert!(charge(lead) < 1e-6 * charge(broken));
+    // Parts of another netlist are refused.
+    let mut foreign = SwitchedNetlist::new();
+    let far = std::array::from_fn::<_, 9, _>(|_| foreign.node())[8];
+    let bad = Fault::Bridged {
+        nodes: [far, GROUND],
+        through: ohm(1.),
+        from: ns(0.),
+    };
+    assert_eq!(campaign.run(start, [bad]), Err(CircuitError::Connection));
+}
+
+#[test]
+fn a_driver_without_supply_ignores_the_pattern_and_the_stop_plan() {
+    let buck = Buck::new();
+    let gates = buck.gates();
+    let start = buck.start(&gates);
+    let campaign = Campaign {
+        net: &buck.net,
+        gates: &gates,
+        devices: &buck.devices,
+        protection: Protection::default(),
+        step: ns(1.),
+        length: ns(1900.),
+    };
+    let both = vec![buck.high.channel, buck.low.channel];
+    // Dropping one gate is the same as that gate stuck off.
+    let from = ns(100.);
+    let one = Fault::Dropped {
+        switches: vec![buck.high.channel],
+        from,
+    };
+    let stuck = Fault::Stuck {
+        switch: buck.high.channel,
+        on: false,
+        from,
+    };
+    let all = Fault::Dropped {
+        switches: both,
+        from,
+    };
+    let report = campaign.run(start, [one, stuck, all.clone()]).unwrap();
+    assert_eq!(report.cases[0].stress, report.cases[1].stress);
+    // With both gates low the coil empties through the reverse conduction of the low side: every
+    // coulomb costs its drop of 1.8 V and a little more. A channel costs far less.
+    let heat = |k: usize| report.cases[k].stress[1].heat.into_base();
+    let drop = |k: usize| heat(k) / report.cases[k].stress[1].charge.into_base();
+    assert!((1.7..2.5).contains(&drop(2)), "{}", drop(2));
+    assert!(drop(0) < 0.5, "{}", drop(0));
+    // A stop plan that wants the low side on does not get it.
+    let checks = [Check {
+        from: ns(1012.),
+        until: ns(1012.),
+        level: Level::Voltage(buck.swing, GROUND, volt(40.)),
+        above: true,
+    }];
+    let stop = |_: Trip<'_>| vec![(Time::default(), vec![buck.low.channel])];
+    let guarded = Campaign {
+        protection: Protection {
+            checks: &checks,
+            stop: Some(&stop),
+            ..Protection::default()
+        },
+        ..campaign
+    };
+    let held = guarded.run(start, [all]).unwrap();
+    assert_eq!(held.cases[0].check, Some(0));
+    let rest = held.cases[0].stress[1].heat.into_base();
+    assert!((rest / heat(2) - 1.).abs() < 1e-9);
+}

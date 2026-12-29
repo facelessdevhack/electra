@@ -1,13 +1,17 @@
 //! Runs of a gate pattern with one thing that goes wrong.
 use super::{
     super::{
-        CircuitError, Interval, Level, Phase, Switch, SwitchedCircuit, SwitchedNetlist,
+        CircuitError, Interval, Level, Node, Phase, Resistor, Switch, SwitchedCircuit,
+        SwitchedNetlist,
         phase::{Row, value},
     },
     Device, Edge, Stress, Timeline, Watch,
     stress::follow,
 };
-use crate::transient::{ModeError, Time};
+use crate::{
+    ElectricConductance, ElectricalImpedance,
+    transient::{ModeError, Time},
+};
 use std::sync::Arc;
 
 /// What goes wrong. An edge is given by its place in [`Timeline::edges`].
@@ -50,12 +54,41 @@ pub enum Fault {
         /// Since this instant.
         from: Time,
     },
+    /// Two nodes are joined from an instant on: a shorted load or cable, or a bridge between
+    /// two conductors.
+    Bridged {
+        /// The nodes.
+        nodes: [Node; 2],
+        /// Resistance of the bridge.
+        through: ElectricalImpedance,
+        /// Since this instant.
+        from: Time,
+    },
+    /// A connection opens: a lead, a connector or a fuse, given by the resistor that stands
+    /// for it. From then on it has [`BROKEN`] times its resistance.
+    Broken {
+        /// The connection.
+        resistor: Resistor,
+        /// Since this instant.
+        from: Time,
+    },
+    /// Some gates go low and stay there whatever the pattern and the stop plan ask: a driver
+    /// that loses its supply or its command pulls its outputs down.
+    Dropped {
+        /// Switches of that driver.
+        switches: Vec<Switch>,
+        /// Since this instant.
+        from: Time,
+    },
     /// The controller stops at an arbitrary instant.
     Stop {
         /// The instant.
         at: Time,
     },
 }
+
+/// Resistance of a [`Fault::Broken`] connection over its own one.
+pub const BROKEN: f64 = 1e9;
 
 /// Comparator that the controller reads: the condition has to hold at some instant from
 /// `from` to `until`. With both equal, it has to hold then. The end lies after time zero and
@@ -222,7 +255,8 @@ struct Gates<'a> {
     on: Vec<bool>,
     /// Instant at which each gate turned off.
     off: Vec<Time>,
-    stuck: Option<(usize, bool, Time)>,
+    /// Gates that do not follow, with their state and since when.
+    stuck: Vec<(usize, bool, Time)>,
 }
 impl Gates<'_> {
     /// Bring the gates up to date. Returns the next instant at which a waiting one can turn on.
@@ -233,9 +267,9 @@ impl Gates<'_> {
         permitted: impl Fn(usize) -> Result<bool, CircuitError>,
     ) -> Result<Option<Time>, CircuitError> {
         let want: Vec<bool> = (0..self.command.len())
-            .map(|k| match self.stuck {
-                Some((switch, on, from)) if switch == k && from <= now => on,
-                _ => self.command[k],
+            .map(|k| {
+                let own = |s: &&(usize, bool, Time)| s.0 == k && s.2 <= now;
+                self.stuck.iter().find(own).map_or(self.command[k], |s| s.1)
             })
             .collect();
         for (k, want) in want.iter().enumerate() {
@@ -390,20 +424,43 @@ impl Campaign<'_> {
         self.validate()?;
         let mut cases = Vec::new();
         for fault in faults {
-            let case = if let Fault::Shorted { switch, .. } = fault {
-                // The failed transistor gets a plain switch beside it.
-                let mut net = self.net.clone();
-                let own = *net.switches.get(switch.0).ok_or(CircuitError::Connection)?;
-                net.switches.push(own);
-                let last = net.switches.len() - 1;
-                net.switches[last].value.limit = None;
-                self.case(&net.prepare::<STATES>()?, start, fault)?
-            } else {
-                self.case(&circuit, start, fault)?
-            };
-            cases.push(case);
+            cases.push(match self.beside(&fault)? {
+                Some(net) => self.case(&net.prepare::<STATES>()?, start, fault)?,
+                None => self.case(&circuit, start, fault)?,
+            });
         }
         Ok(Report { cases })
+    }
+
+    /// The netlist with one more plain switch at the place of a failed part, for the faults
+    /// that change the circuit.
+    fn beside(&self, fault: &Fault) -> Result<Option<SwitchedNetlist>, CircuitError> {
+        let missing = CircuitError::Connection;
+        let mut net = self.net.clone();
+        match *fault {
+            Fault::Shorted { switch, .. } => {
+                let mut own = *net.switches.get(switch.0).ok_or(missing)?;
+                own.value.limit = None;
+                net.switches.push(own);
+            }
+            Fault::Bridged {
+                nodes: [a, b],
+                through,
+                ..
+            } => {
+                net.switch(a, b, through)?;
+            }
+            Fault::Broken { resistor, .. } => {
+                // The switch carries the connection until it opens.
+                let own = net.resistors.get_mut(resistor.0).ok_or(missing)?;
+                let ends = own.ends.map(Node);
+                let on = ElectricalImpedance::from_base(1. / own.value.into_base());
+                own.value = ElectricConductance::from_base(own.value.into_base() / BROKEN);
+                net.switch(ends[0], ends[1], on)?;
+            }
+            _ => return Ok(None),
+        }
+        Ok(Some(net))
     }
 
     /// Refuse switches of another netlist and checks that a run does not decide.
@@ -439,19 +496,34 @@ impl Campaign<'_> {
             command: vec![false; count],
             on: vec![false; count],
             off: vec![Time::from_base(f64::NEG_INFINITY); count],
-            stuck: match fault {
-                Fault::Stuck { switch, on, from } => Some((switch.0, on, from)),
-                _ => None,
+            stuck: match &fault {
+                Fault::Stuck { switch, on, from } => vec![(switch.0, *on, *from)],
+                Fault::Dropped { switches, from } => {
+                    if switches.iter().any(|s| s.0 >= count) {
+                        return Err(CircuitError::Connection);
+                    }
+                    switches.iter().map(|s| (s.0, false, *from)).collect()
+                }
+                _ => Vec::new(),
             },
         };
         for switch in self.gates.closed(zero) {
             gates.command[switch.0] = true;
         }
         let onset = match fault {
-            Fault::Stuck { from, .. } | Fault::Shorted { from, .. } => Some(from),
+            Fault::Stuck { from, .. }
+            | Fault::Shorted { from, .. }
+            | Fault::Bridged { from, .. }
+            | Fault::Broken { from, .. }
+            | Fault::Dropped { from, .. } => Some(from),
             _ => None,
         };
-        let shorted = matches!(fault, Fault::Shorted { .. });
+        // State of the switch that [`Self::beside`] adds, after the onset.
+        let added = match fault {
+            Fault::Shorted { .. } | Fault::Bridged { .. } => Some(true),
+            Fault::Broken { .. } => Some(false),
+            _ => None,
+        };
         let mut commands = self.commands(&fault).into_iter().peekable();
         let mut plan: Vec<(Time, Vec<Switch>)> = Vec::new();
         let mut trip: Option<(Option<usize>, Time)> = match fault {
@@ -539,7 +611,7 @@ impl Campaign<'_> {
                 .filter(|t| *t > now)
                 .fold(self.length, Time::min);
             let mut closed = gates.closed();
-            if shorted && onset.is_some_and(|from| from <= now) {
+            if added.is_some_and(|after| after == onset.is_some_and(|from| from <= now)) {
                 closed.push(Switch(count));
             }
             let conduction = circuit.gates(&closed);
