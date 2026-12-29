@@ -114,6 +114,7 @@ impl<const N: usize, const U: usize> Trial<'_, N, U> {
                 row[N + U] = Entry::new(-value, 0.);
             }
         }
+        self.lap.keep(&mut rows, N, width);
         // Each row gets the size of its own equation. A row of the period that holds only the
         // rounding of the states, as of a capacitor without a path, says nothing.
         for row in rows.chunks_exact_mut(width) {

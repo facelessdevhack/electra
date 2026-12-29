@@ -203,16 +203,15 @@ impl Entry {
     }
 }
 
-/// Solve `n` rows of `n` unknowns and their right side with complete pivoting. An unknown without
-/// a pivot keeps its value: its change is zero. Returns the solution and the number of pivots;
-/// the rows behind them hold what is left of their right sides.
-pub(super) fn eliminate(rows: &mut [Entry], n: usize) -> (Vec<f64>, usize) {
-    let width = n + 1;
+/// Bring rows of `width` entries, `n` of them coefficients, to steps with complete pivoting.
+/// Returns the order of the unknowns and the number of pivots.
+fn reduce(rows: &mut [Entry], n: usize, width: usize) -> (Vec<usize>, usize) {
+    let count = rows.len() / width;
     let mut order: Vec<usize> = (0..n).collect();
     let mut rank = 0;
-    while rank < n {
+    while rank < n.min(count) {
         let mut best = (0., rank, rank);
-        for i in rank..n {
+        for i in rank..count {
             for (j, &column) in order.iter().enumerate().skip(rank) {
                 let size = rows[i * width + column].size();
                 if size > best.0 {
@@ -241,16 +240,51 @@ pub(super) fn eliminate(rows: &mut [Entry], n: usize) -> (Vec<f64>, usize) {
         }
         rank += 1;
     }
-    let mut y = vec![0.; n];
+    (order, rank)
+}
+
+/// Unknowns of the pivots from reduced rows, for the sums `right` of their rows, into `y`.
+fn back(
+    rows: &[Entry],
+    width: usize,
+    order: &[usize],
+    rank: usize,
+    right: impl Fn(&[Entry]) -> f64,
+    y: &mut [f64],
+) {
     for k in (0..rank).rev() {
         let row = &rows[k * width..(k + 1) * width];
         let known: f64 = order[k + 1..rank]
             .iter()
             .map(|&j| row[j].value * y[j])
             .sum();
-        y[order[k]] = (row[n].value - known) / row[order[k]].value;
+        y[order[k]] = (right(row) - known) / row[order[k]].value;
     }
+}
+
+/// Solve rows of `n` unknowns and their right side. An unknown without a pivot keeps its value:
+/// its change is zero. Returns the solution and the number of pivots; the rows after them hold
+/// what is left of their right sides.
+pub(super) fn eliminate(rows: &mut [Entry], n: usize) -> (Vec<f64>, usize) {
+    let (order, rank) = reduce(rows, n, n + 1);
+    let mut y = vec![0.; n];
+    back(rows, n + 1, &order, rank, |row| row[n].value, &mut y);
     (y, rank)
+}
+
+/// Sums of the `n` states that no period changes, from the rows of its map less the identity.
+fn kept(rows: &[Entry], n: usize, width: usize) -> Vec<Vec<f64>> {
+    let mut turned: Vec<Entry> = (0..n * n).map(|k| rows[k % n * width + k / n]).collect();
+    let (order, rank) = reduce(&mut turned, n, n);
+    order[rank..]
+        .iter()
+        .map(|&free| {
+            let mut y = vec![0.; n];
+            y[free] = 1.;
+            back(&turned, n, &order, rank, |row| -row[free].value, &mut y);
+            y
+        })
+        .collect()
 }
 
 impl<'a, const N: usize> Lap<'a, N> {
@@ -279,6 +313,7 @@ impl<'a, const N: usize> Lap<'a, N> {
             row[..N].copy_from_slice(&self.row(i, -1., rounding));
             row[N] = Entry::new((self.end[i] - start[i]) / unit[i], 0.);
         }
+        self.keep(&mut rows, N, width);
         let (step, rank) = eliminate(&mut rows, N);
         let least = STILL[0].max(rounding);
         let still = |b: &Entry| b.value.abs() <= least.max(STILL[1] * b.term);
@@ -290,6 +325,20 @@ impl<'a, const N: usize> Lap<'a, N> {
         }
         let near = step.iter().all(|s| s.abs() <= LEAP);
         near.then(|| std::array::from_fn(|i| step[i] * unit[i]))
+    }
+
+    /// Add an equation for each sum of the states that no period changes, such as the charge of a
+    /// node between capacitors. The other equations hold for every value of it, and only one of
+    /// the periodic states is the one that the circuit reaches.
+    pub(super) fn keep(&self, rows: &mut Vec<Entry>, unknowns: usize, width: usize) {
+        for sum in kept(rows, N, width) {
+            let first = rows.len();
+            rows.resize(first + width, Entry::new(0., 0.));
+            let row = &mut rows[first..first + unknowns];
+            for (entry, weight) in row.iter_mut().zip(sum) {
+                *entry = Entry::new(weight, 0.);
+            }
+        }
     }
 
     /// Row `i` of `sign * delta` in units of the largest value of each state. The energy bounds
@@ -420,22 +469,16 @@ impl<'a, const STATES: usize> Run<'a, STATES> {
             // limit, has no slope to go by. The laps so far still show where they lead.
             if next.is_none()
                 && let Some(trial) = history.ahead(&lap)
-                && let Ok(l) = self.lap(pattern, trial)
-                && l.closure < 0.5 * lap.closure
-                && l.drift(&trial, &lap) < 0.5 * lap.drift(&x, &lap)
             {
-                next = Some((trial, l));
+                next = self.jumped(pattern, (&x, &lap), trial, 1, 0.5);
             }
             // After the whole step a diode can conduct for some periods, as when the level that it
             // clamps to has moved. Let that pass before the comparison.
             if next.is_none()
                 && let Some(step) = steps[0]
                 && let trial = std::array::from_fn(|i| x[i] + step[i])
-                && let Ok(l) = self.settled(pattern, trial, PASSING)
-                && l.1.closure < 0.5 * lap.closure
-                && l.1.drift(&l.0, &lap) < 0.5 * lap.drift(&x, &lap)
             {
-                next = Some(l);
+                next = self.jumped(pattern, (&x, &lap), trial, PASSING, 0.5);
             }
             if let Some(next) = next {
                 (x, lap) = next;
@@ -562,6 +605,44 @@ impl<'a, const STATES: usize> Run<'a, STATES> {
         Ok(found.unwrap_or((x, lap)))
     }
 
+    /// Where a jump from `x` leads after `periods` free ones, if it brings the circuit closer to a
+    /// period by the factor `gain`.
+    ///
+    /// A store that a diode charges stops at a level, and nothing moves it above. A jump beyond
+    /// the level finds a periodic state that the circuit does not reach. The change of a state
+    /// that ends there does not fall towards it, so it is looked at just before.
+    fn jumped(
+        &mut self,
+        pattern: &[(Conduction, Time)],
+        (x, lap): (&[f64; STATES], &Lap<'a, STATES>),
+        trial: [f64; STATES],
+        periods: u32,
+        gain: f64,
+    ) -> Option<([f64; STATES], Lap<'a, STATES>)> {
+        let next = self.settled(pattern, trial, periods).ok()?;
+        let whole = lap.drift(x, lap);
+        if next.1.closure > gain * lap.closure || next.1.drift(&next.0, lap) > gain * whole {
+            return None;
+        }
+        let change = |start: &[f64; STATES], end: &[f64; STATES], i: usize| {
+            (end[i] - start[i]).abs() / lap.sizes[1][i]
+        };
+        let least = lap.rounding().max(PROBE * whole);
+        let rests = |start: &[f64; STATES], end: &[f64; STATES], i: usize| {
+            let before = change(x, &lap.end, i);
+            0.1 * PROBE * before > least * PROBE && change(start, end, i) < 0.1 * PROBE * before
+        };
+        if (0..STATES).any(|i| rests(&next.0, &next.1.end, i)) {
+            let near = std::array::from_fn(|i| x[i] + (1. - PROBE) * (trial[i] - x[i]));
+            let near = self.settled(pattern, near, periods).ok()?;
+            let both = |i| rests(&next.0, &next.1.end, i) && rests(&near.0, &near.1.end, i);
+            if (0..STATES).any(both) {
+                return None;
+            }
+        }
+        Some(next)
+    }
+
     /// About where `periods` free periods lead. A charge that only leakage moves changes by the
     /// same small amount for thousands of periods. Once the rest has settled, a leap along this
     /// change takes the place of most of them, if the circuit is no further from a period after it.
@@ -579,10 +660,7 @@ impl<'a, const STATES: usize> Run<'a, STATES> {
             leap = leap.min(left);
             if leap > PASSING {
                 let trial = std::array::from_fn(|i| x[i] + f64::from(leap) * (lap.end[i] - x[i]));
-                if let Ok(next) = self.settled(pattern, trial, PASSING)
-                    && next.1.closure <= lap.closure
-                    && next.1.drift(&next.0, &lap) <= lap.drift(&x, &lap)
-                {
+                if let Some(next) = self.jumped(pattern, (&x, &lap), trial, PASSING, 1.) {
                     (x, lap) = next;
                     left -= leap;
                 } else {
