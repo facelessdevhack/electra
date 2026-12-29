@@ -17,14 +17,21 @@ use crate::{
 use aequitas::systems::si::quantities::Length;
 use std::collections::BTreeMap;
 
+pub mod diff_pair;
 pub mod emission;
 pub mod grid;
+pub mod meander;
 pub mod pathfinder;
 pub mod search;
 pub(crate) mod search_guards;
 mod tree;
 
+pub use diff_pair::{DiffPairError, DiffPairRouteSpec, RoutedDiffPair, route_diff_pair};
 pub use grid::{Grid, NodeId};
+pub use meander::{
+    BendStyle, MeanderError, MeanderSide, MeanderSpec, SynthesizedMeander, polyline_length,
+    polyline_length_nm, synthesize_cpw_resonator, synthesize_meander, synthesize_meander_sided,
+};
 pub use pathfinder::{NetRoute, NetTerminals, PadObstacle, PathFinderParams, RouteOutcome, Router};
 
 /// Midpoint of a track segment.

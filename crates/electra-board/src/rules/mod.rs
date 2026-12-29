@@ -1,6 +1,7 @@
 //! Routed-length, via manufacturing margins, and PCB design rules. Positive margin values are inside the limit.
 pub mod contact;
 pub mod design;
+pub mod mask_drc;
 use crate::{
     board::{NetId, Track},
     geom::{Nm, length_from_nm},

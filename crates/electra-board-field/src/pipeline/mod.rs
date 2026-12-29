@@ -15,6 +15,7 @@ pub use density::density_potential;
 pub use metrics::{apply_density_equalization, grid_occupancy_shorts, layers_used};
 pub use result::CoOptResult;
 pub use search::{
-    cooptimize_min_area, cooptimize_min_area_with, cooptimize_min_area_with_audit,
-    cooptimize_min_layers, cooptimize_min_layers_with, cooptimize_min_layers_with_audit,
+    ParetoBoardCandidate, cooptimize_min_area, cooptimize_min_area_with,
+    cooptimize_min_area_with_audit, cooptimize_min_layers, cooptimize_min_layers_with,
+    cooptimize_min_layers_with_audit, cooptimize_pareto, cooptimize_pareto_with_audit,
 };

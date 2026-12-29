@@ -27,6 +27,7 @@ mod device;
 mod error;
 mod hb;
 mod noise;
+pub mod pnoise;
 mod pz;
 mod solve;
 mod sweep;
@@ -42,6 +43,10 @@ pub use hb::{
     HarmonicBalancePoint, HarmonicBalanceSpec, HbExcitation, TwoToneHbPoint, TwoToneHbSpec,
 };
 pub use noise::{FlickerNoise, NoisePoint, NoiseSpec, NoiseSummary};
+pub use pnoise::{
+    IsfPhaseNoiseSpec, PeriodicNoiseOrbit, PhaseNoisePoint, PhaseNoiseResult, PnoiseError,
+    PnoisePoint, isf_phase_noise, leeson_phase_noise, solve_pnoise_conversion_matrix,
+};
 pub use pz::{PoleZeroResult, PoleZeroSpec};
 pub use sweep::{NonlinearSample, NonlinearSweep};
 pub use tran::{InitialConditions, ShootingResult, ShootingSpec};

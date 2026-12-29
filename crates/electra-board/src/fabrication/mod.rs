@@ -3,6 +3,7 @@ mod assembly;
 mod error;
 mod excellon;
 mod export;
+pub mod gdsii;
 mod gerber;
 pub mod kicad_cli;
 mod nearby;
