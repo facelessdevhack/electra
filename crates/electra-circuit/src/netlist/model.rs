@@ -1,11 +1,12 @@
-//! `.model` cards of diodes, bipolar and level 1 MOS transistors.
+//! `.model` cards of diodes, bipolar, level 1 MOS, and level 55 EKV 2.6 (+ Cryo-CMOS) MOS transistors.
 //!
 //! A parameter is either used, or known to have no part in any analysis here, or refused by
 //! name. A parameter that only stores charge is refused by the analyses that need it.
 use super::expr::Params;
 use crate::semiconductor::{
-    Bipolar, BipolarSpec, ChannelGain, Depletion, DepletionSpec, DiodeModel, JunctionDiode, Mosfet,
-    MosfetSpec, PerVolt, Polarity, SaturationLaw, ThermodynamicTemperature,
+    Bipolar, BipolarSpec, ChannelGain, CryoCmosParams, Depletion, DepletionSpec, DiodeModel,
+    EkvMosfet, EkvSpec, JunctionDiode, Mosfet, MosfetSpec, PerVolt, Polarity, SaturationLaw,
+    ThermodynamicTemperature,
 };
 use crate::{
     Capacitance, Dimensionless, ElectricCurrent, ElectricPotential, ElectricalImpedance, Time,
@@ -162,9 +163,15 @@ impl Setting {
     }
 }
 
-/// Transistor of a level 1 card with the resistances that lie outside its model.
+/// Built compact model for a MOSFET `.model` card (Level 1 Shichman–Hodges or Level 55 EKV 2.6).
+pub(super) enum MosfetModel {
+    Level1(Mosfet),
+    Ekv(EkvMosfet),
+}
+
+/// Transistor of a MOSFET card with the resistances that lie outside its model.
 pub(super) struct MosfetParts {
-    pub model: Mosfet,
+    pub model: MosfetModel,
     /// Drain and source resistance in ohm.
     pub series: [f64; 2],
 }
@@ -201,13 +208,18 @@ impl Card {
         left.map_err(|e| format!("model at {}: {e}", self.place))
     }
 
-    /// Mark the parameters without an effect as read, and refuse another model level.
-    fn level(&self) -> Result<(), String> {
+    /// Mark the parameters without an effect as read.
+    fn mark_inert(&self) {
         for (at, (name, _)) in self.fields.entries.iter().enumerate() {
             if INERT.contains(&name.as_str()) {
                 self.fields.read.borrow_mut()[at] = true;
             }
         }
+    }
+
+    /// Mark the parameters without an effect as read, and refuse another model level.
+    fn level(&self) -> Result<(), String> {
+        self.mark_inert();
         match self.fields.find(&["level"])? {
             Some(level) if level != 1. => Err(format!("LEVEL={level} is not supported")),
             _ => Ok(()),
@@ -408,7 +420,20 @@ impl Card {
         args: &Arguments,
         setting: &Setting,
     ) -> Result<(MosfetParts, Uncharged), String> {
-        self.level()?;
+        self.mark_inert();
+        match self.fields.find(&["level"])? {
+            None | Some(1.) => self.mosfet_level1(polarity, args, setting),
+            Some(55.) => self.mosfet_ekv(polarity, args, setting),
+            Some(level) => Err(format!("LEVEL={level} is not supported")),
+        }
+    }
+
+    fn mosfet_level1(
+        &self,
+        polarity: Polarity,
+        args: &Arguments,
+        setting: &Setting,
+    ) -> Result<(MosfetParts, Uncharged), String> {
         let find = |names: &[&str]| self.fields.find(names);
         let get = |names: &[&str], default: f64| find(names).map(|v| v.unwrap_or(default));
         let instance = setting.instance(args)?;
@@ -495,6 +520,130 @@ impl Card {
         self.finish()?;
         let model =
             Mosfet::new(&spec, instance.temperature).ok_or("a parameter is out of range")?;
-        Ok((MosfetParts { model, series }, uncharged))
+        Ok((
+            MosfetParts {
+                model: MosfetModel::Level1(model),
+                series,
+            },
+            uncharged,
+        ))
+    }
+
+    /// Build a SPICE `LEVEL=55` EKV 2.6 (+ optional Cryo-CMOS) MOSFET with exact Ward–Dutton
+    /// intrinsic and overlap charges (`uncharged = None`).
+    fn mosfet_ekv(
+        &self,
+        polarity: Polarity,
+        args: &Arguments,
+        setting: &Setting,
+    ) -> Result<(MosfetParts, Uncharged), String> {
+        let find = |names: &[&str]| self.fields.find(names);
+        let get = |names: &[&str], default: f64| find(names).map(|v| v.unwrap_or(default));
+        let instance = setting.instance(args)?;
+        let fields = &args.fields;
+        let size = |name: &str| {
+            let model = get(&[name], 1e-4)?;
+            let value = fields.find(&[name])?.unwrap_or(model);
+            Ok::<_, String>(value)
+        };
+        let (width, length) = (size("w")?, size("l")? - 2. * get(&["ld"], 0.)?);
+        if !(width.is_finite() && width > 0. && length.is_finite() && length > 0.) {
+            return Err("W and the effective L must be positive".into());
+        }
+        let own = |name: &str, default: f64| fields.find(&[name]).map(|v| v.unwrap_or(default));
+        let squares = [own("nrd", 1.)?, own("nrs", 1.)?];
+        for name in ["as", "ad", "pd", "ps"] {
+            own(name, 0.)?;
+        }
+        fields.finish()?;
+
+        let oxide = get(&["tox"], 0.)?;
+        if !(oxide.is_finite() && oxide >= 0.) {
+            return Err("TOX must be non-negative".into());
+        }
+        let cox_override = get(&["cox"], 0.)?;
+        if !(cox_override.is_finite() && cox_override >= 0.) {
+            return Err("COX must be non-negative".into());
+        }
+        let c_ox_per_area = if oxide > 0. {
+            OXIDE * VACUUM_PERMITTIVITY.into_base() / oxide
+        } else {
+            cox_override
+        };
+        let mobility = get(&["uo", "u0"], 600.)?;
+        if !(mobility.is_finite() && mobility > 0.) {
+            return Err("UO must be positive".into());
+        }
+        let gain_per_sq = match find(&["kp"])? {
+            Some(kp) => kp,
+            // Mobility in SPICE is in cm^2 / (V s).
+            None if c_ox_per_area > 0. => mobility * 1e-4 * c_ox_per_area,
+            None => 2e-5,
+        };
+        let default_vto = match polarity {
+            Polarity::N => 0.5,
+            Polarity::P => -0.5,
+        };
+        let vto_raw = get(&["vto", "vt0"], default_vto)?;
+        let threshold_mag = match polarity {
+            Polarity::N => vto_raw,
+            Polarity::P => -vto_raw,
+        };
+        let gamma = get(&["gamma"], 0.5)?;
+        if !(gamma.is_finite() && gamma >= 0.) {
+            return Err("GAMMA must be non-negative".into());
+        }
+        let phi = get(&["phi"], 0.7)?;
+        let lambda = get(&["lambda"], 0.)?;
+        let cgso = get(&["cgso"], 0.)?;
+        let cgdo = get(&["cgdo"], 0.)?;
+        if !(cgso.is_finite() && cgso >= 0. && cgdo.is_finite() && cgdo >= 0.) {
+            return Err("CGSO and CGDO must be non-negative".into());
+        }
+
+        let sheet = get(&["rsh"], 0.)?;
+        let mut series = [find(&["rd"])?, find(&["rs"])?];
+        for (resistance, squares) in series.iter_mut().zip(squares) {
+            *resistance = Some(resistance.unwrap_or(sheet * squares) / instance.scale);
+        }
+        let series = series.map(Option::unwrap_or_default);
+        if !series.iter().all(|r| r.is_finite() && *r >= 0.) {
+            return Err("RD, RS or RSH is out of range".into());
+        }
+
+        let cryo = CryoCmosParams {
+            t_ref: self.reference(setting)?,
+            subthreshold_floor_temp: ThermodynamicTemperature::from_base(get(&["t0"], 0.)?),
+            threshold_shift_0k: ElectricPotential::from_base(get(&["dvtcryo"], 0.)?),
+            mobility_exponent: Dimensionless::from_base(get(&["amu"], 0.)?),
+            coulomb_crossover_temp: ThermodynamicTemperature::from_base(get(&["tcoul"], 0.)?),
+        };
+
+        let c_ox_tot = c_ox_per_area * width * length * instance.scale;
+        let c_gso = cgso * width * instance.scale;
+        let c_gdo = cgdo * width * instance.scale;
+
+        let spec = EkvSpec {
+            polarity,
+            threshold: ElectricPotential::from_base(threshold_mag),
+            gain: ChannelGain::from_base(gain_per_sq * width / length * instance.scale),
+            body_gamma_sqrt_v: gamma,
+            surface_potential: ElectricPotential::from_base(phi),
+            modulation: PerVolt::from_base(lambda),
+            oxide_capacitance: Capacitance::from_base(c_ox_tot),
+            overlap_capacitance: Capacitance::from_base(0.0),
+            cryo,
+        };
+        self.finish()?;
+        let model = EkvMosfet::new(&spec, instance.temperature)
+            .and_then(|m| m.with_overlap_capacitances(c_gso, c_gdo))
+            .ok_or("a LEVEL=55 EKV parameter is out of range")?;
+        Ok((
+            MosfetParts {
+                model: MosfetModel::Ekv(model),
+                series,
+            },
+            None,
+        ))
     }
 }

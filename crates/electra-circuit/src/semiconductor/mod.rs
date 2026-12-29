@@ -17,6 +17,7 @@ mod bipolar;
 mod channel;
 mod charge;
 mod diode;
+mod ekv;
 mod model;
 mod mosfet;
 mod nmos;
@@ -29,6 +30,7 @@ pub use aequitas::systems::si::quantities::{ElectricCharge, ThermodynamicTempera
 pub use bipolar::{Bipolar, BipolarCharge, BipolarPoint, BipolarSpec};
 pub use charge::{ChargePoint, Depletion, DepletionSpec};
 pub use diode::{DiodePoint, JunctionDiode};
+pub use ekv::{CryoCmosParams, EkvMosfet, EkvPoint, EkvSpec};
 pub use model::DiodeModel;
 pub use mosfet::{Mosfet, MosfetPoint, MosfetSpec};
 pub use nmos::{LongChannelNmos, NmosPoint};

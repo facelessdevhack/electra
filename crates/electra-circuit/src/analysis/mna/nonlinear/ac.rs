@@ -31,7 +31,7 @@ pub enum AcExcitation {
 
 /// Coefficient of the equations. The rows are normalized, the unknowns are too.
 #[derive(Clone, Copy)]
-pub(super) struct Stamp {
+pub(crate) struct Stamp {
     pub row: u32,
     pub column: u32,
     /// Conductance part.
@@ -68,16 +68,16 @@ pub(super) struct Stamp {
 /// # Ok::<(), Box<dyn std::error::Error>>(())
 /// ```
 pub struct SmallSignal<'c, 'm> {
-    pub(super) net: &'c NonlinearCircuit<'m>,
+    pub(crate) net: &'c NonlinearCircuit<'m>,
     pub(super) dc: NonlinearPoint<'c>,
     limits: MnaOptions,
-    pub(super) stamps: Vec<Stamp>,
+    pub(crate) stamps: Vec<Stamp>,
     /// Volt or ampere for one unit of each unknown, and ampere or volt for that of each row.
-    pub(super) units: [Vec<f64>; 2],
+    pub(crate) units: [Vec<f64>; 2],
     /// Nodes with the reference and with those inside the devices.
-    pub(super) nodes: usize,
+    pub(crate) nodes: usize,
     /// Voltage-defined branch of each part that has one.
-    pub(super) branches: Vec<Option<usize>>,
+    pub(crate) branches: Vec<Option<usize>>,
     sources: Vec<Complex64>,
 }
 
@@ -189,6 +189,7 @@ impl<'c, 'm> SmallSignal<'c, 'm> {
         stamp_devices(&open.diodes, &volts, leakage, &mut add)
             .and_then(|()| stamp_devices(&open.bipolars, &volts, leakage, &mut add))
             .and_then(|()| stamp_devices(&open.mosfets, &volts, leakage, &mut add))
+            .and_then(|()| stamp_devices(&open.ekv_mosfets, &volts, leakage, &mut add))
             .and_then(|()| stamp_devices(&open.power_mosfets, &volts, leakage, &mut add))
             .and_then(|()| stamp_behaviorals(&open.behaviorals, &volts, &mut add))
             .ok_or(MnaError::Arithmetic)?;
@@ -213,6 +214,50 @@ impl<'c, 'm> SmallSignal<'c, 'm> {
     #[must_use]
     pub fn dc(&self) -> &NonlinearPoint<'c> {
         &self.dc
+    }
+
+    /// Active MOSFET (`EkvMosfet` and Level-1 `Mosfet`) DC channel terms
+    /// `(device_name, drain_node, source_node, channel_current, beta)` for single-solve
+    /// DC adjoint sensitivity `dV_out / d(beta) = -(lambda_D - lambda_S) * I_D / beta`.
+    pub(crate) fn mosfet_dc_beta_terms(&self) -> Vec<(String, usize, usize, f64, f64)> {
+        let closed = &self.net.net;
+        let v_dc = |node: usize| -> f64 {
+            if node == 0 {
+                0.0
+            } else {
+                self.dc
+                    .voltage(closed.circuit.names.get(node))
+                    .map_or(0.0, |v| v.into_base())
+            }
+        };
+        let dev_name = |at: usize| {
+            let device = closed.ends.partition_point(|end| *end < at);
+            closed.names.get(device).to_owned()
+        };
+        let mut terms = Vec::with_capacity(closed.mosfets.len() + closed.ekv_mosfets.len());
+        for m in &closed.mosfets {
+            let [d, g, b, s] = m.nodes;
+            let vs = v_dc(s);
+            let beta = m.model.effective_gain();
+            if beta > 0.0
+                && let Some([channel, _]) =
+                    m.model.evaluate([v_dc(g) - vs, v_dc(d) - vs, v_dc(b) - vs])
+            {
+                terms.push((dev_name(m.at), d, s, channel[0], beta));
+            }
+        }
+        for m in &closed.ekv_mosfets {
+            let [d, g, b, s] = m.nodes;
+            let vs = v_dc(s);
+            let beta = m.model.effective_gain().into_base();
+            if beta > 0.0 {
+                let raw = m
+                    .model
+                    .evaluate_raw([v_dc(g) - vs, v_dc(d) - vs, v_dc(b) - vs]);
+                terms.push((dev_name(m.at), d, s, raw.id, beta));
+            }
+        }
+        terms
     }
 
     /// Set the phasor of an independent source, found without regard to ASCII case. Every
@@ -254,6 +299,51 @@ impl<'c, 'm> SmallSignal<'c, 'm> {
     /// Solve at one frequency. [`SmallSignal::sweep`] is faster for many.
     pub fn solve(&self, frequency: Frequency) -> Result<SmallSignalPoint<'_>, NonlinearError> {
         self.at(&mut self.work()?, frequency)
+    }
+
+    /// Solve at one frequency with a single temporarily applied source excitation, returning
+    /// the physical unknown vector (reference first, then nodes, then voltage/inductor branches).
+    pub(crate) fn solve_with_single_source(
+        &self,
+        name: &str,
+        excitation: AcExcitation,
+        frequency: Frequency,
+    ) -> Result<Vec<Complex64>, NonlinearError> {
+        let circuit = &self.net.net.circuit;
+        let fault = |reason: &str| Err(NonlinearError::Source(format!("{name}: {reason}")));
+        let Some(at) = position(circuit.part_names.iter(), name) else {
+            return fault("no such source");
+        };
+        let phasor = match (circuit.parts[at].element, excitation) {
+            (Element::Voltage { .. }, AcExcitation::Voltage(v)) => v.into_base(),
+            (Element::Current { .. }, AcExcitation::Current(i)) => i.into_base(),
+            (Element::Voltage { .. }, _) => return fault("a voltage source takes a voltage"),
+            (Element::Current { .. }, _) => return fault("a current source takes a current"),
+            _ => return fault("not an independent source"),
+        };
+        if !phasor.is_finite() {
+            return fault("the phasor must be finite");
+        }
+        let mut temp_sources = vec![ZERO; self.sources.len()];
+        temp_sources[at] = phasor;
+        let tmp = SmallSignal {
+            net: self.net,
+            dc: NonlinearPoint {
+                linear: crate::analysis::mna::MnaPoint::new(&self.net.net.circuit),
+                names: self.dc.names,
+                ends: self.dc.ends,
+                currents: Vec::new(),
+            },
+            limits: self.limits,
+            stamps: self.stamps.clone(),
+            units: self.units.clone(),
+            nodes: self.nodes,
+            branches: self.branches.clone(),
+            sources: temp_sources,
+        };
+        let mut work = tmp.work()?;
+        let pt = tmp.at(&mut work, frequency)?;
+        Ok(pt.solution)
     }
 
     /// Solve at several frequencies. They share one order of elimination.

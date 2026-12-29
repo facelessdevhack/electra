@@ -159,6 +159,11 @@ impl SmallSignal<'_, '_> {
             if let Element::Resistor { branch } = part.element {
                 let g = open.circuit.branches[branch].conductance.into_base();
                 let raw_name = open.circuit.part_names.get(idx);
+                // `behavioral_voltage` synthesizes an internal 1 Ω `#load` resistor as a
+                // mathematical voltage buffer; it is not a physical thermal noise source.
+                if raw_name.ends_with("#load") {
+                    continue;
+                }
                 let label = if raw_name.is_empty() {
                     let (at, what) = leads.next().ok_or(MnaError::Arithmetic)?;
                     format!("{}:{what}", name(at))
@@ -250,11 +255,32 @@ impl SmallSignal<'_, '_> {
                 add(m.at, "flicker", ends, 0., kf * id.powf(af));
             }
         }
+        for m in &open.ekv_mosfets {
+            let across = m.nodes.map(|n| open_volts[n] - open_volts[m.nodes[3]]);
+            let load = m.model.load(&across).ok_or(MnaError::Arithmetic)?;
+            let ends = [m.nodes[0], m.nodes[3]];
+            // EKV channel thermal noise: 4 k_B T * gamma_n * (g_m + g_ds) with gamma_n = 2/3
+            // (reduces smoothly to 4 k_B T g_ds in triode/zero-bias and 8/3 k_B T g_m in saturation).
+            let g_noise = load.slope[0][1].abs().max(1.5 * load.slope[0][0].abs());
+            add(m.at, "ch_th", ends, channel * g_noise, 0.);
+            let id = load.current[0].abs();
+            if id > 0.
+                && let Some((kf, af)) = lookup_flicker(name(m.at))
+            {
+                add(m.at, "flicker", ends, 0., kf * id.powf(af));
+            }
+        }
         for (m, at) in open.power_mosfets.iter().zip(power()) {
             let across = m.nodes.map(|n| open_volts[n] - open_volts[m.nodes[2]]);
             let load = m.model.load(&across).ok_or(MnaError::Arithmetic)?;
             let ends = [m.nodes[0], m.nodes[2]];
             add(at, "ch_th", ends, channel * load.slope[0][1].abs(), 0.);
+            let id = load.current[0].abs();
+            if id > 0.
+                && let Some((kf, af)) = lookup_flicker(name(at))
+            {
+                add(at, "flicker", ends, 0., kf * id.powf(af));
+            }
         }
 
         // Build transposed real-block sparse pattern: (G + jωC)^T -> swaps row & column.
@@ -342,13 +368,23 @@ impl SmallSignal<'_, '_> {
             });
         }
 
-        // Trapezoidal integration over sorted frequency points for RMS voltage noise.
+        // Trapezoidal integration over frequency-sorted points for RMS voltage noise,
+        // preserving caller order in `points` while handling unsorted sweeps accurately.
+        let mut order_idx: Vec<usize> = (0..points.len()).collect();
+        order_idx.sort_by(|&a, &b| {
+            points[a]
+                .frequency
+                .into_base()
+                .total_cmp(&points[b].frequency.into_base())
+        });
         let mut integral = 0.;
-        for pair in points.windows(2) {
-            let f0 = pair[0].frequency.into_base();
-            let f1 = pair[1].frequency.into_base();
+        for pair in order_idx.windows(2) {
+            let p0 = &points[pair[0]];
+            let p1 = &points[pair[1]];
+            let f0 = p0.frequency.into_base();
+            let f1 = p1.frequency.into_base();
             if f1 > f0 {
-                integral += 0.5 * (f1 - f0) * (pair[0].output_psd_v2_hz + pair[1].output_psd_v2_hz);
+                integral += 0.5 * (f1 - f0) * (p0.output_psd_v2_hz + p1.output_psd_v2_hz);
             }
         }
         Ok(NoiseSummary {

@@ -234,6 +234,9 @@ impl Mosfet {
     pub(crate) fn sign(&self) -> f64 {
         self.sign
     }
+    pub(crate) fn effective_gain(&self) -> f64 {
+        self.gain
+    }
     pub(crate) fn threshold(&self) -> f64 {
         self.threshold
     }
