@@ -3,6 +3,7 @@
 //! [`Circuit::dc_sweep`] to stream a DC transfer curve. [`Circuit::operating_point_mna`]
 //! and [`Circuit::dc_sweep_mna`] select the full nodal and branch-current system.
 mod analysis;
+pub mod components;
 mod constraints;
 mod device;
 pub mod mems;

@@ -14,10 +14,12 @@ use aequitas::systems::si::constants::{BOLTZMANN_CONSTANT, ELEMENTARY_CHARGE};
 use aequitas::systems::si::quantities::TemperatureDifference;
 use std::ops::Div;
 mod bipolar;
+mod bipolar_hybrid;
 mod channel;
 mod charge;
 mod diode;
 mod ekv;
+mod fet_families;
 mod model;
 mod mosfet;
 mod nmos;
@@ -28,9 +30,18 @@ mod root;
 mod temperature;
 pub use aequitas::systems::si::quantities::{ElectricCharge, ThermodynamicTemperature};
 pub use bipolar::{Bipolar, BipolarCharge, BipolarPoint, BipolarSpec};
+pub use bipolar_hybrid::{
+    AvalancheBipolar, DarlingtonPair, HbtTechnology, Phototransistor, SchottkyBipolar, SziklaiPair,
+    Ujt, build_hbt, hbt_spec,
+};
 pub use charge::{ChargePoint, Depletion, DepletionSpec};
 pub use diode::{DiodePoint, JunctionDiode};
 pub use ekv::{CryoCmosParams, EkvMosfet, EkvPoint, EkvSpec};
+pub use fet_families::{
+    CascodeGan, DualGateMosfet, Fefet, FetPoint, FloatingGateMosfet, GrapheneFet, Hemt, HemtSpec,
+    HemtTechnology, Igbt, IgbtArchitecture, IgbtSpec, IsfetBioFet, Jfet, JfetKind, JfetSpec,
+    MosfetArchitecture, SingleElectronTransistor, Tfet, ThinFilmFet,
+};
 pub use model::DiodeModel;
 pub use mosfet::{Mosfet, MosfetPoint, MosfetSpec};
 pub use nmos::{LongChannelNmos, NmosPoint};
