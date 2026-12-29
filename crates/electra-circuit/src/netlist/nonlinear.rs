@@ -15,10 +15,10 @@ use super::{
 };
 use crate::analysis::ac_spec::AcSpec;
 use crate::analysis::mna::nonlinear::{
-    AcExcitation, FlickerNoise, HarmonicBalancePoint, HarmonicBalanceSpec, InitialConditions,
-    NewtonOptions, NoiseSpec, NoiseSummary, NonlinearCircuit, NonlinearError, NonlinearPoint,
-    PoleZeroResult, PoleZeroSpec, ShootingResult, ShootingSpec, SmallSignal, SmallSignalPoint,
-    TransientAccuracy, TwoToneHbPoint, TwoToneHbSpec,
+    AcExcitation, AddedNoise, FlickerNoise, HarmonicBalancePoint, HarmonicBalanceSpec,
+    InitialConditions, NewtonOptions, NoiseSpec, NoiseSummary, NonlinearCircuit, NonlinearError,
+    NonlinearPoint, PoleZeroResult, PoleZeroSpec, ShootingResult, ShootingSpec, SmallSignal,
+    SmallSignalPoint, TransientAccuracy, TwoToneHbPoint, TwoToneHbSpec,
 };
 use crate::semiconductor::{Bipolar, DiodeModel, EkvMosfet, Mosfet, ThermodynamicTemperature};
 use crate::{
@@ -1551,7 +1551,11 @@ impl NonlinearDeck {
     ) -> Result<NoiseSummary, NonlinearError> {
         let net = self.build()?;
         let ss = net.small_signal(options)?;
-        ss.noise_sweep_with_flicker(spec, &self.flicker, frequencies)
+        let added = AddedNoise {
+            flicker: &self.flicker,
+            generators: &[],
+        };
+        ss.noise_sweep_with(spec, &added, frequencies)
     }
 }
 

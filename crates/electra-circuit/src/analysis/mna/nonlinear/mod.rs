@@ -42,7 +42,9 @@ pub use error::NonlinearError;
 pub use hb::{
     HarmonicBalancePoint, HarmonicBalanceSpec, HbExcitation, TwoToneHbPoint, TwoToneHbSpec,
 };
-pub use noise::{FlickerNoise, NoisePoint, NoiseSpec, NoiseSummary};
+pub use noise::{
+    AddedNoise, FlickerNoise, InputNoise, NoiseGenerator, NoisePoint, NoiseSpec, NoiseSummary,
+};
 pub use pnoise::{
     IsfPhaseNoiseSpec, PeriodicNoiseOrbit, PhaseNoisePoint, PhaseNoiseResult, PnoiseError,
     PnoisePoint, isf_phase_noise, leeson_phase_noise, solve_pnoise_conversion_matrix,

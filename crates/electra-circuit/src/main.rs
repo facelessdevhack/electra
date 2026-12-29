@@ -1,6 +1,7 @@
 //! Command-line DC operating-point, transfer and transient analysis.
 mod cli;
 use cli::{Mode, Request, Solver};
+use electra_circuit::nonlinear::InputNoise;
 use electra_circuit::{
     DcRawPoint, DcResult, ElectricCurrent, ElectricPotential, RawFile, SourceValue, Transient,
     direct::SparseLu,
@@ -184,9 +185,13 @@ fn write_noise(
     for pt in &noise.points {
         let f = pt.frequency.into_base();
         let inoise = pt
-            .input_referred_psd_v2_hz
+            .input
+            .map(|noise| match noise {
+                InputNoise::Voltage(density) => density.into_base(),
+                InputNoise::Current(density) => density.into_base(),
+            })
             .map_or_else(String::new, |v| format!("{v:.12e}"));
-        writeln!(out, "{f:.12e},{:.12e},{inoise}", pt.output_psd_v2_hz)?;
+        writeln!(out, "{f:.12e},{:.12e},{inoise}", pt.output.into_base())?;
     }
     writeln!(
         out,
