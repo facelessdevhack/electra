@@ -7,7 +7,8 @@ use super::{
     MnaError, NonlinearError, SmallSignal,
     ac::{position, two_sum},
 };
-use crate::Element;
+use crate::{Dimensionless, ElectricalImpedance, Element};
+use aequitas::systems::si::quantities::{AngularFrequency, Frequency};
 use electra_ac::Complex64;
 use std::f64::consts::TAU;
 
@@ -22,34 +23,77 @@ pub struct PoleZeroSpec {
     pub output_negative: Option<String>,
 }
 
+/// DC transfer gain of [`PoleZeroResult`], typed by input source kind.
+///
+/// ```compile_fail
+/// use electra_circuit::ElectricalImpedance;
+/// use electra_circuit::nonlinear::DcGain;
+/// use electra_circuit::Dimensionless;
+/// let g = DcGain::VoltageGain(Dimensionless::from_base(1.0));
+/// let _: ElectricalImpedance = g.voltage_gain().unwrap();
+/// ```
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum DcGain {
+    /// Dimensionless voltage-to-voltage gain (`V/V`) for an independent voltage source input.
+    VoltageGain(Dimensionless),
+    /// Transimpedance (`V/A` = `Ω`) for an independent current source input.
+    Transimpedance(ElectricalImpedance),
+}
+
+impl DcGain {
+    /// Dimensionless voltage gain when the input is a voltage source.
+    #[must_use]
+    pub fn voltage_gain(self) -> Option<Dimensionless> {
+        match self {
+            Self::VoltageGain(g) => Some(g),
+            Self::Transimpedance(_) => None,
+        }
+    }
+
+    /// Transimpedance when the input is a current source.
+    #[must_use]
+    pub fn transimpedance(self) -> Option<ElectricalImpedance> {
+        match self {
+            Self::Transimpedance(z) => Some(z),
+            Self::VoltageGain(_) => None,
+        }
+    }
+}
+
 /// Finite poles, zeros, and DC gain of a linearized small-signal transfer function.
 #[derive(Clone, Debug, PartialEq)]
 pub struct PoleZeroResult {
     /// Finite poles in `rad/s`.
-    pub poles: Vec<Complex64>,
+    pub poles: Vec<AngularFrequency<Complex64>>,
     /// Finite zeros in `rad/s`.
-    pub zeros: Vec<Complex64>,
-    /// DC gain `H(0)` when the DC system matrix `G` is nonsingular.
-    pub dc_gain: Option<f64>,
+    pub zeros: Vec<AngularFrequency<Complex64>>,
+    /// DC gain `H(0)` when the DC system matrix `G` is nonsingular, typed by input source kind.
+    pub dc_gain: Option<DcGain>,
 }
 
 impl PoleZeroResult {
     /// True if all finite poles lie strictly in the open left half-plane (`Re(p) < 0`).
     #[must_use]
     pub fn is_stable(&self) -> bool {
-        self.poles.iter().all(|p| p.re < 0.)
+        self.poles.iter().all(|p| p.into_base().re < 0.)
     }
 
     /// Finite poles converted to cyclic frequency `s / (2π)`.
     #[must_use]
-    pub fn poles_hz(&self) -> Vec<Complex64> {
-        self.poles.iter().map(|&p| p / TAU).collect()
+    pub fn poles_hz(&self) -> Vec<Frequency<Complex64>> {
+        self.poles
+            .iter()
+            .map(|&p| Frequency::from_base(p.into_base() / TAU))
+            .collect()
     }
 
     /// Finite zeros converted to cyclic frequency `s / (2π)`.
     #[must_use]
-    pub fn zeros_hz(&self) -> Vec<Complex64> {
-        self.zeros.iter().map(|&z| z / TAU).collect()
+    pub fn zeros_hz(&self) -> Vec<Frequency<Complex64>> {
+        self.zeros
+            .iter()
+            .map(|&z| Frequency::from_base(z.into_base() / TAU))
+            .collect()
     }
 }
 
@@ -77,6 +121,7 @@ impl SmallSignal<'_, '_> {
         })?;
         let part = &circuit.parts[at];
         // Row and value of the input, in the units of the rows.
+        let is_voltage_input = matches!(part.element, Element::Voltage { .. });
         let input = match (part.element, self.branches[at]) {
             (Element::Voltage { .. }, Some(branch)) => [(self.nodes + branch, 1.), (0, 0.)],
             (Element::Current { .. }, _) => [(part.positive, -1.), (part.negative, 1.)],
@@ -148,11 +193,16 @@ impl SmallSignal<'_, '_> {
             let [[full, sign], [network, other]] =
                 [&full, &network].map(|pencil| pencil.steady_determinant());
             let gain = sign * other * (full - network).exp();
-            Some(if zeros.contains(&ZERO) { 0. } else { gain })
+            let raw = if zeros.contains(&ZERO) { 0. } else { gain };
+            Some(if is_voltage_input {
+                DcGain::VoltageGain(Dimensionless::from_base(raw))
+            } else {
+                DcGain::Transimpedance(ElectricalImpedance::from_base(raw))
+            })
         };
         Ok(PoleZeroResult {
-            poles,
-            zeros,
+            poles: poles.into_iter().map(AngularFrequency::from_base).collect(),
+            zeros: zeros.into_iter().map(AngularFrequency::from_base).collect(),
             dc_gain,
         })
     }

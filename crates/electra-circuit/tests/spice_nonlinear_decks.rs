@@ -823,3 +823,31 @@ fn hostile_and_ambiguous_decks_end_with_an_error() {
     let signs = format!("R1 d 0 {{{}1k}}", "-".repeat(200_000));
     assert!(parse_nonlinear(&deck(&signs)).is_ok());
 }
+
+#[test]
+fn zener_breakdown_diode_deck_regulates_reverse_voltage() {
+    // Issue #183: verify deck-level .model D(... BV=... IBV=... NBV=...) in reverse breakdown.
+    let deck = "\
+Zener regulator
+V1 in 0 12
+R1 in z 1k
+DZ 0 z ZMOD
+.model ZMOD D(IS=1e-14 N=1 BV=5.1 IBV=5m NBV=1.5)
+.end
+";
+    let pt = parse_nonlinear(deck)
+        .unwrap()
+        .operating_point(NewtonOptions::default())
+        .unwrap();
+    let vz = pt
+        .volts
+        .iter()
+        .find(|(n, _)| n.as_ref() == "z")
+        .unwrap()
+        .1
+        .into_base();
+    assert!(
+        (4.9..5.3).contains(&vz),
+        "expected reverse-biased zener node near 5.1 V, got {vz}"
+    );
+}

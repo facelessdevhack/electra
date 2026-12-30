@@ -4,12 +4,11 @@ use super::{MnaError, NonlinearError, SmallSignal, ac::position};
 use crate::analysis::mna::direct::sparse::{Pattern, Replay};
 use crate::semiconductor::ThermodynamicTemperature;
 use crate::{ElectricPotential, Element};
-use aequitas::systems::si::quantities::{CurrentNoisePsd, VoltageNoisePsd};
+use aequitas::systems::si::quantities::{AngularFrequency, CurrentNoisePsd, VoltageNoisePsd};
 use aequitas::systems::si::spectral::{
     CurrentAmplitudeSpectralDensity, VoltageAmplitudeSpectralDensity,
 };
 use electra_ac::{Complex64, Frequency};
-use std::f64::consts::TAU;
 
 const K_B: f64 = *aequitas::systems::si::constants::BOLTZMANN_CONSTANT.as_base();
 const Q_E: f64 = *aequitas::systems::si::constants::ELEMENTARY_CHARGE.as_base();
@@ -452,7 +451,7 @@ impl SmallSignal<'_, '_> {
             if !(f_hz.is_finite() && f_hz >= 0.) {
                 return Err(MnaError::InvalidOptions.into());
             }
-            let omega = TAU * f_hz;
+            let omega = AngularFrequency::from_frequency(freq).into_base();
             pattern.clear();
             for st in &self.stamps {
                 let moving = omega * st.moving;

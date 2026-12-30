@@ -57,7 +57,7 @@ const STILL: [f64; 2] = [2e-15, 1e-14];
 /// Rounding of one term of the product with a state map.
 const TERM: f64 = 4. * f64::EPSILON;
 /// Longest step in the same units. A longer one divides by rounding that `REST` missed.
-const LEAP: f64 = 1e10;
+pub(super) const LEAP: f64 = 1e10;
 /// Largest number of steps between two enclosing states.
 const HALVINGS: usize = 200;
 /// Share of the way before a periodic state at which it is tested to be the first one.
@@ -289,6 +289,15 @@ fn kept(rows: &[Entry], n: usize, width: usize) -> Vec<Vec<f64>> {
         .collect()
 }
 
+/// Whether the rows left over after elimination hold only rounding on their right side.
+pub(super) fn consistent(rows: &[Entry], rank: usize, width: usize, rounding: f64) -> bool {
+    let least = STILL[0].max(rounding);
+    let still = |b: &Entry| b.value.abs() <= least.max(STILL[1] * b.term);
+    rows[rank * width..]
+        .chunks_exact(width)
+        .all(|row| still(&row[width - 1]))
+}
+
 impl<'a, const N: usize> Lap<'a, N> {
     /// The lap as a pattern in its periodic state, reached from `start`.
     pub(super) fn into_orbit(self, start: &[f64; N], period: Time) -> Orbit<'a, N> {
@@ -317,12 +326,7 @@ impl<'a, const N: usize> Lap<'a, N> {
         }
         self.keep(&mut rows, N, width);
         let (step, rank) = eliminate(&mut rows, N);
-        let least = STILL[0].max(rounding);
-        let still = |b: &Entry| b.value.abs() <= least.max(STILL[1] * b.term);
-        if !rows[rank * width..]
-            .chunks_exact(width)
-            .all(|row| still(&row[N]))
-        {
+        if !consistent(&rows, rank, width, rounding) {
             return None;
         }
         let near = step.iter().all(|s| s.abs() <= LEAP);
@@ -394,7 +398,7 @@ impl<'a, const N: usize> Lap<'a, N> {
     /// Whether a step is so short that the orbit is as close as rounding allows. A state that
     /// should be zero holds the rounding of the others, which can change by its full size from
     /// lap to lap.
-    fn exhausted(&self, step: &[f64; N]) -> bool {
+    pub(super) fn exhausted(&self, step: &[f64; N]) -> bool {
         let [own, reach] = &self.sizes;
         (0..N).all(|i| step[i].abs() <= (CLOSED * own[i]).max(ROUNDING * reach[i]))
     }

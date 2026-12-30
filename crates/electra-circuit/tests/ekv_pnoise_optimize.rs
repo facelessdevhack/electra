@@ -8,7 +8,7 @@ use aequitas::systems::si::quantities::{
 use electra_ac::Complex64;
 use electra_circuit::nonlinear::{
     AcExcitation, HarmonicBalanceSpec, HbExcitation, IsfPhaseNoiseSpec, NewtonOptions, NoiseSpec,
-    NonlinearCircuit, PeriodicNoiseOrbit, isf_phase_noise, leeson_phase_noise,
+    NonlinearCircuit, PeriodicNoiseOrbit, PnoiseError, isf_phase_noise, leeson_phase_noise,
     solve_pnoise_conversion_matrix,
 };
 use electra_circuit::optimize::{
@@ -227,6 +227,22 @@ fn pnoise_conversion_matrix_and_isf_leeson_phase_noise() {
     .unwrap();
     assert!(leeson.points[1].ssb_dbc_hz < leeson.points[0].ssb_dbc_hz);
     assert!(leeson.rms_timing_jitter.into_base() > 0.0);
+
+    // Issue #305 regression: negative current noise PSD must be rejected.
+    let bad_orbit = PeriodicNoiseOrbit {
+        fundamental: Frequency::from_base(1e6),
+        conductance_s: vec![g0; n_pts],
+        capacitance_f: vec![c0; n_pts],
+        current_noise_psd_a2_hz: {
+            let mut s = vec![4.0 * kb * t * g0; n_pts];
+            s[0] = -1e-24;
+            s
+        },
+    };
+    assert_eq!(
+        solve_pnoise_conversion_matrix(&bad_orbit, 4, &[Frequency::from_base(1e3)]).unwrap_err(),
+        PnoiseError::InvalidParameter
+    );
 }
 
 #[test]

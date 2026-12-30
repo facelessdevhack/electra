@@ -267,3 +267,106 @@ fn pattern_without_time_is_refused() {
     let found = circuit.timed(&none, circuit.rest());
     assert_eq!(found.err(), Some(CircuitError::Aims));
 }
+
+#[test]
+fn timed_rejects_slow_steady_drift_like_periodic() {
+    // Issue #287: 12 V buck converter (100 uH, 100 uF, 3 ohm, 10 us period) beside an isolated
+    // 100 pF capacitor charged by a constant current source producing `dv_per_pattern` per 10 us.
+    let period = 10e-6_f64;
+    let c_drift = 100e-12_f64;
+    for dv in [1e-9, 5e-9, 1e-8] {
+        let mut net = SwitchedNetlist::new();
+        let [vin, sw_node, vout, vdrift] = std::array::from_fn(|_| net.node());
+        net.voltage(vin, GROUND, volt(12.)).unwrap();
+        let high = net.switch(vin, sw_node, ohm(0.05)).unwrap();
+        net.diode(GROUND, sw_node, volt(0.5), ohm(0.05)).unwrap();
+        net.inductor(sw_node, vout, Inductance::from_base(100e-6))
+            .unwrap();
+        net.capacitor(vout, GROUND, Capacitance::from_base(100e-6))
+            .unwrap();
+        net.resistor(vout, GROUND, ohm(3.)).unwrap();
+        // Isolated drifting capacitor charged by I = C * dV / T.
+        let i_drift = electra_circuit::ElectricCurrent::from_base(c_drift * dv / period);
+        net.current(GROUND, vdrift, i_drift).unwrap();
+        net.capacitor(vdrift, GROUND, Capacitance::from_base(c_drift))
+            .unwrap();
+
+        let circuit = net.prepare::<3>().unwrap();
+        let on = circuit.gates(&[high]);
+        let off = circuit.gates(&[]);
+        let pattern = [(on.clone(), ns(0.)), (off.clone(), Time::from_base(period))];
+        let fixed_steps = [
+            (on, Time::from_base(0.5 * period)),
+            (off, Time::from_base(0.5 * period)),
+        ];
+        let aims = [Aim {
+            after: 2,
+            level: Level::Voltage(vout, GROUND, volt(5.7)),
+        }];
+        let search = Search {
+            pattern: &pattern,
+            shares: &[[1.], [-1.]],
+            aims: &aims,
+            guess: [Time::from_base(0.5 * period)],
+            reach: Time::from_base(2e-6),
+        };
+        // Compare `periodic` and `timed`: whenever `periodic` rejects the drifting state
+        // (relative drift > CLOSED = 1e-9), `timed` must also reject it instead of accepting
+        // at NEAR = 100 * CLOSED. (Drift below relative CLOSED is tracked by #292.)
+        for start in [circuit.rest(), [5.7, 1.9, 0.5], [5.7, 1.9, 1.0]] {
+            if circuit.periodic(&fixed_steps, start).is_err() {
+                assert_eq!(
+                    circuit.timed(&search, start).err(),
+                    Some(CircuitError::Times),
+                    "timed should reject drift dv={dv} start={start:?}"
+                );
+            }
+        }
+    }
+    // Specifically verify the rest-start dv=1e-9 V case from #287 is rejected by both.
+    let mut net = SwitchedNetlist::new();
+    let [vin, sw_node, vout, vdrift] = std::array::from_fn(|_| net.node());
+    net.voltage(vin, GROUND, volt(12.)).unwrap();
+    let high = net.switch(vin, sw_node, ohm(0.05)).unwrap();
+    net.diode(GROUND, sw_node, volt(0.5), ohm(0.05)).unwrap();
+    net.inductor(sw_node, vout, Inductance::from_base(100e-6))
+        .unwrap();
+    net.capacitor(vout, GROUND, Capacitance::from_base(100e-6))
+        .unwrap();
+    net.resistor(vout, GROUND, ohm(3.)).unwrap();
+    net.current(
+        GROUND,
+        vdrift,
+        electra_circuit::ElectricCurrent::from_base(c_drift * 1e-9 / period),
+    )
+    .unwrap();
+    net.capacitor(vdrift, GROUND, Capacitance::from_base(c_drift))
+        .unwrap();
+    let circuit = net.prepare::<3>().unwrap();
+    let on = circuit.gates(&[high]);
+    let off = circuit.gates(&[]);
+    let fixed_steps = [
+        (on.clone(), Time::from_base(0.5 * period)),
+        (off.clone(), Time::from_base(0.5 * period)),
+    ];
+    let pattern = [(on, ns(0.)), (off, Time::from_base(period))];
+    let aims = [Aim {
+        after: 2,
+        level: Level::Voltage(vout, GROUND, volt(5.7)),
+    }];
+    let search = Search {
+        pattern: &pattern,
+        shares: &[[1.], [-1.]],
+        aims: &aims,
+        guess: [Time::from_base(0.5 * period)],
+        reach: Time::from_base(2e-6),
+    };
+    assert_eq!(
+        circuit.periodic(&fixed_steps, circuit.rest()).err(),
+        Some(CircuitError::Periodic)
+    );
+    assert_eq!(
+        circuit.timed(&search, circuit.rest()).err(),
+        Some(CircuitError::Times)
+    );
+}

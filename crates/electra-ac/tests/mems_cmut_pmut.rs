@@ -299,6 +299,23 @@ fn pmut_circular_and_square_match_leissa_bessel_muralt_and_lamb_references() {
     let f_lamb_ref = m_water.vacuum_frequency.into_base() / (1.0 + beta_lamb).sqrt();
     assert!((m_water.loaded_frequency.into_base() - f_lamb_ref).abs() / f_lamb_ref < 1e-12);
     assert!(dev.to_bvd(water).is_ok());
+
+    // Issue #304 regression: positive density with zero sound speed must be rejected consistently.
+    let bad_fluid = PmutFluidLoad {
+        density: MassDensity::from_base(998.0),
+        sound_speed: aequitas::systems::si::quantities::Velocity::from_base(0.0),
+        double_sided: false,
+    };
+    assert_eq!(
+        dev.modal_summary(bad_fluid).unwrap_err(),
+        PmutError::InvalidFluid
+    );
+    assert_eq!(
+        dev.impedance(Frequency::from_base(1e6), bad_fluid)
+            .unwrap_err(),
+        PmutError::InvalidFluid
+    );
+    assert_eq!(dev.to_bvd(bad_fluid).unwrap_err(), PmutError::InvalidFluid);
 }
 
 #[test]

@@ -165,13 +165,21 @@ fn write_pz(
     pz: &electra_circuit::nonlinear::PoleZeroResult,
 ) -> io::Result<()> {
     writeln!(out, "stable = {}", pz.is_stable())?;
-    if let Some(gain) = pz.dc_gain {
-        writeln!(out, "dc_gain = {gain:.12e}")?;
+    match pz.dc_gain {
+        Some(electra_circuit::nonlinear::DcGain::VoltageGain(gain)) => {
+            writeln!(out, "dc_gain = {:.12e} V/V", gain.into_base())?;
+        }
+        Some(electra_circuit::nonlinear::DcGain::Transimpedance(z)) => {
+            writeln!(out, "dc_gain = {:.12e} Ohm", z.into_base())?;
+        }
+        None => {}
     }
     for (i, p) in pz.poles_hz().iter().enumerate() {
+        let p = p.into_base();
         writeln!(out, "pole_{i}_Hz = {:.12e} + j{:.12e}", p.re, p.im)?;
     }
     for (i, z) in pz.zeros_hz().iter().enumerate() {
+        let z = z.into_base();
         writeln!(out, "zero_{i}_Hz = {:.12e} + j{:.12e}", z.re, z.im)?;
     }
     Ok(())
@@ -181,7 +189,11 @@ fn write_noise(
     out: &mut impl Write,
     noise: &electra_circuit::nonlinear::NoiseSummary,
 ) -> io::Result<()> {
-    writeln!(out, "freq_Hz,onoise_V2_Hz,inoise_V2_Hz")?;
+    let inoise_header = match noise.points.iter().find_map(|pt| pt.input) {
+        Some(InputNoise::Current(_)) => "inoise_A2_Hz",
+        _ => "inoise_V2_Hz",
+    };
+    writeln!(out, "freq_Hz,onoise_V2_Hz,{inoise_header}")?;
     for pt in &noise.points {
         let f = pt.frequency.into_base();
         let inoise = pt

@@ -5,7 +5,7 @@
 //! curved parts change them on the way.
 use super::{
     CircuitError, Conduction, Level, Orbit, Run, SwitchedCircuit,
-    orbit::{CLOSED, Entry, Lap, Matrix, eliminate},
+    orbit::{CLOSED, Entry, LEAP, Lap, Matrix, consistent, eliminate},
 };
 use crate::transient::Time;
 
@@ -88,7 +88,7 @@ impl<const N: usize, const U: usize> Trial<'_, N, U> {
         aims: &[Aim; U],
         period: f64,
         rounding: f64,
-    ) -> ([f64; N], [f64; U]) {
+    ) -> Option<([f64; N], [f64; U])> {
         let unit = &self.lap.sizes[1];
         let last = &self.stops[self.stops.len() - 1];
         let width = N + U + 1;
@@ -123,11 +123,25 @@ impl<const N: usize, const U: usize> Trial<'_, N, U> {
                 row.iter_mut().for_each(|v| v.scale(size.recip()));
             }
         }
-        let (y, _) = eliminate(&mut rows, N + U);
-        (
+        let (y, rank) = eliminate(&mut rows, N + U);
+        if !consistent(&rows, rank, width, rounding) {
+            return None;
+        }
+        if !y.iter().all(|s| s.is_finite() && s.abs() <= LEAP) {
+            return None;
+        }
+        Some((
             std::array::from_fn(|i| y[i] * unit[i]),
             std::array::from_fn(|j| y[N + j] * period),
-        )
+        ))
+    }
+
+    /// Whether the full-rank Newton step is small enough that the remaining miss is rounding.
+    fn exhausted(&self, x: &[f64; N], aims: &[Aim; U], period: f64) -> bool {
+        let Some((dx, du)) = self.step(x, aims, period, 0.) else {
+            return false;
+        };
+        self.lap.exhausted(&dx) && du.iter().all(|d| d.abs() <= CLOSED * period)
     }
 }
 
@@ -228,7 +242,11 @@ impl<'a, const STATES: usize> Run<'a, STATES> {
                     continue;
                 }
                 // Rounding can stop the search just above its goal.
-                if trial.missed_by(&x) <= NEAR {
+                if trial.missed_by(&x) <= NEAR
+                    && search
+                        .period(&u)
+                        .is_some_and(|period| trial.exhausted(&x, search.aims, period))
+                {
                     break;
                 }
             }
@@ -243,7 +261,12 @@ impl<'a, const STATES: usize> Run<'a, STATES> {
             best = self.trial(search, &mut steps, &x, &u).ok();
         }
         let trial = best.ok_or(CircuitError::Times)?;
-        if trial.missed_by(&x) > NEAR || !search.set(&u, &mut steps) {
+        let accepted = trial.missed_by(&x) <= CLOSED
+            || (trial.missed_by(&x) <= NEAR
+                && search
+                    .period(&u)
+                    .is_some_and(|period| trial.exhausted(&x, search.aims, period)));
+        if !accepted || !search.set(&u, &mut steps) {
             return Err(CircuitError::Times);
         }
         let period = steps.iter().fold(Time::default(), |sum, step| sum + step.1);
@@ -268,11 +291,12 @@ impl<'a, const STATES: usize> Run<'a, STATES> {
         let period = search.period(u)?;
         let [first, all] =
             [trial.lap.rounding(), 0.].map(|rounding| trial.step(x, search.aims, period, rounding));
-        self.along(search, steps, trial, x, u, first).or_else(|| {
-            (all != first)
-                .then(|| self.along(search, steps, trial, x, u, all))
-                .flatten()
-        })
+        first
+            .and_then(|step| self.along(search, steps, trial, x, u, step))
+            .or_else(|| {
+                all.filter(|step| Some(*step) != first)
+                    .and_then(|step| self.along(search, steps, trial, x, u, step))
+            })
     }
 
     fn along<const U: usize>(
