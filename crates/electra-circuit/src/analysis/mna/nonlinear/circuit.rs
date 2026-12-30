@@ -49,6 +49,8 @@ pub(super) struct Network<'m, D, P> {
     /// End of the terminals of each device, after a leading zero.
     pub ends: Vec<usize>,
     pub diodes: Vec<Placed<D, 2>>,
+    /// Name of each diode with zero series resistance (`RS = 0`), aligned 1-to-1 with `diodes`.
+    pub ideal_diode_names: Vec<Option<String>>,
     pub bipolars: Vec<Placed<&'m Bipolar, 4>>,
     pub mosfets: Vec<Placed<&'m Mosfet, 4>>,
     pub ekv_mosfets: Vec<Placed<&'m EkvMosfet, 4>>,
@@ -143,6 +145,7 @@ impl<'m> Closed<'m> {
             names: Names::default(),
             ends: vec![0],
             diodes: Vec::with_capacity(self.diodes.len() + self.power_mosfets.len()),
+            ideal_diode_names: Vec::with_capacity(self.diodes.len() + self.power_mosfets.len()),
             bipolars: self.bipolars.clone(),
             mosfets: self.mosfets.clone(),
             ekv_mosfets: self.ekv_mosfets.clone(),
@@ -150,8 +153,8 @@ impl<'m> Closed<'m> {
             behaviorals: self.behaviorals.clone(),
         };
         let mut volts = volts.to_vec();
-        for d in &self.diodes {
-            open.charged_diode(d.nodes, d.model, &mut volts)?;
+        for (d, ideal_name) in self.diodes.iter().zip(&self.ideal_diode_names) {
+            open.charged_diode(d.nodes, d.model, ideal_name.clone(), &mut volts)?;
         }
         for p in &self.power_mosfets {
             let [drain, gate, source] = p.nodes;
@@ -177,7 +180,11 @@ impl<'m> Closed<'m> {
             } else {
                 [drain, source]
             };
-            open.charged_diode(body, p.model.body(), &mut volts)?;
+            let body_ideal_name = (p.model.body().series().into_base() == 0.).then(|| {
+                let idx = self.ends.partition_point(|&e| e <= p.at) - 1;
+                format!("{}#body", self.names.get(idx))
+            });
+            open.charged_diode(body, p.model.body(), body_ideal_name, &mut volts)?;
         }
         Some((open, volts))
     }
@@ -188,6 +195,7 @@ impl Open<'_> {
         &mut self,
         [anode, cathode]: [usize; 2],
         model: &DiodeModel,
+        ideal_name: Option<String>,
         volts: &mut Vec<f64>,
     ) -> Option<()> {
         let (nodes, model) = if model.stores() {
@@ -205,6 +213,7 @@ impl Open<'_> {
             model,
             at: 0,
         });
+        self.ideal_diode_names.push(ideal_name);
         Some(())
     }
 }
@@ -238,6 +247,7 @@ impl<'m> NonlinearCircuit<'m> {
                 names: Names::default(),
                 ends: vec![0],
                 diodes: Vec::new(),
+                ideal_diode_names: Vec::new(),
                 bipolars: Vec::new(),
                 mosfets: Vec::new(),
                 ekv_mosfets: Vec::new(),
@@ -282,6 +292,9 @@ impl<'m> NonlinearCircuit<'m> {
         let at = self.name(name, 2)?;
         let nodes = [self.node(anode), self.node(cathode)];
         self.net.diodes.push(Placed { nodes, model, at });
+        self.net
+            .ideal_diode_names
+            .push((model.series().into_base() == 0.).then(|| name.to_owned()));
         Ok(())
     }
 

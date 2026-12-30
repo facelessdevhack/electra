@@ -3,9 +3,13 @@
 //! Voltages are at the pin of the buffer, and currents are positive into the pin, as in the
 //! tables. The tables of the pullup and of the power clamp hold the voltage from the pin up to
 //! their rail, which the evaluation takes into account.
-use crate::{ElectricCurrent, ElectricPotential, ElectricalImpedance};
+use crate::{Capacitance, ElectricCurrent, ElectricPotential, ElectricalImpedance, Time};
 use std::error::Error;
 use std::fmt;
+use std::ops::Div;
+
+/// Voltage slew rate (`dV/dt`, in `V/s`).
+pub type SlewRate<T = f64> = <ElectricPotential<T> as Div<Time<T>>>::Output;
 
 /// Process/voltage/temperature corner selector in IBIS data tables.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -19,20 +23,36 @@ pub enum IbisCorner {
     Max,
 }
 
-/// Standard IBIS `(typ, min, max)` value triple.
-#[derive(Clone, Copy, Debug, Default, PartialEq)]
-pub struct IbisTriple {
+/// Standard IBIS `(typ, min, max)` value triple parameterized by physical quantity `Q`.
+///
+/// ```compile_fail
+/// use electra_ac::{Capacitance, ElectricPotential, ibis::IbisTriple};
+/// let c: IbisTriple<Capacitance> = IbisTriple::default();
+/// let _v: IbisTriple<ElectricPotential> = c;
+/// ```
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct IbisTriple<Q> {
     /// Typical value.
-    pub typ: Option<f64>,
+    pub typ: Option<Q>,
     /// Minimum value.
-    pub min: Option<f64>,
+    pub min: Option<Q>,
     /// Maximum value.
-    pub max: Option<f64>,
+    pub max: Option<Q>,
 }
 
-impl IbisTriple {
+impl<Q> Default for IbisTriple<Q> {
+    fn default() -> Self {
+        Self {
+            typ: None,
+            min: None,
+            max: None,
+        }
+    }
+}
+
+impl<Q: Copy> IbisTriple<Q> {
     /// Value of the corner itself.
-    fn own(self, corner: IbisCorner) -> Option<f64> {
+    fn own(self, corner: IbisCorner) -> Option<Q> {
         match corner {
             IbisCorner::Typ => self.typ,
             IbisCorner::Min => self.min,
@@ -42,7 +62,7 @@ impl IbisTriple {
 
     /// Retrieve the selected corner value, falling back to `typ` if `min`/`max` is `NA`.
     #[must_use]
-    pub fn get(self, corner: IbisCorner) -> Option<f64> {
+    pub fn get(self, corner: IbisCorner) -> Option<Q> {
         match corner {
             IbisCorner::Typ => self.typ,
             IbisCorner::Min => self.min.or(self.typ),
@@ -51,11 +71,11 @@ impl IbisTriple {
     }
 }
 
-/// Piecewise-linear IBIS I-V table keyed by voltage in volts.
+/// Piecewise-linear IBIS I-V table keyed by voltage.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct IbisTable {
-    /// Sorted `(voltage_V, current_A_triple)` rows.
-    pub entries: Vec<(f64, IbisTriple)>,
+    /// Sorted `(voltage, current_triple)` rows.
+    pub entries: Vec<(ElectricPotential, IbisTriple<ElectricCurrent>)>,
 }
 
 impl IbisTable {
@@ -64,7 +84,7 @@ impl IbisTable {
         let rows = self.entries.iter();
         let mut volts = rows
             .filter(|(_, t)| t.own(corner).is_some())
-            .map(|(v, _)| *v);
+            .map(|(v, _)| v.into_base());
         volts
             .next()
             .is_some_and(|first| volts.any(|volts| volts != first))
@@ -82,10 +102,13 @@ impl IbisTable {
         } else {
             IbisCorner::Typ
         };
-        let point = |(v, t): &(f64, IbisTriple)| t.own(corner).map(|current| (*v, current));
+        let point = |(v, t): &(ElectricPotential, IbisTriple<ElectricCurrent>)| {
+            t.own(corner)
+                .map(|current| (v.into_base(), current.into_base()))
+        };
         let x = voltage.into_base();
         // The two nearest points, one on each side of the voltage except at the ends.
-        let place = self.entries.partition_point(|&(v, _)| v < x);
+        let place = self.entries.partition_point(|&(v, _)| v.into_base() < x);
         let (below, above) = self.entries.split_at(place);
         let mut below = below.iter().rev().filter_map(point);
         let mut above = above.iter().filter_map(point);
@@ -104,15 +127,15 @@ impl IbisTable {
     }
 }
 
-/// Rising and falling `[Ramp]` slew-rate triples (`dV/dt` in V/s).
+/// Rising and falling `[Ramp]` slew-rate triples (`dV/dt`).
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct IbisRamp {
-    /// Rising edge `dV/dt_r` in V/s.
-    pub dv_dt_r: IbisTriple,
-    /// Falling edge `dV/dt_f` in V/s.
-    pub dv_dt_f: IbisTriple,
-    /// Load `R_load` of the edges in ohms, 50 unless the file has another.
-    pub load: f64,
+    /// Rising edge `dV/dt_r`.
+    pub dv_dt_r: IbisTriple<SlewRate>,
+    /// Falling edge `dV/dt_f`.
+    pub dv_dt_f: IbisTriple<SlewRate>,
+    /// Load `R_load` of the edges, 50 Ω unless the file has another.
+    pub load: ElectricalImpedance,
 }
 
 impl Default for IbisRamp {
@@ -120,7 +143,7 @@ impl Default for IbisRamp {
         Self {
             dv_dt_r: IbisTriple::default(),
             dv_dt_f: IbisTriple::default(),
-            load: 50.,
+            load: ElectricalImpedance::from_base(50.),
         }
     }
 }
@@ -132,18 +155,18 @@ pub struct IbisModel {
     pub name: String,
     /// Model type (`Output`, `Input`, `I/O`, `3-state`, etc.).
     pub model_type: String,
-    /// Die parasitic capacitance `C_comp` in farads.
-    pub c_comp: IbisTriple,
-    /// Reference supply `[Voltage Range]` in volts.
-    pub voltage_range: IbisTriple,
+    /// Die parasitic capacitance `C_comp`.
+    pub c_comp: IbisTriple<Capacitance>,
+    /// Reference supply `[Voltage Range]`.
+    pub voltage_range: IbisTriple<ElectricPotential>,
     /// Rail of the pullup, `[Pullup Reference]`, if it is not the `[Voltage Range]`.
-    pub pullup_reference: Option<IbisTriple>,
+    pub pullup_reference: Option<IbisTriple<ElectricPotential>>,
     /// Rail of the pulldown, `[Pulldown Reference]`, if it is not ground.
-    pub pulldown_reference: Option<IbisTriple>,
+    pub pulldown_reference: Option<IbisTriple<ElectricPotential>>,
     /// Rail of the power clamp, `[POWER Clamp Reference]`, if it is not the `[Voltage Range]`.
-    pub power_clamp_reference: Option<IbisTriple>,
+    pub power_clamp_reference: Option<IbisTriple<ElectricPotential>>,
     /// Rail of the ground clamp, `[GND Clamp Reference]`, if it is not ground.
-    pub gnd_clamp_reference: Option<IbisTriple>,
+    pub gnd_clamp_reference: Option<IbisTriple<ElectricPotential>>,
     /// `[Pulldown]` I-V table, by the voltage of the pin above its rail, or below the supply for
     /// the `_ECL` types.
     pub pulldown: IbisTable,
@@ -163,24 +186,26 @@ impl IbisModel {
     /// Current of `table` with the pin above a rail at ground or at `reference`.
     fn above_ground(
         table: &IbisTable,
-        reference: Option<IbisTriple>,
+        reference: Option<IbisTriple<ElectricPotential>>,
         corner: IbisCorner,
         pin: ElectricPotential,
     ) -> Option<ElectricCurrent> {
-        let rail = reference.map_or(Some(0.), |rail| rail.get(corner))?;
-        table.eval(corner, ElectricPotential::from_base(pin.into_base() - rail))
+        let rail = reference.map_or(Some(ElectricPotential::from_base(0.)), |rail| {
+            rail.get(corner)
+        })?;
+        table.eval(corner, pin - rail)
     }
 
     /// Current of `table` with the pin below a rail at the supply or at `reference`.
     fn below_supply(
         &self,
         table: &IbisTable,
-        reference: Option<IbisTriple>,
+        reference: Option<IbisTriple<ElectricPotential>>,
         corner: IbisCorner,
         pin: ElectricPotential,
     ) -> Option<ElectricCurrent> {
         let rail = reference.unwrap_or(self.voltage_range).get(corner)?;
-        table.eval(corner, ElectricPotential::from_base(rail - pin.into_base()))
+        table.eval(corner, rail - pin)
     }
 
     /// Current into the pin at `voltage` with the pulldown on, without the clamps.
@@ -338,28 +363,34 @@ fn parse_scaled(token: &str) -> Result<Option<f64>, String> {
 }
 
 /// Read one to three values as the corners. Missing ones count as `NA`.
-fn parse_triple(
+fn parse_triple<Q>(
     text: &str,
     value: impl Fn(&str) -> Result<Option<f64>, String>,
-) -> Result<IbisTriple, String> {
-    let mut corners = [None; 3];
+    wrap: impl Fn(f64) -> Q,
+) -> Result<IbisTriple<Q>, String> {
+    let mut corners = [const { None }; 3];
     let tokens: Vec<&str> = text.split_ascii_whitespace().collect();
     if tokens.is_empty() || tokens.len() > 3 {
         return Err(format!("expected typ, min and max instead of '{text}'"));
     }
     for (corner, token) in corners.iter_mut().zip(tokens) {
-        *corner = value(token)?;
+        *corner = value(token)?.map(&wrap);
     }
     let [typ, min, max] = corners;
     Ok(IbisTriple { typ, min, max })
 }
 
 /// Read values that a model can have once.
-fn set_once(to: &mut IbisTriple, text: &str, name: &str) -> Result<(), String> {
+fn set_once<Q: PartialEq>(
+    to: &mut IbisTriple<Q>,
+    text: &str,
+    name: &str,
+    wrap: impl Fn(f64) -> Q,
+) -> Result<(), String> {
     if *to != IbisTriple::default() {
         return Err(format!("{name} is there twice"));
     }
-    *to = parse_triple(text, parse_scaled)?;
+    *to = parse_triple(text, parse_scaled, wrap)?;
     Ok(())
 }
 
@@ -451,7 +482,9 @@ impl IbisFile {
             &mut model.gnd_clamp,
             &mut model.power_clamp,
         ] {
-            table.entries.sort_by(|a, b| a.0.total_cmp(&b.0));
+            table
+                .entries
+                .sort_by(|a, b| a.0.into_base().total_cmp(&b.0.into_base()));
             if !table.entries.is_empty() && !table.covers(IbisCorner::Typ) {
                 return Err(format!(
                     "a table of '{}' needs typical values at two voltages or more",
@@ -491,22 +524,30 @@ impl IbisFile {
         let rest = rest.trim();
         match *section {
             Section::Table(table) => {
-                let volts = parse_scaled(first)?.ok_or("a row needs a voltage")?;
-                let currents = parse_triple(rest, parse_scaled)?;
+                let volts = ElectricPotential::from_base(
+                    parse_scaled(first)?.ok_or("a row needs a voltage")?,
+                );
+                let currents = parse_triple(rest, parse_scaled, ElectricCurrent::from_base)?;
                 table(model).entries.push((volts, currents));
             }
             Section::Ramp => {
                 let ramp = model.ramp.get_or_insert_default();
                 match first.to_ascii_lowercase().as_str() {
-                    "dv/dt_r" => ramp.dv_dt_r = parse_triple(rest, parse_ratio)?,
-                    "dv/dt_f" => ramp.dv_dt_f = parse_triple(rest, parse_ratio)?,
+                    "dv/dt_r" => {
+                        ramp.dv_dt_r = parse_triple(rest, parse_ratio, SlewRate::from_base)?
+                    }
+                    "dv/dt_f" => {
+                        ramp.dv_dt_f = parse_triple(rest, parse_ratio, SlewRate::from_base)?
+                    }
                     _ => {
                         let (name, value) = line.split_once('=').unwrap_or((line, ""));
                         if !name.trim().eq_ignore_ascii_case("R_load") {
                             return Err(format!("'{line}' is no part of a ramp"));
                         }
                         let load = parse_scaled(value.trim())?.filter(|&ohms| ohms > 0.);
-                        ramp.load = load.ok_or("R_load needs a resistance")?;
+                        ramp.load = ElectricalImpedance::from_base(
+                            load.ok_or("R_load needs a resistance")?,
+                        );
                     }
                 }
             }
@@ -522,7 +563,9 @@ impl IbisFile {
                         return Err("Model_type is there twice".into());
                     }
                     "model_type" => rest.clone_into(&mut model.model_type),
-                    "c_comp" => set_once(&mut model.c_comp, rest, "C_comp")?,
+                    "c_comp" => {
+                        set_once(&mut model.c_comp, rest, "C_comp", Capacitance::from_base)?
+                    }
                     _ => model.ignored.push(name),
                 }
             }
@@ -593,14 +636,19 @@ impl IbisFile {
             "gnd clamp" => |model| &mut model.gnd_clamp,
             "power clamp" => |model| &mut model.power_clamp,
             _ => {
-                let reference = |rail: &mut Option<IbisTriple>| {
+                let reference = |rail: &mut Option<IbisTriple<ElectricPotential>>| {
                     let mut own = rail.unwrap_or_default();
-                    set_once(&mut own, value, key)?;
+                    set_once(&mut own, value, key, ElectricPotential::from_base)?;
                     *rail = Some(own);
                     Ok::<_, String>(())
                 };
                 match key {
-                    "voltage range" => set_once(&mut model.voltage_range, value, key)?,
+                    "voltage range" => set_once(
+                        &mut model.voltage_range,
+                        value,
+                        key,
+                        ElectricPotential::from_base,
+                    )?,
                     "pullup reference" => reference(&mut model.pullup_reference)?,
                     "pulldown reference" => reference(&mut model.pulldown_reference)?,
                     "power clamp reference" => reference(&mut model.power_clamp_reference)?,

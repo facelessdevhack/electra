@@ -11,7 +11,7 @@ use super::solve::{Iterate, Motion, Session, Slopes};
 use super::{MnaError, NewtonOptions, NonlinearCircuit, NonlinearError, TransientAccuracy};
 use crate::analysis::excitation::CurrentSum;
 use crate::analysis::tran::{
-    Intervals, Probes, Seconds, TranError, TranSample, TranSpec, Transient,
+    Intervals, Probes, Seconds, TranError, TranSample, TranSpec, TranStats, Transient,
 };
 use crate::device::Controlled;
 use crate::netlist::waveform::{Defaults, Waveform};
@@ -269,6 +269,8 @@ struct Integrator<'n, 'm, 'w> {
     longest: f64,
     least: f64,
     worst: (ElectricCurrent, ElectricPotential),
+    /// Step and Newton-iteration statistics accumulated across this run.
+    pub(super) stats: TranStats,
     /// Accepted steps, if they are to be taken again.
     log: Option<Vec<pss::Act>>,
     /// Derivatives of the charges by those at the start, if they are wanted.
@@ -340,6 +342,7 @@ impl<'n, 'm, 'w> Integrator<'n, 'm, 'w> {
             longest,
             least: (LEAST * longest).max(16. * f64::EPSILON * spec.stop),
             worst: Default::default(),
+            stats: TranStats::default(),
             log: None,
             tangent: None,
         })
@@ -393,7 +396,9 @@ impl<'n, 'm, 'w> Integrator<'n, 'm, 'w> {
             motion.size = size;
             motion.brevity = (rate * self.longest / RATE).max(1.);
         }
-        session.advance(detour)?;
+        let result = session.advance(detour);
+        self.stats.newton_iterations += session.used;
+        result?;
 
         let (charge, change) = match formula {
             Formula::Trapezoid => (middle, middle_flow),
@@ -701,6 +706,7 @@ impl<'n, 'm, 'w> Integrator<'n, 'm, 'w> {
             };
             let factor = match self.step(*t, h, end) {
                 Ok(ratio) if ratio <= 1. => {
+                    self.stats.accepted += 1;
                     if let Some(log) = &mut self.log {
                         log.push(pss::Act::Step { t: *t, h, end });
                     }
@@ -717,8 +723,18 @@ impl<'n, 'm, 'w> Integrator<'n, 'm, 'w> {
                     self.size = size.min(self.longest);
                     continue;
                 }
-                Ok(ratio) if ratio.is_finite() => (0.9 / ratio.cbrt()).max(0.1),
-                _ => 0.1,
+                Ok(ratio) if ratio.is_finite() => {
+                    self.stats.rejected_lte += 1;
+                    (0.9 / ratio.cbrt()).max(0.1)
+                }
+                Ok(_) => {
+                    self.stats.rejected_lte += 1;
+                    0.1
+                }
+                Err(_) => {
+                    self.stats.rejected_newton += 1;
+                    0.1
+                }
             };
             self.tail = None;
             self.session.now.clone_from(&self.kept[0]);
@@ -924,6 +940,7 @@ pub(super) fn run(
         open,
         &open_volts,
         &amperes,
+        start.point.linear.iterations,
         spec,
         options,
         accuracy_arr,
@@ -1066,7 +1083,7 @@ pub(super) fn run_with_ic(
         }
     }
 
-    let (init_volts, init_amps) = solve_clamped_open_state(
+    let (init_volts, init_amps, ic_iters) = solve_clamped_open_state(
         circuit,
         &open,
         &clamps,
@@ -1089,6 +1106,7 @@ pub(super) fn run_with_ic(
         open,
         &init_volts,
         &init_amps,
+        base_start.point.linear.iterations + ic_iters,
         spec,
         options,
         accuracy_arr,
@@ -1106,7 +1124,7 @@ fn solve_clamped_open_state(
     defaults: Defaults,
     options: NewtonOptions,
     base_amps: &[f64],
-) -> Result<(Vec<f64>, Vec<f64>), NonlinearError> {
+) -> Result<(Vec<f64>, Vec<f64>, usize), NonlinearError> {
     let orig_nodes = open.circuit.names.len();
     let orig_parts = open.circuit.parts.len();
     let mut clamped_circuit = Circuit {
@@ -1173,6 +1191,7 @@ fn solve_clamped_open_state(
         names: open.names.clone(),
         ends: open.ends.clone(),
         diodes: open.diodes.clone(),
+        ideal_diode_names: open.ideal_diode_names.clone(),
         bipolars: open.bipolars.clone(),
         mosfets: open.mosfets.clone(),
         ekv_mosfets: open.ekv_mosfets.clone(),
@@ -1195,15 +1214,17 @@ fn solve_clamped_open_state(
             amps[i] = val;
         }
     }
-    Ok((volts, amps))
+    Ok((volts, amps, session.point.linear.iterations))
 }
 
 /// Integrate an already-opened network from explicit initial node potentials and part currents.
+#[allow(clippy::too_many_arguments)]
 fn run_from_open_state(
     orig_circuit: &Circuit,
     mut open: super::circuit::Open<'_>,
     init_volts: &[f64],
     init_amperes: &[f64],
+    init_newton_iterations: usize,
     spec: Seconds,
     options: NewtonOptions,
     accuracy: [f64; 3],
@@ -1223,6 +1244,7 @@ fn run_from_open_state(
     let stores = store(&mut open.circuit, RATE / longest);
     let state = [init_volts, init_amperes];
     let mut course = Integrator::new(&open, stores, waves, state, spec, options, accuracy)?;
+    course.stats.newton_iterations += init_newton_iterations;
 
     let mut take = |at: f64, jump: bool, course: &mut Integrator| {
         if at >= spec.start - LEAST * longest {
@@ -1241,6 +1263,7 @@ fn run_from_open_state(
         samples,
         residual_amperes: course.worst.0,
         residual_volts: course.worst.1,
+        stats: course.stats,
     })
 }
 

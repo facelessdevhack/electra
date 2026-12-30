@@ -520,7 +520,10 @@ fn a_failure_names_its_time() {
     };
     assert!((1e-6..1.3e-6).contains(&t.into_base()), "{error}");
     assert!(
-        matches!(**cause, NonlinearError::Convergence { .. }),
+        matches!(
+            &**cause,
+            NonlinearError::UnboundedJunction { devices, .. } if devices.iter().any(|d| d == "D1")
+        ),
         "{error}"
     );
     assert!(

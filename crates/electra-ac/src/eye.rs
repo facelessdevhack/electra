@@ -48,7 +48,7 @@ pub struct EyeMetrics {
     /// Time around the peak in which the contours do not meet, at most one bit.
     pub eye_width: Time,
     /// Sampled vertical bathtub curve `(threshold_voltage, ber)` across the eye opening.
-    pub vertical_bathtub: Vec<(ElectricPotential, f64)>,
+    pub vertical_bathtub: Vec<(ElectricPotential, Dimensionless)>,
 }
 
 /// Error returned by the eye-diagram analyzer.
@@ -295,7 +295,10 @@ fn analyze(
         let threshold = main * (f64::from(step) / 16. - 1.);
         // Ones below the threshold and, by symmetry, zeros above it.
         let rate = 0.5 * (error_rate(threshold) + error_rate(-threshold));
-        (ElectricPotential::from_base(threshold), rate)
+        (
+            ElectricPotential::from_base(threshold),
+            Dimensionless::from_base(rate),
+        )
     });
 
     // Samples from the peak to where the contours meet, at most one bit away.

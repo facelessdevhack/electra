@@ -25,7 +25,7 @@ pub use analysis::mna::{direct, nonlinear};
 pub use analysis::{
     AcSpec, AcSweepKind, CornerResult, CornerSpec, DcResult, DcSample, DcSweep, LinearSweep,
     MonteCarloResult, MonteCarloSpec, NodeStats, ParamDistribution, SensitivityEntry, SourceValue,
-    SweepError, SweepRange, TranError, TranSample, TranSpec, Transient, corner_analysis,
+    SweepError, SweepRange, TranError, TranSample, TranSpec, TranStats, Transient, corner_analysis,
     dc_sensitivity, monte_carlo,
 };
 pub use electra_ac::Frequency;

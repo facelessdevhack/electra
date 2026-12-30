@@ -6,7 +6,10 @@
 //!
 //! Frequencies and port reference impedances are typed with Aequitas SI quantities
 //! ([`Frequency`] and [`ElectricalImpedance`]).
-use crate::{Complex64, ElectricalImpedance, Frequency, interconnect::Line};
+use crate::{
+    AmplitudeLevel, Complex64, Dimensionless, ElectricConductance, ElectricalImpedance, Frequency,
+    Neper, interconnect::Line,
+};
 use std::error::Error;
 use std::fmt;
 use std::io::{self, Write};
@@ -833,38 +836,53 @@ impl MixedMode4P {
         }
     }
 
-    /// Differential insertion loss `-20 log10 |SDD21|` in dB.
+    /// Differential insertion loss (`-20 log10 |SDD21|`) as an [`AmplitudeLevel`].
     #[must_use]
-    pub fn differential_insertion_loss_db(&self) -> Vec<(Frequency, f64)> {
+    pub fn differential_insertion_loss(&self) -> Vec<(Frequency, AmplitudeLevel)> {
         self.points
             .iter()
             .map(|pt| {
                 let mag = pt.sdd[1][0].re.hypot(pt.sdd[1][0].im);
-                (pt.frequency, -20. * mag.max(1e-300).log10())
+                let level = -AmplitudeLevel::from_ratio(
+                    Dimensionless::from_base(mag),
+                    Dimensionless::from_base(1.),
+                )
+                .unwrap_or_else(|| AmplitudeLevel::from_unit::<Neper>(f64::NEG_INFINITY));
+                (pt.frequency, level)
             })
             .collect()
     }
 
-    /// Differential return loss `-20 log10 |SDD11|` in dB.
+    /// Differential return loss (`-20 log10 |SDD11|`) as an [`AmplitudeLevel`].
     #[must_use]
-    pub fn differential_return_loss_db(&self) -> Vec<(Frequency, f64)> {
+    pub fn differential_return_loss(&self) -> Vec<(Frequency, AmplitudeLevel)> {
         self.points
             .iter()
             .map(|pt| {
                 let mag = pt.sdd[0][0].re.hypot(pt.sdd[0][0].im);
-                (pt.frequency, -20. * mag.max(1e-300).log10())
+                let level = -AmplitudeLevel::from_ratio(
+                    Dimensionless::from_base(mag),
+                    Dimensionless::from_base(1.),
+                )
+                .unwrap_or_else(|| AmplitudeLevel::from_unit::<Neper>(f64::NEG_INFINITY));
+                (pt.frequency, level)
             })
             .collect()
     }
 
-    /// Differential-to-common mode conversion `20 log10 |SCD21|` in dB.
+    /// Differential-to-common mode conversion (`20 log10 |SCD21|`) as an [`AmplitudeLevel`].
     #[must_use]
-    pub fn mode_conversion_db(&self) -> Vec<(Frequency, f64)> {
+    pub fn mode_conversion(&self) -> Vec<(Frequency, AmplitudeLevel)> {
         self.points
             .iter()
             .map(|pt| {
                 let mag = pt.scd[1][0].re.hypot(pt.scd[1][0].im);
-                (pt.frequency, 20. * mag.max(1e-300).log10())
+                let level = AmplitudeLevel::from_ratio(
+                    Dimensionless::from_base(mag),
+                    Dimensionless::from_base(1.),
+                )
+                .unwrap_or_else(|| AmplitudeLevel::from_unit::<Neper>(f64::NEG_INFINITY));
+                (pt.frequency, level)
             })
             .collect()
     }
@@ -1337,14 +1355,14 @@ impl TouchstoneNP {
 
     /// Convert scattering parameters to impedance parameters `Z = R^{1/2} (I+S)(I-S)^{-1} R^{1/2}`.
     #[must_use]
-    pub fn to_z_parameters(&self) -> Option<Vec<(Frequency, Vec<Complex64>)>> {
-        self.immittance(1., f64::sqrt)
+    pub fn to_z_parameters(&self) -> Option<Vec<(Frequency, Vec<ElectricalImpedance<Complex64>>)>> {
+        self.immittance(1., f64::sqrt, ElectricalImpedance::from_base)
     }
 
     /// Convert scattering parameters to admittance parameters `Y = R^{-1/2} (I-S)(I+S)^{-1} R^{-1/2}`.
     #[must_use]
-    pub fn to_y_parameters(&self) -> Option<Vec<(Frequency, Vec<Complex64>)>> {
-        self.immittance(-1., |r| r.sqrt().recip())
+    pub fn to_y_parameters(&self) -> Option<Vec<(Frequency, Vec<ElectricConductance<Complex64>>)>> {
+        self.immittance(-1., |r| r.sqrt().recip(), ElectricConductance::from_base)
     }
 
     /// Transform a single-ended 4-port network into mixed-mode `[[SDD, SDC], [SCD, SCC]]` form
@@ -1454,11 +1472,12 @@ impl TouchstoneNP {
     }
 
     /// `D (I + sign S)(I - sign S)^{-1} D` with the diagonal `D` from the references.
-    fn immittance(
+    fn immittance<Q>(
         &self,
         sign: f64,
         scale: fn(f64) -> f64,
-    ) -> Option<Vec<(Frequency, Vec<Complex64>)>> {
+        wrap: fn(Complex64) -> Q,
+    ) -> Option<Vec<(Frequency, Vec<Q>)>> {
         let n = self.ports;
         let scales = self.references.iter().map(|r| scale(r.into_base()));
         let scales: Vec<f64> = scales.collect();
@@ -1479,7 +1498,7 @@ impl TouchstoneNP {
                     *value *= scales[row] * column;
                 }
             }
-            Some((*frequency, result))
+            Some((*frequency, result.into_iter().map(wrap).collect()))
         };
         self.points.iter().map(convert).collect()
     }
