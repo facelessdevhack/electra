@@ -8,7 +8,7 @@ use crate::names::Folded;
 use crate::netlist::{
     FileError,
     device::{Device, Input, Magnitude},
-    split_brace_fields,
+    split_brace_fields_into,
     value::{Dim, DimValue, Unit},
     waveform::Waveform,
 };
@@ -110,8 +110,9 @@ impl<'a> Template<'a> {
             pins: Vec::new(),
             overrides: Vec::new(),
         };
+        let mut fields = Vec::with_capacity(8);
         for &span in &block.cards {
-            let fields = split_brace_fields(deck.text(span))
+            split_brace_fields_into(deck.text(span), &mut fields)
                 .map_err(|msg| deck.error(span.at, format!("{}: {msg}", block.name)))?;
             let name = fields[0];
             let words = &fields[1..];

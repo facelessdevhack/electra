@@ -2,16 +2,18 @@
 use super::ParseError;
 use crate::netlist::{device::Source, value::Unit};
 use electra_ac::{Complex64, ElectricPotential};
+use std::str::SplitWhitespace;
 
 pub(super) fn prescribe(
     a: usize,
     b: usize,
-    fields: &[&str],
+    fields: SplitWhitespace<'_>,
     line: usize,
     boundary: &mut [Option<ElectricPotential<Complex64>>],
 ) -> Result<(), ParseError> {
     let error = |s| ParseError::new(line, s);
-    let source = Source::read(fields, Unit::Volt).map_err(|e| ParseError::new(line, e))?;
+    let tokens: Vec<&str> = fields.collect();
+    let source = Source::read(&tokens, Unit::Volt).map_err(|e| ParseError::new(line, e))?;
     let Some((amplitude, phase)) = source.phasor else {
         return Err(error("expected AC magnitude [phase_degrees]"));
     };

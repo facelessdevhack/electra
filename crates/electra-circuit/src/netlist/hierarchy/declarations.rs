@@ -8,7 +8,7 @@ use super::{
 use crate::{
     TranMeasure, TranSpec,
     names::Folded,
-    netlist::{FileError, control::Requests, split_brace_fields},
+    netlist::{FileError, control::Requests, split_brace_fields_into},
 };
 use std::collections::HashMap;
 
@@ -83,6 +83,7 @@ impl<'a> Definitions<'a> {
         };
         let mut scope = 0;
         let mut requests = Requests::new();
+        let mut fields = Vec::with_capacity(8);
         for span in cards {
             let card = deck.text(span);
             let err = |msg: String| deck.error(span.at, msg);
@@ -95,7 +96,7 @@ impl<'a> Definitions<'a> {
             let first = card.split_whitespace().next();
             let Some(word) = first else { continue };
             if word.eq_ignore_ascii_case(".subckt") {
-                let fields = split_brace_fields(card).map_err(err)?;
+                split_brace_fields_into(card, &mut fields).map_err(err)?;
                 let b = Block::header(&fields[1..], span.at).map_err(err)?;
                 scope = d.blocks.len();
                 if d.ids.insert(Folded(b.name), scope).is_some() {

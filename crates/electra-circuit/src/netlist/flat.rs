@@ -16,6 +16,7 @@ pub(super) fn parse(text: &str) -> Result<Circuit, ParseError> {
     let mut names = HashSet::with_capacity(deck.iter().count());
     let mut ended = false;
     let mut requests = Requests::new();
+    let mut fields = Vec::with_capacity(8);
     for (line, card) in deck.iter() {
         let err = |msg| ParseError::new(line, msg);
         if ended {
@@ -28,7 +29,7 @@ pub(super) fn parse(text: &str) -> Result<Circuit, ParseError> {
             ended = true;
             continue;
         }
-        let fields = super::split_brace_fields(card).map_err(err)?;
+        super::split_brace_fields_into(card, &mut fields).map_err(err)?;
         let Some(&name) = fields.first() else {
             continue;
         };
