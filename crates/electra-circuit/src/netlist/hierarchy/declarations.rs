@@ -1,6 +1,6 @@
 use super::{
     parameters::{
-        CompiledParam, RawParameter, assignment, compile_block_params, declare_raw, identifier,
+        CompiledParam, RawParameter, compile_block_params, declare_raw, identifier,
         parse_param_assignments,
     },
     source::{Deck, Loc, Span},
@@ -8,7 +8,7 @@ use super::{
 use crate::{
     TranMeasure, TranSpec,
     names::Folded,
-    netlist::{FileError, control::Requests, split_brace_fields_into},
+    netlist::{FileError, control::Requests},
 };
 use std::collections::HashMap;
 
@@ -35,29 +35,39 @@ impl<'a> Block<'a> {
         }
     }
 
-    fn header(words: &[&'a str], at: Loc) -> Result<Self, String> {
-        let name = *words.first().ok_or("missing .subckt name")?;
+    fn header(body: &'a str, at: Loc) -> Result<Self, String> {
+        let mut rest = body.trim_start();
+        let next_word = |s: &mut &'a str| -> Option<&'a str> {
+            *s = s.trim_start();
+            if s.is_empty() {
+                return None;
+            }
+            let end = s.find(char::is_whitespace).unwrap_or(s.len());
+            let word = &s[..end];
+            *s = &s[end..];
+            Some(word)
+        };
+        let name = next_word(&mut rest).ok_or("missing .subckt name")?;
         identifier(name)?;
         let mut block = Self::new(name);
-        let mut parameters = false;
-        for &word in &words[1..] {
-            if word.eq_ignore_ascii_case("params:") && !parameters {
-                parameters = true;
-                continue;
-            }
-            if parameters {
-                let (key, val) = assignment(word)?;
-                declare_raw(&mut block.raw_params, key, val, at)?;
-            } else {
-                identifier(word)?;
-                if word == "0"
-                    || word.eq_ignore_ascii_case("gnd")
-                    || block.pins.iter().any(|p| p.eq_ignore_ascii_case(word))
-                {
-                    return Err(format!("{name}: duplicate or ground formal pin {word}"));
+        while let Some(word) = next_word(&mut rest) {
+            if word.eq_ignore_ascii_case("params:") {
+                let tail = rest.trim();
+                if !tail.is_empty() {
+                    for (key, val) in parse_param_assignments(tail)? {
+                        declare_raw(&mut block.raw_params, key, val, at)?;
+                    }
                 }
-                block.pins.push(word);
+                break;
             }
+            identifier(word)?;
+            if word == "0"
+                || word.eq_ignore_ascii_case("gnd")
+                || block.pins.iter().any(|p| p.eq_ignore_ascii_case(word))
+            {
+                return Err(format!("{name}: duplicate or ground formal pin {word}"));
+            }
+            block.pins.push(word);
         }
         block.formals = block.raw_params.len();
         Ok(block)
@@ -83,7 +93,6 @@ impl<'a> Definitions<'a> {
         };
         let mut scope = 0;
         let mut requests = Requests::new();
-        let mut fields = Vec::with_capacity(8);
         for span in cards {
             let card = deck.text(span);
             let err = |msg: String| deck.error(span.at, msg);
@@ -96,8 +105,7 @@ impl<'a> Definitions<'a> {
             let first = card.split_whitespace().next();
             let Some(word) = first else { continue };
             if word.eq_ignore_ascii_case(".subckt") {
-                split_brace_fields_into(card, &mut fields).map_err(err)?;
-                let b = Block::header(&fields[1..], span.at).map_err(err)?;
+                let b = Block::header(&card[word.len()..], span.at).map_err(err)?;
                 scope = d.blocks.len();
                 if d.ids.insert(Folded(b.name), scope).is_some() {
                     return Err(err(format!("duplicate subcircuit {}", b.name)));

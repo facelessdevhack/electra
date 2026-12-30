@@ -9,7 +9,7 @@ use crate::netlist::{
     FileError,
     device::{Device, Input, Magnitude},
     split_brace_fields_into,
-    value::{Dim, DimValue, Unit},
+    value::{Dim, DimValue, Unit, is_unit_token, parse_plain_number},
     waveform::Waveform,
 };
 use std::{
@@ -231,8 +231,10 @@ impl<'a> Template<'a> {
         {
             rest = &rest[1..];
         }
-        for &arg in rest {
-            let (key, val) = assignment(arg)?;
+        let mut idx = 0usize;
+        while idx < rest.len() {
+            let (key, val) = assignment(rest[idx])?;
+            idx += 1;
             let slot = child.params[..child.formals]
                 .iter()
                 .position(|p| p.name.eq_ignore_ascii_case(key))
@@ -241,8 +243,19 @@ impl<'a> Template<'a> {
                 return Err(format!("duplicate override {key}"));
             }
             let want_dim = child.params[slot].dim;
-            let operand = Operand::bind_dim(val, want_dim, None, &parent.params)
-                .map_err(|e| format!("{model}.{key}: {e}"))?;
+            let operand = if parse_plain_number(val).is_some()
+                && rest
+                    .get(idx)
+                    .is_some_and(|next| !next.contains('=') && is_unit_token(next))
+            {
+                let unit_tok = rest[idx];
+                idx += 1;
+                Operand::bind_dim_spaced(val, unit_tok, want_dim)
+                    .map_err(|e| format!("{model}.{key}: {e}"))?
+            } else {
+                Operand::bind_dim(val, want_dim, None, &parent.params)
+                    .map_err(|e| format!("{model}.{key}: {e}"))?
+            };
             self.overrides.push((slot, operand));
         }
         Ok(Operation::Instance {

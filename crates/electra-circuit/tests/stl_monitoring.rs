@@ -385,3 +385,115 @@ C1 out 0 1pF
         report.at_start()
     );
 }
+
+#[test]
+fn manual_ast_variants_cannot_bypass_dimension_or_finiteness_checks() {
+    // Directly constructing `StlExpr::Add(V, I)` or `StlExpr::Scale(NaN, V)` must be refused
+    // at predicate construction (not silently add volts and amperes!).
+    let bogus_add = StlExpr::Add(
+        Box::new(StlExpr::voltage("V_out")),
+        Box::new(StlExpr::current("I_load")),
+    );
+    let err = StlPredicate::le(bogus_add, StlExpr::voltage("V_out")).unwrap_err();
+    assert!(
+        matches!(
+            err,
+            StlError::DimensionMismatch {
+                expected: SignalDim::Voltage,
+                found: SignalDim::Current,
+                ..
+            }
+        ),
+        "expected DimensionMismatch, got: {err:?}"
+    );
+
+    let bogus_scale = StlExpr::Scale(f64::NAN, Box::new(StlExpr::voltage("V_out")));
+    let err = StlPredicate::le(bogus_scale, StlExpr::voltage("V_out")).unwrap_err();
+    assert!(
+        matches!(err, StlError::NonFinite { .. }),
+        "expected NonFinite, got: {err:?}"
+    );
+}
+
+#[test]
+fn tran_signal_ground_node_case_insensitivity_and_window_edge_cases() {
+    use electra_circuit::TranSignal;
+
+    // Ground node `0` / `gnd` and ASCII case-insensitive signal names via `from_tran_signal`.
+    let deck = "\
+Vin in 0 PULSE(0 1 0 0 0 20n 40n)
+R1 in out 1kOhm
+C1 out 0 1pF
+.tran 1n 5n
+.end";
+    let tran = parse(deck).unwrap().transient().unwrap();
+
+    let diff_vs_gnd = StlExpr::from_tran_signal(&TranSignal::VoltageDiff("OUT".into(), "0".into()));
+    let pred = StlPredicate::ge(
+        diff_vs_gnd,
+        StlExpr::constant(StlValue::voltage(volts(-1e-9)).unwrap()),
+    )
+    .unwrap();
+    let rep = tran
+        .monitor_stl(&StlFormula::always(
+            TimeInterval::unbounded(),
+            StlFormula::predicate(pred),
+        ))
+        .unwrap();
+    assert!(rep.is_satisfied(), "got margin {}", rep.at_start());
+
+    // Overflowing `t_i + a = +inf` must produce an empty window (Always = +inf, Eventually = -inf),
+    // NOT include the entire trace!
+    let huge_trace = {
+        let mut t = StlTrace::new(vec![Time::from_base(1.0e308)]).unwrap();
+        t.add_voltages("V", &[volts(-5.0)]).unwrap();
+        t
+    };
+    let pos = StlFormula::predicate(
+        StlPredicate::ge(
+            StlExpr::voltage("V"),
+            StlExpr::constant(StlValue::voltage(volts(0.0)).unwrap()),
+        )
+        .unwrap(),
+    );
+    let huge_iv = TimeInterval::from(Time::from_base(1.0e308)).unwrap();
+    assert_eq!(
+        StlFormula::always(huge_iv, pos.clone())
+            .evaluate(&huge_trace)
+            .unwrap()
+            .at_start(),
+        f64::INFINITY
+    );
+    assert_eq!(
+        StlFormula::eventually(huge_iv, pos.clone())
+            .evaluate(&huge_trace)
+            .unwrap()
+            .at_start(),
+        f64::NEG_INFINITY
+    );
+
+    // Point interval [0, 0] on closely spaced adaptive steps must include ONLY index `i`.
+    let mut dense = StlTrace::new(vec![
+        Time::from_base(1.0),
+        Time::from_base(1.0 + 2.0 * f64::EPSILON),
+    ])
+    .unwrap();
+    dense
+        .add_voltages("V", &[volts(1.0), volts(-10.0)])
+        .unwrap();
+    let point_zero = TimeInterval::bounded(Time::from_base(0.0), Time::from_base(0.0)).unwrap();
+    let rep = StlFormula::always(point_zero, pos)
+        .evaluate(&dense)
+        .unwrap();
+    close(rep.series()[0], 1.0, 1e-15);
+    close(rep.series()[1], -10.0, 1e-15);
+
+    // Formatting StlError::NonMonotonicTime with index 0 must not panic.
+    let msg = StlError::NonMonotonicTime {
+        index: 0,
+        previous_s: 0.0,
+        current_s: 0.0,
+    }
+    .to_string();
+    assert!(!msg.is_empty());
+}

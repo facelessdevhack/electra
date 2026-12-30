@@ -284,3 +284,66 @@ fn twsim_preset_and_error_paths_fail_closed() {
         ReceiverError::NonFiniteSample { index: 1 }
     );
 }
+
+#[test]
+fn adc_extreme_bit_depths_ties_to_even_and_underflow_overflow_guards() {
+    // Subnormal rail + 52-bit ADC where `step = rail / 2^51` underflows to 0.0 must fail closed.
+    let tiny_rail = BackgroundRail::explicit(Pressure::from_base(1e-315)).unwrap();
+    assert_eq!(
+        AdcQuantizer::new(AdcResolution::Bits(52), tiny_rail).unwrap_err(),
+        ReceiverError::ZeroBackgroundRail
+    );
+
+    // 1-bit signed ADC (`min_code = -1`, `max_code = 0`, `step = rail`) and half-LSB ties-to-even.
+    let rail1 = BackgroundRail::explicit(Pressure::from_base(4.0)).unwrap();
+    let q1 = AdcQuantizer::new(AdcResolution::Bits(1), rail1)
+        .unwrap()
+        .quantize(&[
+            Pressure::from_base(-4.0),
+            Pressure::from_base(-2.0), // -0.5 LSB -> rounds to even (0)
+            Pressure::from_base(2.0),  // +0.5 LSB -> rounds to even (0)
+            Pressure::from_base(3.0),  // +0.75 LSB -> rounds to +1 -> clips to max_code 0
+        ])
+        .unwrap();
+    assert_eq!(q1.codes.as_ref().unwrap(), &[-1, 0, 0, 0]);
+    assert_eq!(q1.clipped_samples, 1);
+
+    // 52-bit ADC exact codes and half-LSB round-ties-to-even at ±0.5, ±1.5, ±2.5 LSB.
+    let rail52 = BackgroundRail::explicit(Pressure::from_base((1u64 << 51) as f64)).unwrap();
+    let q52 = AdcQuantizer::new(AdcResolution::Bits(52), rail52)
+        .unwrap()
+        .quantize(&[
+            Pressure::from_base(0.5),  // tie -> 0 (even)
+            Pressure::from_base(1.5),  // tie -> 2 (even)
+            Pressure::from_base(2.5),  // tie -> 2 (even)
+            Pressure::from_base(-0.5), // tie -> 0 (even)
+            Pressure::from_base(-1.5), // tie -> -2 (even)
+        ])
+        .unwrap();
+    assert_eq!(q52.codes.as_ref().unwrap(), &[0, 2, 2, 0, -2]);
+    assert_eq!(q52.clipped_samples, 0);
+
+    // `BackgroundRail::from_time_gate` must reject NaN timestamps instead of silently ignoring them.
+    let times = [Time::from_base(f64::NAN), Time::from_base(1.0)];
+    let bg = [Pressure::from_base(1.0), Pressure::from_base(2.0)];
+    assert!(matches!(
+        BackgroundRail::from_time_gate(
+            &times,
+            &bg,
+            Time::from_base(0.0),
+            Time::from_base(2.0),
+            Dimensionless::from_base(2.0),
+        )
+        .unwrap_err(),
+        ReceiverError::InvalidBlanking(_)
+    ));
+
+    // Gain stage overflow (`1e300 * 1e20 = +inf`) must fail closed with NonFiniteSample.
+    let stage = GainBlankingStage::new(Dimensionless::from_base(1e20), vec![]).unwrap();
+    assert_eq!(
+        stage
+            .apply(&[Time::from_base(0.0)], &[Pressure::from_base(1e300)])
+            .unwrap_err(),
+        ReceiverError::NonFiniteSample { index: 0 }
+    );
+}
