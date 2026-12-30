@@ -451,7 +451,9 @@ pub(super) struct Session<'c, 'm, D, P> {
     balance: Vec<Balance>,
     limits: MnaOptions,
     leakage: f64,
-    used: usize,
+    pub(super) used: usize,
+    /// Zero-`RS` junctions detected running away during the current `run()`/`advance()`.
+    runaway: Vec<String>,
     /// Currents of the charges. Without it the solutions are those of direct current.
     pub motion: Option<Motion>,
     pub point: NonlinearPoint<'c>,
@@ -532,6 +534,7 @@ impl<'c, 'm, D: Model<2>, P: Model<3>> Session<'c, 'm, D, P> {
             limits,
             leakage,
             used: 0,
+            runaway: Vec::new(),
             motion: None,
             point: NonlinearPoint {
                 linear: MnaPoint::new(circuit),
@@ -596,6 +599,7 @@ impl<'c, 'm, D: Model<2>, P: Model<3>> Session<'c, 'm, D, P> {
     /// Newton's method alone does not converge.
     pub fn advance(&mut self, detour: bool) -> Result<(), NonlinearError> {
         self.used = 0;
+        self.runaway.clear();
         if detour {
             self.before.clone_from(&self.now);
         }
@@ -671,16 +675,53 @@ impl<'c, 'm, D: Model<2>, P: Model<3>> Session<'c, 'm, D, P> {
             self.drive.update(value, &mut self.rhs[0])?;
         }
         self.used = 0;
+        self.runaway.clear();
         let result = self.search(excitation);
         self.finish(result)?;
         self.report();
         Ok(())
     }
 
+    /// Names of zero-`RS` junctions that are overflowing or exceed a conductance of `1e12 S`.
+    fn runaway_junctions(&self) -> Vec<String> {
+        let mut names = Vec::new();
+        for ((placed, state), ideal_name) in self
+            .net
+            .diodes
+            .iter()
+            .zip(&self.now.diodes)
+            .zip(&self.net.ideal_diode_names)
+        {
+            let Some(name) = ideal_name else {
+                continue;
+            };
+            let raw = [self.now.x.difference(placed.nodes[0], placed.nodes[1]), 0.];
+            if (placed.model.runaway_junction(&state.volts) || placed.model.runaway_junction(&raw))
+                && !names.contains(name)
+            {
+                names.push(name.clone());
+            }
+        }
+        names
+    }
+
+    fn record_runaway(&mut self) {
+        let found = self.runaway_junctions();
+        for name in found {
+            if !self.runaway.contains(&name) {
+                self.runaway.push(name);
+            }
+        }
+    }
+
     fn finish(&mut self, result: Result<(), Stop>) -> Result<(), NonlinearError> {
         self.point.linear.iterations = self.used;
         result.map_err(|stop| match stop {
             Stop::Lost(Some(error)) => error.into(),
+            Stop::Lost(None) if !self.runaway.is_empty() => NonlinearError::UnboundedJunction {
+                iterations: self.used,
+                devices: std::mem::take(&mut self.runaway),
+            },
             Stop::Lost(None) | Stop::Budget => NonlinearError::Convergence {
                 iterations: self.used,
             },
@@ -812,21 +853,27 @@ impl<'c, 'm, D: Model<2>, P: Model<3>> Session<'c, 'm, D, P> {
                 return Err(Stop::Budget);
             }
             self.used += 1;
-            let exact = self.linearize().ok_or(Stop::Lost(None))?;
+            let Some(exact) = self.linearize() else {
+                self.record_runaway();
+                return Err(Stop::Lost(None));
+            };
             if close && exact {
                 match self.check(excitation) {
                     Ok(()) => return Ok(()),
                     Err(error) => failed = Some(error),
                 }
             }
-            self.solve(stage).map_err(|e| match e {
-                // Without controlled sources only a conductance beyond all others, as of an
-                // ideal junction far above its forward voltage, makes the rows dependent.
-                MnaError::RankDeficient if self.net.circuit.controlled.is_empty() => {
-                    Stop::Lost(None)
-                }
-                other => Stop::Lost(Some(other)),
-            })?;
+            if let Err(e) = self.solve(stage) {
+                return Err(match e {
+                    // Without controlled sources only a conductance beyond all others, as of an
+                    // ideal junction far above its forward voltage, makes the rows dependent.
+                    MnaError::RankDeficient if self.net.circuit.controlled.is_empty() => {
+                        self.record_runaway();
+                        Stop::Lost(None)
+                    }
+                    other => Stop::Lost(Some(other)),
+                });
+            }
             let size = Refined::size(&self.step);
             if !size.is_finite() {
                 return Err(Stop::Lost(None));

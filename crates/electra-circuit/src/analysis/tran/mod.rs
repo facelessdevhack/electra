@@ -14,7 +14,7 @@ mod ties;
 
 pub(crate) use drive::Intervals;
 pub(crate) use solve::Probes;
-pub use solve::{TranError, TranSample, Transient};
+pub use solve::{TranError, TranSample, TranStats, Transient};
 
 use crate::Time;
 

@@ -65,6 +65,7 @@ fn the_bathtub_is_the_mean_over_all_patterns() {
             }
             for &(threshold, rate) in &eye.vertical_bathtub {
                 let threshold = threshold.into_base();
+                let rate = rate.into_base();
                 let [one, zero] = [threshold, -threshold].map(|v| enumerated(0.8, &taps, sigma, v));
                 let exact = 0.5 * (one + zero);
                 assert!(

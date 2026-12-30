@@ -71,6 +71,20 @@ impl Probes {
     }
 }
 
+/// Step and Newton-iteration statistics from a transient run.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct TranStats {
+    /// Accepted integration steps.
+    pub accepted: usize,
+    /// Steps rejected because local truncation error exceeded tolerance.
+    pub rejected_lte: usize,
+    /// Steps rejected because a Newton solve failed (nonlinear runs only).
+    pub rejected_newton: usize,
+    /// Total Newton linearizations/iterations performed (nonlinear runs only; includes
+    /// the operating-point solve).
+    pub newton_iterations: usize,
+}
+
 /// A completed transient run.
 #[derive(Debug)]
 pub struct Transient {
@@ -86,6 +100,8 @@ pub struct Transient {
     pub residual_amperes: ElectricCurrent,
     /// Largest physical branch-equation voltage residual across all solved instants.
     pub residual_volts: ElectricPotential,
+    /// Step and Newton-iteration statistics for the run.
+    pub stats: TranStats,
 }
 
 /// Why a transient run could not be produced.
@@ -223,6 +239,7 @@ struct Run<'c> {
     last: f64,
     wish: f64,
     taken: u64,
+    stats: TranStats,
     probes: Probes,
 }
 
@@ -290,6 +307,7 @@ impl<'c> Run<'c> {
             last: grid,
             wish: grid,
             taken: 0,
+            stats: TranStats::default(),
             probes: Probes::new(circuit),
             drive,
             intervals,
@@ -472,7 +490,9 @@ impl<'c> Run<'c> {
             let pieces = &self.intervals.pieces;
             self.drive.values(&mut self.rhs, |slot| pieces[slot].at(to));
             self.equations.solve(lu, &self.rhs, &mut self.next);
-            return self.accept(to, step, lu);
+            self.accept(to, step, lu)?;
+            self.stats.accepted += 1;
+            return Ok(());
         }
         let whole = to - from;
         let part = |level: i32| whole * 0.5_f64.powi(level);
@@ -498,12 +518,14 @@ impl<'c> Run<'c> {
             // The error grows with the fourth power of the step.
             let fit = (0.9 * error.powf(-0.25)).min(GROWTH);
             if error > 1. {
+                self.stats.rejected_lte += 1;
                 let halvings = (-fit.log2()).ceil().clamp(1., 8.) as i32;
                 level += halvings;
                 at = at.checked_shl(halvings as u32).unwrap_or(u64::MAX);
                 continue;
             }
             self.accept(t + step, step, lu)?;
+            self.stats.accepted += 1;
             (self.last, self.wish) = (step, step * fit);
             at += 1;
             while level > 0 && at % 2 == 0 && (at == 1 << level || 2. * part(level) <= self.wish) {
@@ -656,6 +678,7 @@ impl Circuit {
             samples,
             residual_amperes: ElectricCurrent::from_base(amperes),
             residual_volts: ElectricPotential::from_base(volts),
+            stats: run.stats,
         })
     }
 }

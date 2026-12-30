@@ -422,10 +422,15 @@ fn failures_name_their_cause() {
     // No finite current satisfies an ideal junction with 30 V across it.
     let mut shorted = net("V1 a 0 30");
     shorted.diode("D1", ["a", "0"], &ideal).unwrap();
-    assert!(matches!(
-        solve(&shorted),
-        Some(NonlinearError::Convergence { .. })
-    ));
+    let err = solve(&shorted).expect("unbounded ideal junction must fail");
+    assert!(
+        matches!(&err, NonlinearError::UnboundedJunction { devices, .. } if devices.iter().any(|d| d == "D1")),
+        "unexpected error: {err}"
+    );
+    assert!(
+        err.to_string().contains("series resistance"),
+        "expected RS remedy in message: {err}"
+    );
 
     // The gain of one leaves the voltage of node b open.
     let mut loose = net("V1 a 0 1\nR1 a c 1k\nE1 b 0 b 0 1\nR2 b 0 1k");
@@ -472,4 +477,37 @@ fn failures_name_their_cause() {
         twice.dc_sweep(NewtonOptions::default()),
         Err(NonlinearError::Linear(MnaError::Sweep(_)))
     ));
+}
+
+#[test]
+fn unbounded_zero_rs_diode_diagnoses_and_rs_converges() {
+    let deck = parse("V1 d 0 5").unwrap();
+    let ideal = DiodeModel::new(silicon(1e-14, 1.));
+    let mut net_ideal = NonlinearCircuit::new(deck);
+    net_ideal.diode("D1", ["d", "0"], &ideal).unwrap();
+    let err = net_ideal
+        .operating_point(NewtonOptions::default())
+        .unwrap_err();
+    assert!(
+        matches!(&err, NonlinearError::UnboundedJunction { devices, .. } if devices.iter().any(|d| d == "D1")),
+        "expected UnboundedJunction naming D1, got: {err}"
+    );
+    let msg = err.to_string();
+    assert!(msg.contains("D1") && msg.contains("RS"), "{msg}");
+
+    let with_rs = DiodeModel::new(silicon(1e-14, 1.))
+        .with_series(ohm(1e-3))
+        .unwrap();
+    let mut net_rs = NonlinearCircuit::new(parse("V1 d 0 5").unwrap());
+    net_rs.diode("D1", ["d", "0"], &with_rs).unwrap();
+    let op = net_rs.operating_point(NewtonOptions::default()).unwrap();
+    assert!(
+        op.linear.iterations < 20,
+        "expected < 20 iterations, got {}",
+        op.linear.iterations
+    );
+    let i_d = op.device("D1").unwrap()[0].into_base();
+    // With RS = 1 mOhm across 5 V, Vj ≈ 1.048 V so I ≈ (5 - 1.048) / 1e-3 ≈ 3952 A.
+    let v_j = 5. - i_d * 1e-3;
+    assert!((v_j - 1.048).abs() < 0.05, "v_j={v_j} i_d={i_d}");
 }

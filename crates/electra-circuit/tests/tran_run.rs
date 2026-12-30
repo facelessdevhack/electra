@@ -263,3 +263,14 @@ fn the_program_takes_limits_and_refuses_the_flags_of_the_dc_solvers() {
     }
     std::fs::remove_file(&path).unwrap();
 }
+
+#[test]
+fn linear_transient_reports_accepted_and_rejected_lte_stats() {
+    // High-Q underdamped RLC driven near resonance with a coarse print step forces LTE rejections.
+    let deck = "V1 in 0 SIN(0 1 160k)\nR1 in a 0.05\nL1 a b 1u\nC1 b 0 1u\n.tran 5u 50u";
+    let run = parse(deck).unwrap().transient().unwrap();
+    assert!(run.stats.accepted > 0, "{:?}", run.stats);
+    assert!(run.stats.rejected_lte > 0, "{:?}", run.stats);
+    assert_eq!(run.stats.rejected_newton, 0, "{:?}", run.stats);
+    assert_eq!(run.stats.newton_iterations, 0, "{:?}", run.stats);
+}

@@ -48,8 +48,8 @@ fn parses_ibis_model_tables_corners_and_output_impedance() {
     assert_eq!(ibs.models.len(), 1);
     let m = &ibs.models[0];
     assert_eq!(m.name, "DRV_50OHM");
-    assert!((m.c_comp.get(IbisCorner::Typ).unwrap() - 1.2e-12).abs() < 1e-18);
-    assert!((m.voltage_range.get(IbisCorner::Min).unwrap() - 3.0).abs() < 1e-12);
+    assert!((m.c_comp.get(IbisCorner::Typ).unwrap().into_base() - 1.2e-12).abs() < 1e-18);
+    assert!((m.voltage_range.get(IbisCorner::Min).unwrap().into_base() - 3.0).abs() < 1e-12);
 
     // Linear 50 Ohm pulldown at typ corner (20 mA / 1.0 V).
     let i_half = m
@@ -78,7 +78,13 @@ fn parses_ibis_model_tables_corners_and_output_impedance() {
     assert!(clamp.abs() < 1e-12);
 
     // Ramp slew rate: 1.2 V / 0.3 ns = 4e9 V/s.
-    let r = m.ramp.unwrap().dv_dt_r.get(IbisCorner::Typ).unwrap();
+    let r = m
+        .ramp
+        .unwrap()
+        .dv_dt_r
+        .get(IbisCorner::Typ)
+        .unwrap()
+        .into_base();
     assert!((r - 4e9).abs() < 1.);
 }
 

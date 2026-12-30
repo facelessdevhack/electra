@@ -130,6 +130,10 @@ pub(super) trait Model<const N: usize> {
     /// Voltages closer to the last linearization at `old`, where a step to `new` leaves
     /// the region in which that linearization says something.
     fn limit(&self, new: [f64; N], old: &[f64; N]) -> [f64; N];
+    /// Whether this device has an ideal zero-series-resistance junction running away at `volts`.
+    fn runaway_junction(&self, _volts: &[f64; N]) -> bool {
+        false
+    }
 
     /// Currents with the conductance `shunt` beside each junction.
     #[inline]
@@ -159,6 +163,9 @@ impl<M: Model<N>, const N: usize> Model<N> for &M {
     }
     fn limit(&self, new: [f64; N], old: &[f64; N]) -> [f64; N] {
         (**self).limit(new, old)
+    }
+    fn runaway_junction(&self, volts: &[f64; N]) -> bool {
+        (**self).runaway_junction(volts)
     }
 }
 
@@ -257,6 +264,17 @@ impl Model<2> for DiodeModel {
     }
     fn limit(&self, new: [f64; 2], old: &[f64; 2]) -> [f64; 2] {
         [self.limited(new[0], old[0]), 0.]
+    }
+    fn runaway_junction(&self, volts: &[f64; 2]) -> bool {
+        if self.series().into_base() != 0. {
+            return false;
+        }
+        match self.evaluate(volts[0]) {
+            None => true,
+            Some([current, conductance]) => {
+                !current.is_finite() || !conductance.is_finite() || conductance > 1e12
+            }
+        }
     }
 }
 

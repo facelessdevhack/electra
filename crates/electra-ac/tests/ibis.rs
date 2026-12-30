@@ -76,15 +76,15 @@ fn units_references_and_corners_follow_the_specification() {
         .collect();
     assert_eq!(names, ["DRV", "LAST"]);
     // A capital M is mega.
-    near(file.models[1].c_comp.typ, 1e6);
+    near(file.models[1].c_comp.typ.map(|c| c.into_base()), 1e6);
     let model = &file.models[0];
-    near(model.c_comp.typ, 1.2e-12);
-    near(model.c_comp.max, 1.6e-12);
-    near(model.voltage_range.typ, 3.3);
+    near(model.c_comp.typ.map(|c| c.into_base()), 1.2e-12);
+    near(model.c_comp.max.map(|c| c.into_base()), 1.6e-12);
+    near(model.voltage_range.typ.map(|v| v.into_base()), 3.3);
     let ramp = model.ramp.unwrap();
-    near(ramp.dv_dt_r.typ, 2e9);
-    near(ramp.dv_dt_r.max, 4e9);
-    near(Some(ramp.load), 500.);
+    near(ramp.dv_dt_r.typ.map(|s| s.into_base()), 2e9);
+    near(ramp.dv_dt_r.max.map(|s| s.into_base()), 4e9);
+    near(Some(ramp.load.into_base()), 500.);
     assert_eq!(model.ignored, ["vinl", "rising waveform", "add submodel"]);
 
     use IbisCorner::{Max, Min, Typ};

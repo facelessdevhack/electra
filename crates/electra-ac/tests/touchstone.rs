@@ -173,7 +173,7 @@ fn touchstone_v2_nport_triangular_passivity_and_z_y_inversion() {
         for j in 0..3 {
             let mut sum = Complex64::new(0., 0.);
             for k in 0..3 {
-                sum += z[i * 3 + k] * y[k * 3 + j];
+                sum += z[i * 3 + k].into_base() * y[k * 3 + j].into_base();
             }
             let want = Complex64::new(if i == j { 1. } else { 0. }, 0.);
             close_c(sum, want, 1e-12);
@@ -448,7 +448,7 @@ fn touchstone_np_renormalize_and_mixed_mode_round_trip() {
     );
     let z_asym = asym.to_z_parameters().unwrap();
     for i in 0..4 {
-        assert!((z_asym[0].1[i] - z_orig[0].1[i]).norm() < 1e-11);
+        assert!((z_asym[0].1[i].into_base() - z_orig[0].1[i].into_base()).norm() < 1e-11);
     }
     let back = asym.renormalize(&[z50, z50]).unwrap();
     for i in 0..4 {
@@ -483,6 +483,17 @@ fn touchstone_np_renormalize_and_mixed_mode_round_trip() {
     assert!((mm.differential_reference.into_base() - 100.).abs() < 1e-12);
     assert!((mm.common_reference.into_base() - 25.).abs() < 1e-12);
     assert!(mm.points[0].scd[1][0].norm() < 1e-14);
+    let il = mm.differential_insertion_loss();
+    let rl = mm.differential_return_loss();
+    let mc = mm.mode_conversion();
+    let il_db = il[0].1.square_law_power().in_unit::<electra_ac::Decibel>();
+    let rl_db = rl[0].1.square_law_power().in_unit::<electra_ac::Decibel>();
+    let mc_db = mc[0].1.square_law_power().in_unit::<electra_ac::Decibel>();
+    let want_il = -20. * mm.points[0].sdd[1][0].norm().log10();
+    let want_rl = -20. * mm.points[0].sdd[0][0].norm().log10();
+    assert!((il_db - want_il).abs() < 1e-12, "{il_db} vs {want_il}");
+    assert!((rl_db - want_rl).abs() < 1e-12, "{rl_db} vs {want_rl}");
+    assert!(mc_db < -200., "symmetric 4-port SCD21={mc_db} dB");
     let rt = mm.to_single_ended((0, 2), (1, 3)).unwrap();
     for (got, want) in rt.points[0].1.iter().zip(&s4_mat) {
         assert!((*got - *want).norm() < 1e-13);

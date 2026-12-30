@@ -381,8 +381,11 @@ fn coupled_trace_4p_mixed_mode_cascade_deembed_and_renorm() {
         assert!(pt.scd[1][0].norm() < 1e-12, "SCD21={}", pt.scd[1][0]);
         assert!(pt.sdc[1][0].norm() < 1e-12, "SDC21={}", pt.sdc[1][0]);
     }
-    let il = mm_full.differential_insertion_loss_db();
-    assert!(il.iter().all(|(_, db)| *db > 0.));
+    let il = mm_full.differential_insertion_loss();
+    assert!(
+        il.iter()
+            .all(|(_, lvl)| lvl.square_law_power().in_unit::<electra_ac::Decibel>() > 0.)
+    );
 
     let diff_half = mm_half.to_differential_2p();
     let diff_full = mm_full.to_differential_2p();

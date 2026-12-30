@@ -446,3 +446,23 @@ fn nonlinear_transient_fails_closed_on_invalid_inputs_and_budgets() {
         Err(NonlinearError::Convergence { iterations: 2 })
     ));
 }
+
+#[test]
+fn nonlinear_transient_reports_step_and_newton_stats() {
+    let d_model = DiodeModel::new(
+        JunctionDiode::new(amp(1e-14), Dimensionless::from_base(1.), temp_room()).unwrap(),
+    )
+    .with_series(ohm(10.))
+    .unwrap();
+    let deck = "V1 in 0 SIN(0 5 100k)\nR1 in out 100\nC1 out 0 1n\n.tran 5u 20u";
+    let mut net = NonlinearCircuit::new(parse(deck).unwrap());
+    net.diode("D1", ["out", "0"], &d_model).unwrap();
+    let run = net.transient(NewtonOptions::default()).unwrap();
+    assert!(run.stats.accepted > 0, "{:?}", run.stats);
+    assert!(run.stats.newton_iterations > 0, "{:?}", run.stats);
+    assert!(
+        run.stats.rejected_lte + run.stats.rejected_newton > 0,
+        "expected step rejections on coarse diode clipper run: {:?}",
+        run.stats
+    );
+}

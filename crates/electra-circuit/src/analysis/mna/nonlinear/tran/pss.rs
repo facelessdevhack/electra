@@ -767,6 +767,7 @@ pub(in crate::analysis::mna::nonlinear) fn run(
             samples: best.unwrap_or(lap.samples),
             residual_amperes: shooting.course.worst.0,
             residual_volts: shooting.course.worst.1,
+            stats: shooting.course.stats,
         },
         is_stable: multipliers.iter().all(|mu| mu.norm() < 1. + 1e-6),
         floquet_multipliers: multipliers,

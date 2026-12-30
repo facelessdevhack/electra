@@ -15,6 +15,14 @@ pub enum NonlinearError {
         /// Linear solutions used in all attempts.
         iterations: usize,
     },
+    /// An ideal junction with zero series resistance (`RS = 0`) ran away across a voltage
+    /// source or other stiff driver.
+    UnboundedJunction {
+        /// Linear solutions used before aborting.
+        iterations: usize,
+        /// Names of the offending zero-`RS` junction device(s).
+        devices: Vec<String>,
+    },
     /// The linear part of the circuit cannot be solved, or a check of the solution failed.
     Linear(MnaError),
     /// Failure at one point of a transfer curve.
@@ -34,6 +42,16 @@ impl fmt::Display for NonlinearError {
             Self::Floating(node) => write!(f, "node {node} has no path to the reference"),
             Self::Convergence { iterations } => {
                 write!(f, "no solution after {iterations} Newton iterations")
+            }
+            Self::UnboundedJunction {
+                iterations,
+                devices,
+            } => {
+                write!(
+                    f,
+                    "unbounded ideal junction in {} after {iterations} Newton iterations; add series resistance RS to bound forward current",
+                    devices.join(", ")
+                )
             }
             Self::Linear(e) => e.fmt(f),
             Self::Point(value, e) => write!(f, "sweep failed at {value}: {e}"),
