@@ -264,8 +264,14 @@ impl<'s, A: Algebra> Parser<'s, '_, A> {
                         .find(|c: char| !c.is_ascii_alphabetic())
                         .unwrap_or(after.len());
                     let candidate = &after[..uend];
-                    let followed_by_call = after[uend..].trim_start().starts_with('(');
+                    let tail = &after[uend..];
+                    let continues_ident = tail
+                        .chars()
+                        .next()
+                        .is_some_and(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '$'));
+                    let followed_by_call = tail.trim_start().starts_with('(');
                     if !candidate.is_empty()
+                        && !continues_ident
                         && !followed_by_call
                         && super::value::is_unit_token(candidate)
                     {
@@ -412,8 +418,7 @@ fn evaluate(text: &str, names: impl FnMut(&str) -> Result<f64, String>) -> Resul
 /// Text inside the braces of `{expr}`, or a text without braces.
 fn unbraced(token: &str) -> &str {
     let token = token.trim();
-    let inner = token.strip_prefix('{').and_then(|s| s.strip_suffix('}'));
-    inner.unwrap_or(token)
+    super::value::strip_outer_braces(token).unwrap_or(token)
 }
 
 /// Parameters `name=expression` in the order of a deck, with lowercase names.

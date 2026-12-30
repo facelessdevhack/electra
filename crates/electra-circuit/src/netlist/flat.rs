@@ -39,7 +39,7 @@ pub(super) fn parse(text: &str) -> Result<Circuit, ParseError> {
         let card = Device::read(name, &fields[1..]).map_err(err)?;
         let value = match card.magnitude {
             super::device::Magnitude::Token(token)
-                if token.starts_with('{') && token.ends_with('}') =>
+                if super::value::strip_outer_braces(token).is_some() =>
             {
                 let expr = super::value::DimExpr::compile(token, |name| {
                     Err(format!("unknown local parameter {name}"))

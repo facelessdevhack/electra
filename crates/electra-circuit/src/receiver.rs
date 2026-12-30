@@ -398,7 +398,11 @@ impl GainBlankingStage {
                     out.push(Pressure::from_base(0.0));
                 }
                 ReceiverState::Active { gain } => {
-                    out.push(Pressure::from_base(p_pa * gain.into_base()));
+                    let scaled = p_pa * gain.into_base();
+                    if !scaled.is_finite() {
+                        return Err(ReceiverError::NonFiniteSample { index: idx });
+                    }
+                    out.push(Pressure::from_base(scaled));
                 }
             }
         }
@@ -506,6 +510,9 @@ impl BackgroundRail {
         let mut peak = 0.0_f64;
         for (idx, (&t, &p)) in times.iter().zip(background).enumerate() {
             let ts = t.into_base();
+            if !ts.is_finite() {
+                return Err(ReceiverError::InvalidBlanking("timestamps must be finite"));
+            }
             if ts >= s && ts <= e {
                 let v = p.into_base();
                 if !v.is_finite() {
@@ -587,6 +594,13 @@ impl AdcQuantizer {
     /// Construct a validated single-rounding quantizer.
     pub fn new(resolution: AdcResolution, rail: BackgroundRail) -> Result<Self, ReceiverError> {
         resolution.validate()?;
+        if let AdcResolution::Bits(bits) = resolution {
+            let half_levels = (1u64 << (bits - 1)) as f64;
+            let step = rail.rail().into_base() / half_levels;
+            if !step.is_finite() || step <= 0.0 {
+                return Err(ReceiverError::ZeroBackgroundRail);
+            }
+        }
         Ok(Self { resolution, rail })
     }
 
@@ -840,7 +854,11 @@ impl UltrasoundReceiverChain {
             let n = noise_draws
                 .as_ref()
                 .map_or(0.0, |draws| draws[idx].into_base());
-            combined.push(Pressure::from_base(v + n));
+            let sum = v + n;
+            if !sum.is_finite() {
+                return Err(ReceiverError::NonFiniteSample { index: idx });
+            }
+            combined.push(Pressure::from_base(sum));
         }
         let (analog, blanked) = self.frontend.apply(times, &combined)?;
         Ok((analog, noise_rms, blanked))

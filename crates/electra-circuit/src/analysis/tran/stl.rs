@@ -183,7 +183,7 @@ impl fmt::Display for StlError {
             } => write!(
                 f,
                 "STL trace timestamps must be strictly increasing: t[{index}] = {current_s} s <= t[{}] = {previous_s} s",
-                index - 1
+                index.saturating_sub(1)
             ),
             Self::LengthMismatch {
                 signal,
@@ -318,14 +318,25 @@ impl StlExpr {
     }
 
     /// Reference a [`TranSignal`] using its canonical SPICE display name (`V(node)`, `I(part)`).
+    ///
+    /// Ground nodes (`"0"` and ASCII case-insensitive `"gnd"`) resolve to constant `0.0 V`.
     #[must_use]
     pub fn from_tran_signal(signal: &TranSignal) -> Self {
+        let node_expr = |node: &str| {
+            if node == "0" || node.eq_ignore_ascii_case("gnd") {
+                Self::Constant(StlValue {
+                    dim: SignalDim::Voltage,
+                    base: 0.0,
+                })
+            } else {
+                Self::voltage(format!("V({node})"))
+            }
+        };
         match signal {
-            TranSignal::Voltage(node) => Self::voltage(format!("V({node})")),
-            TranSignal::VoltageDiff(pos, neg) => Self::Sub(
-                Box::new(Self::voltage(format!("V({pos})"))),
-                Box::new(Self::voltage(format!("V({neg})"))),
-            ),
+            TranSignal::Voltage(node) => node_expr(node),
+            TranSignal::VoltageDiff(pos, neg) => {
+                Self::Sub(Box::new(node_expr(pos)), Box::new(node_expr(neg)))
+            }
             TranSignal::Current(part) => Self::current(format!("I({part})")),
         }
     }
@@ -393,25 +404,79 @@ impl StlExpr {
         }
     }
 
+    /// Recursively validate dimensional consistency and finiteness of all sub-expressions.
+    ///
+    /// Ensures invariants hold even when enum variants are constructed directly without the
+    /// checked helper methods.
+    pub fn validate(&self) -> Result<SignalDim, StlError> {
+        match self {
+            Self::Signal { dim, .. } => Ok(*dim),
+            Self::Constant(v) => {
+                if !v.base.is_finite() {
+                    return Err(StlError::NonFinite {
+                        context: format!("STL constant ({})", v.dim),
+                    });
+                }
+                Ok(v.dim)
+            }
+            Self::Neg(inner) | Self::Abs(inner) => inner.validate(),
+            Self::Scale(k, inner) => {
+                if !k.is_finite() {
+                    return Err(StlError::NonFinite {
+                        context: "STL scale factor".into(),
+                    });
+                }
+                inner.validate()
+            }
+            Self::Add(lhs, rhs) => {
+                let dl = lhs.validate()?;
+                let dr = rhs.validate()?;
+                if dl != dr {
+                    return Err(StlError::DimensionMismatch {
+                        context: "STL addition".into(),
+                        expected: dl,
+                        found: dr,
+                    });
+                }
+                Ok(dl)
+            }
+            Self::Sub(lhs, rhs) => {
+                let dl = lhs.validate()?;
+                let dr = rhs.validate()?;
+                if dl != dr {
+                    return Err(StlError::DimensionMismatch {
+                        context: "STL subtraction".into(),
+                        expected: dl,
+                        found: dr,
+                    });
+                }
+                Ok(dl)
+            }
+        }
+    }
+
     fn eval_series(&self, trace: &StlTrace) -> Result<Vec<f64>, StlError> {
+        let _ = self.validate()?;
         let n = trace.len();
+        let check_finite = |series: Vec<f64>, ctx: &str| -> Result<Vec<f64>, StlError> {
+            if let Some(idx) = series.iter().position(|v| !v.is_finite()) {
+                return Err(StlError::NonFinite {
+                    context: format!("{ctx} at sample index {idx}"),
+                });
+            }
+            Ok(series)
+        };
         match self {
             Self::Signal { name, dim } => {
-                let (trace_dim, values) =
-                    trace
-                        .channels
-                        .get(name)
-                        .ok_or_else(|| StlError::MissingSignal {
-                            signal: name.clone(),
-                        })?;
-                if *trace_dim != *dim {
+                let (trace_dim, values) = trace.lookup_channel(name)?;
+                if trace_dim != *dim {
                     return Err(StlError::DimensionMismatch {
                         context: format!("STL signal '{name}'"),
                         expected: *dim,
-                        found: *trace_dim,
+                        found: trace_dim,
                     });
                 }
-                Ok(values.clone())
+                Ok(values.to_vec())
             }
             Self::Constant(v) => Ok(vec![v.base; n]),
             Self::Neg(inner) => Ok(inner.eval_series(trace)?.into_iter().map(|x| -x).collect()),
@@ -420,20 +485,25 @@ impl StlExpr {
                 .into_iter()
                 .map(f64::abs)
                 .collect()),
-            Self::Scale(k, inner) => Ok(inner
-                .eval_series(trace)?
-                .into_iter()
-                .map(|x| k * x)
-                .collect()),
+            Self::Scale(k, inner) => {
+                let out = inner
+                    .eval_series(trace)?
+                    .into_iter()
+                    .map(|x| k * x)
+                    .collect();
+                check_finite(out, "STL scaling")
+            }
             Self::Add(lhs, rhs) => {
                 let a = lhs.eval_series(trace)?;
                 let b = rhs.eval_series(trace)?;
-                Ok(a.into_iter().zip(b).map(|(x, y)| x + y).collect())
+                let out = a.into_iter().zip(b).map(|(x, y)| x + y).collect();
+                check_finite(out, "STL addition")
             }
             Self::Sub(lhs, rhs) => {
                 let a = lhs.eval_series(trace)?;
                 let b = rhs.eval_series(trace)?;
-                Ok(a.into_iter().zip(b).map(|(x, y)| x - y).collect())
+                let out = a.into_iter().zip(b).map(|(x, y)| x - y).collect();
+                check_finite(out, "STL subtraction")
             }
         }
     }
@@ -474,11 +544,13 @@ pub struct StlPredicate {
 impl StlPredicate {
     /// Construct a dimension-checked predicate `lhs <op> rhs`.
     pub fn new(lhs: StlExpr, op: CompareOp, rhs: StlExpr) -> Result<Self, StlError> {
-        if lhs.dim() != rhs.dim() {
+        let dl = lhs.validate()?;
+        let dr = rhs.validate()?;
+        if dl != dr {
             return Err(StlError::DimensionMismatch {
                 context: "STL predicate comparison".into(),
-                expected: lhs.dim(),
-                found: rhs.dim(),
+                expected: dl,
+                found: dr,
             });
         }
         Ok(Self { lhs, op, rhs })
@@ -513,10 +585,15 @@ impl StlPredicate {
     fn robustness_series(&self, trace: &StlTrace) -> Result<Vec<f64>, StlError> {
         let a = self.lhs.eval_series(trace)?;
         let b = self.rhs.eval_series(trace)?;
-        let series = match self.op {
+        let series: Vec<f64> = match self.op {
             CompareOp::Le | CompareOp::Lt => a.into_iter().zip(b).map(|(x, y)| y - x).collect(),
             CompareOp::Ge | CompareOp::Gt => a.into_iter().zip(b).map(|(x, y)| x - y).collect(),
         };
+        if let Some(idx) = series.iter().position(|v| !v.is_finite()) {
+            return Err(StlError::NonFinite {
+                context: format!("STL predicate margin at sample index {idx}"),
+            });
+        }
         Ok(series)
     }
 }
@@ -788,16 +865,32 @@ impl std::ops::Not for StlFormula {
 fn window_indices(times: &[f64], i: usize, interval: TimeInterval) -> std::ops::Range<usize> {
     let t_i = times[i];
     let a = interval.start.into_base();
-    let lo_target = t_i + a;
-    let lo_tol = 4.0 * f64::EPSILON * t_i.abs().max(a.abs()).max(lo_target.abs());
-    let start_idx = i + times[i..].partition_point(|&t| t + lo_tol < lo_target);
+    let start_idx = if a == 0.0 {
+        i
+    } else {
+        let lo_target = t_i + a;
+        if !lo_target.is_finite() {
+            return times.len()..times.len();
+        }
+        let lo_tol = 4.0 * f64::EPSILON * t_i.abs().max(a.abs()).max(lo_target.abs());
+        i + times[i..].partition_point(|&t| t + lo_tol < lo_target)
+    };
     let end_idx = match interval.end {
         None => times.len(),
         Some(end) => {
             let b = end.into_base();
-            let hi_target = t_i + b;
-            let hi_tol = 4.0 * f64::EPSILON * t_i.abs().max(b.abs()).max(hi_target.abs());
-            start_idx + times[start_idx..].partition_point(|&t| t <= hi_target + hi_tol)
+            if b == 0.0 {
+                // `0 <= a <= b == 0` is a point interval `[0, 0]`: only sample `i` matches.
+                i + 1
+            } else {
+                let hi_target = t_i + b;
+                if !hi_target.is_finite() {
+                    times.len()
+                } else {
+                    let hi_tol = 4.0 * f64::EPSILON * t_i.abs().max(b.abs()).max(hi_target.abs());
+                    start_idx + times[start_idx..].partition_point(|&t| t <= hi_target + hi_tol)
+                }
+            }
         }
     };
     start_idx..end_idx
@@ -897,10 +990,32 @@ impl StlTrace {
         )
     }
 
+    /// Look up a channel by exact name first, falling back to a unique ASCII case-insensitive match
+    /// so SPICE-style names (e.g. `V(OUT)` vs `V(out)`) resolve without breaking distinct custom keys.
+    fn lookup_channel(&self, name: &str) -> Result<(SignalDim, &[f64]), StlError> {
+        if let Some((dim, values)) = self.channels.get(name) {
+            return Ok((*dim, values));
+        }
+        let mut found: Option<(SignalDim, &[f64])> = None;
+        for (key, (dim, values)) in &self.channels {
+            if key.eq_ignore_ascii_case(name) {
+                if found.is_some() {
+                    return Err(StlError::MissingSignal {
+                        signal: name.to_owned(),
+                    });
+                }
+                found = Some((*dim, values.as_slice()));
+            }
+        }
+        found.ok_or_else(|| StlError::MissingSignal {
+            signal: name.to_owned(),
+        })
+    }
+
     /// Build a validated [`StlTrace`] directly from a [`Transient`] simulation result.
     ///
-    /// Registers every node voltage as `"V(<node>)"` (and `"<node>"` if distinct) and every
-    /// branch current as `"I(<part>)"`.
+    /// Registers every non-ground node voltage as `"V(<node>)"` and every voltage-defined branch
+    /// current as `"I(<part>)"`.
     pub fn from_transient(transient: &Transient) -> Result<Self, StlError> {
         let times: Vec<Time> = transient.samples.iter().map(|s| s.time).collect();
         let mut trace = Self::new(times)?;

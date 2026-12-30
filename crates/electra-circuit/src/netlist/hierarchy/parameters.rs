@@ -1,5 +1,7 @@
 use super::{
-    super::value::{Dim, DimExpr, DimValue, Unit, Value, is_unit_token, parse_plain_number},
+    super::value::{
+        Dim, DimExpr, DimValue, Unit, Value, is_unit_token, parse_plain_number, strip_outer_braces,
+    },
     source::{Deck, Loc},
 };
 use crate::FileError;
@@ -105,7 +107,9 @@ fn take_value_slice(s: &str) -> Result<(&str, &str), String> {
         let trimmed = after.trim_start();
         let next_end = trimmed.find(char::is_whitespace).unwrap_or(trimmed.len());
         let next_tok = &trimmed[..next_end];
-        if !next_tok.is_empty() && !next_tok.contains('=') && is_unit_token(next_tok) {
+        let is_next_assign =
+            next_tok.contains('=') || trimmed[next_end..].trim_start().starts_with('=');
+        if !next_tok.is_empty() && !is_next_assign && is_unit_token(next_tok) {
             let lead_ws = after.len() - trimmed.len();
             let total_end = i + lead_ws + next_end;
             return Ok((&s[..total_end], &s[total_end..]));
@@ -135,10 +139,9 @@ pub(super) fn declare_raw<'a>(
 /// rather than a single literal token (so bare untyped `.param r=5` still reports `needs a unit`).
 fn is_param_expr(raw: &str) -> bool {
     let trimmed = raw.trim();
-    if trimmed.starts_with('{') && trimmed.ends_with('}') {
-        return true;
-    }
-    if trimmed.contains(['(', ')', '*', '/', '^', '?', ':', '<', '>', '&', '|']) {
+    if trimmed.contains([
+        '{', '}', '(', ')', '*', '/', '^', '?', ':', '<', '>', '&', '|',
+    ]) {
         return true;
     }
     // Check for binary `+` or `-` outside scientific notation exponents (`1e-3`, `1E+3`).
@@ -289,6 +292,19 @@ impl Operand {
         Self::bind_dim(token, want.dim(), Some(want), params)
     }
 
+    /// Bind a spaced quantity literal `number_token unit_token` to a target `Dim`.
+    pub fn bind_dim_spaced(
+        number_token: &str,
+        unit_token: &str,
+        want_dim: Dim,
+    ) -> Result<Self, String> {
+        let dim_val = DimValue::parse_spaced(number_token, unit_token)?;
+        if dim_val.dim != want_dim {
+            return Err(format!("expected {want_dim}, got {}", dim_val.dim));
+        }
+        Ok(Self::Constant(dim_val))
+    }
+
     /// Bind a token to a target `Dim` (e.g. a subcircuit formal parameter's dimension).
     pub fn bind_dim(
         token: &str,
@@ -296,7 +312,7 @@ impl Operand {
         want_unit: Option<Unit>,
         params: &[CompiledParam],
     ) -> Result<Self, String> {
-        if let Some(inner) = token.strip_prefix('{').and_then(|t| t.strip_suffix('}')) {
+        if let Some(inner) = strip_outer_braces(token) {
             let trimmed = inner.trim();
             // Fast path for a bare single parameter reference `{key}`: keeps exact diagnostic wording.
             let plain_ident = !trimmed.is_empty()

@@ -407,11 +407,31 @@ pub(super) fn is_unit_token(token: &str) -> bool {
     parse_unit_token(token).is_some()
 }
 
+/// Strip a single matching outer `{...}` pair only when the opening `{` closes at the end.
+pub(super) fn strip_outer_braces(s: &str) -> Option<&str> {
+    let rest = s.strip_prefix('{')?;
+    let mut depth = 1usize;
+    for (i, ch) in rest.char_indices() {
+        match ch {
+            '{' => depth += 1,
+            '}' => {
+                depth -= 1;
+                if depth == 0 {
+                    return (i + 1 == rest.len()).then_some(&rest[..i]);
+                }
+            }
+            _ => {}
+        }
+    }
+    None
+}
+
 /// Split an attached unit suffix from a literal token (e.g. `"4.7pF"` -> `("4.7p", Dim::FARAD, 1.0)`).
 ///
 /// Careful with SPICE single-letter scale factors:
 /// - `10m` is NOT meters (it's bare SPICE milli); `10mm`/`10um`/`10cm` ARE meters.
-/// - `4.7f` is NOT farads (it's bare SPICE femto); `4.7pF`/`4.7pf`/`1F` ARE farads.
+/// - `4.7f` and `1F` are NOT farads (they are bare SPICE femto); `4.7pF`/`4.7pf`/`1fF` and
+///   spaced `1 F` ARE farads.
 fn split_labelled_unit(token: &str) -> Option<(&str, Dim, f64)> {
     // Check `mil` before single-letter units.
     if let Some(split) = token.len().checked_sub(3)
@@ -451,8 +471,7 @@ fn split_labelled_unit(token: &str) -> Option<(&str, Dim, f64)> {
         "A" | "a" => Dim::AMPERE,
         "S" => Dim::SIEMENS,
         "s" => Dim::SECOND,
-        "F" => Dim::FARAD,
-        "f" if has_alpha_prefix => Dim::FARAD,
+        "F" | "f" if has_alpha_prefix => Dim::FARAD,
         "H" | "h" => Dim::HENRY,
         "m" if has_alpha_prefix => Dim::METER,
         "W" | "w" => Dim::WATT,
@@ -464,9 +483,12 @@ fn split_labelled_unit(token: &str) -> Option<(&str, Dim, f64)> {
 }
 
 fn parse_scaled_prefix(prefix: &str, extra_scale: f64) -> Option<f64> {
-    let base = magnitude(prefix)?;
-    let scaled = base * extra_scale;
-    if scaled == 0.0 && has_nonzero_mantissa(prefix) {
+    let numeric = prefix.trim_end_matches(|c: char| c.is_ascii_alphabetic());
+    let scale_str = &prefix[numeric.len()..];
+    let factor = spice_prefix_scale(scale_str)?;
+    let value = parse_plain_number(numeric)?;
+    let scaled = value * factor * extra_scale;
+    if scaled == 0.0 && has_nonzero_mantissa(numeric) {
         return None;
     }
     scaled.is_finite().then_some(scaled)
@@ -618,9 +640,14 @@ enum DimOp {
     Neg,
     Not,
     Binary(Operator),
+    PowFunc,
+    PwrFunc,
     Unary(DimUnary),
     MinMax(bool),
-    Choose,
+    /// Pop condition; if `0.0`, skip `skip` following instructions.
+    JumpIfZero(usize),
+    /// Unconditionally skip `skip` following instructions.
+    Jump(usize),
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -666,10 +693,7 @@ impl DimExpr {
         lookup: impl FnMut(&str) -> Result<(usize, Dim), String>,
     ) -> Result<Self, String> {
         let trimmed = source.trim();
-        let inner = trimmed
-            .strip_prefix('{')
-            .and_then(|s| s.strip_suffix('}'))
-            .unwrap_or(trimmed);
+        let inner = strip_outer_braces(trimmed).unwrap_or(trimmed);
         let mut compiler = DimCompiler { lookup };
         let built = expr::parse(inner, &mut compiler)?;
         Ok(Self {
@@ -681,8 +705,9 @@ impl DimExpr {
     /// Evaluate the compiled expression against resolved parameter values.
     pub fn eval(&self, env: &[DimValue]) -> Result<DimValue, String> {
         let mut stack = Vec::with_capacity(8);
-        for &op in &self.ops {
-            match op {
+        let mut pc = 0usize;
+        while pc < self.ops.len() {
+            match self.ops[pc] {
                 DimOp::Const(v) => stack.push(v),
                 DimOp::Param(slot) => stack.push(env[slot].value),
                 DimOp::Neg => {
@@ -715,6 +740,16 @@ impl DimExpr {
                         _ => f64::from(operator.test(a, b).unwrap_or_default()),
                     };
                     stack.push(v);
+                }
+                DimOp::PowFunc => {
+                    let b = stack.pop().expect("rhs");
+                    let a = stack.pop().expect("lhs");
+                    stack.push(a.powf(b));
+                }
+                DimOp::PwrFunc => {
+                    let b = stack.pop().expect("rhs");
+                    let a = stack.pop().expect("lhs");
+                    stack.push(a.abs().powf(b));
                 }
                 DimOp::Unary(func) => {
                     let x = stack.pop().expect("operand");
@@ -768,13 +803,19 @@ impl DimExpr {
                     let a = stack.pop().expect("lhs");
                     stack.push(if is_max { a.max(b) } else { a.min(b) });
                 }
-                DimOp::Choose => {
-                    let no = stack.pop().expect("no");
-                    let yes = stack.pop().expect("yes");
+                DimOp::JumpIfZero(skip) => {
                     let cond = stack.pop().expect("cond");
-                    stack.push(if cond != 0.0 { yes } else { no });
+                    if cond == 0.0 {
+                        pc += 1 + skip;
+                        continue;
+                    }
+                }
+                DimOp::Jump(skip) => {
+                    pc += 1 + skip;
+                    continue;
                 }
             }
+            pc += 1;
         }
         let value = stack.pop().expect("result");
         if !value.is_finite() {
@@ -802,6 +843,28 @@ impl BuiltDim {
             constant: Some(value),
         }
     }
+}
+
+fn pow_result_dim(a_dim: Dim, b_dim: Dim, b_const: Option<f64>) -> Result<Dim, String> {
+    if b_dim != Dim::DIMENSIONLESS {
+        return Err(format!("exponent must be dimensionless, got {b_dim}"));
+    }
+    if a_dim == Dim::DIMENSIONLESS {
+        return Ok(Dim::DIMENSIONLESS);
+    }
+    let exp = b_const.ok_or_else(|| {
+        format!("raising dimensioned quantity ({a_dim}) requires a constant integer exponent")
+    })?;
+    let rounded = exp.round();
+    if (exp - rounded).abs() > 1e-12
+        || !rounded.is_finite()
+        || !(i32::MIN as f64..=i32::MAX as f64).contains(&rounded)
+    {
+        return Err(format!(
+            "raising dimensioned quantity ({a_dim}) requires an integer exponent, got {exp}"
+        ));
+    }
+    a_dim.powi(rounded as i32)
 }
 
 struct DimCompiler<F> {
@@ -906,43 +969,15 @@ impl<F: FnMut(&str) -> Result<(usize, Dim), String>> Algebra for DimCompiler<F> 
             Operator::Div => {
                 let dim = a.dim.div(b.dim)?;
                 let c = match (a.constant, b.constant) {
-                    (Some(_), Some(0.0)) => {
-                        return Err("division by zero in an expression".into());
-                    }
-                    (Some(x), Some(y)) => Some(x / y),
+                    (Some(x), Some(y)) if y != 0.0 => Some(x / y),
                     _ => None,
                 };
                 (dim, c)
             }
             Operator::Pow => {
-                if b.dim != Dim::DIMENSIONLESS {
-                    return Err(format!("exponent must be dimensionless, got {}", b.dim));
-                }
-                let dim = if a.dim == Dim::DIMENSIONLESS {
-                    Dim::DIMENSIONLESS
-                } else {
-                    let exp = b.constant.ok_or_else(|| {
-                        format!(
-                            "raising dimensioned quantity ({}) requires a constant integer exponent",
-                            a.dim
-                        )
-                    })?;
-                    let rounded = exp.round();
-                    if (exp - rounded).abs() > 1e-12 || !rounded.is_finite() {
-                        return Err(format!(
-                            "raising dimensioned quantity ({}) requires an integer exponent, got {exp}",
-                            a.dim
-                        ));
-                    }
-                    a.dim.powi(rounded as i32)?
-                };
+                let dim = pow_result_dim(a.dim, b.dim, b.constant)?;
                 let c = match (a.constant, b.constant) {
-                    (Some(x), Some(y)) => {
-                        if x < 0.0 && y % 2.0 != 0.0 {
-                            return Err("a negative base needs pow(x, y) or pwr(x, y)".into());
-                        }
-                        Some(x.powf(y))
-                    }
+                    (Some(x), Some(y)) if !(x < 0.0 && y % 2.0 != 0.0) => Some(x.powf(y)),
                     _ => None,
                 };
                 (dim, c)
@@ -1000,10 +1035,16 @@ impl<F: FnMut(&str) -> Result<(usize, Dim), String>> Algebra for DimCompiler<F> 
                 yes.dim, no.dim
             ));
         }
+        if let Some(c) = cond.constant {
+            return Ok(if c != 0.0 { yes } else { no });
+        }
         let dim = yes.dim;
+        let yes_len = yes.ops.len();
+        let no_len = no.ops.len();
+        cond.ops.push(DimOp::JumpIfZero(yes_len + 1));
         cond.ops.extend(yes.ops);
+        cond.ops.push(DimOp::Jump(no_len));
         cond.ops.extend(no.ops);
-        cond.ops.push(DimOp::Choose);
         Ok(BuiltDim {
             ops: cond.ops,
             dim,
@@ -1024,24 +1065,36 @@ impl<F: FnMut(&str) -> Result<(usize, Dim), String>> Algebra for DimCompiler<F> 
         match name {
             "abs" => {
                 let mut a = one(args)?;
+                if let Some(c) = a.constant {
+                    return Ok(BuiltDim::constant(c.abs(), a.dim));
+                }
                 a.ops.push(DimOp::Unary(DimUnary::Abs));
-                a.constant = a.constant.map(f64::abs);
                 Ok(a)
             }
             "sqrt" => {
                 let mut a = one(args)?;
                 let dim = a.dim.sqrt()?;
+                if let Some(c) = a.constant
+                    && c >= 0.0
+                {
+                    return Ok(BuiltDim::constant(c.sqrt(), dim));
+                }
                 a.ops.push(DimOp::Unary(DimUnary::Sqrt));
                 a.dim = dim;
-                a.constant = a.constant.filter(|&c| c >= 0.0).map(f64::sqrt);
+                a.constant = None;
                 Ok(a)
             }
             "sqr" => {
                 let mut a = one(args)?;
                 let dim = a.dim.powi(2)?;
+                if let Some(c) = a.constant
+                    && (c * c).is_finite()
+                {
+                    return Ok(BuiltDim::constant(c * c, dim));
+                }
                 a.ops.push(DimOp::Unary(DimUnary::Sqr));
                 a.dim = dim;
-                a.constant = a.constant.map(|c| c * c);
+                a.constant = None;
                 Ok(a)
             }
             "min" | "max" => {
@@ -1053,18 +1106,38 @@ impl<F: FnMut(&str) -> Result<(usize, Dim), String>> Algebra for DimCompiler<F> 
                     ));
                 }
                 let is_max = name == "max";
-                let constant = a
-                    .constant
-                    .zip(b.constant)
-                    .map(|(x, y)| if is_max { x.max(y) } else { x.min(y) });
+                if let Some((x, y)) = a.constant.zip(b.constant) {
+                    return Ok(BuiltDim::constant(
+                        if is_max { x.max(y) } else { x.min(y) },
+                        a.dim,
+                    ));
+                }
                 a.ops.extend(b.ops);
                 a.ops.push(DimOp::MinMax(is_max));
-                a.constant = constant;
+                a.constant = None;
                 Ok(a)
             }
-            "pow" => {
-                let [a, b] = two(args)?;
-                self.binary(Operator::Pow, a, b)
+            "pow" | "pwr" => {
+                let [mut a, b] = two(args)?;
+                let dim = pow_result_dim(a.dim, b.dim, b.constant)?;
+                let is_pwr = name == "pwr";
+                if let Some((x, y)) = a.constant.zip(b.constant) {
+                    let v = if is_pwr { x.abs().powf(y) } else { x.powf(y) };
+                    if v.is_finite() {
+                        return Ok(BuiltDim::constant(v, dim));
+                    }
+                }
+                a.ops.extend(b.ops);
+                a.ops.push(if is_pwr {
+                    DimOp::PwrFunc
+                } else {
+                    DimOp::PowFunc
+                });
+                Ok(BuiltDim {
+                    ops: a.ops,
+                    dim,
+                    constant: None,
+                })
             }
             _ => {
                 let func = match name {

@@ -252,3 +252,127 @@ R4 d 0 1k
         rel_close(dc_volts(&c, "a"), ohms, 1e-12);
     }
 }
+
+#[test]
+fn bare_1f_is_consistent_femto_and_mil_prefix_is_rejected() {
+    // Bare unspaced `1F` is SPICE femto (1e-15) everywhere, matching `C1 a 0 1F` and ngspice 42.
+    // Spaced `1 F` and prefixed `1fF`/`4.7pF` carry `Dim::FARAD`.
+    let deck = "\
+.param R1=1kOhm
+.param Rscaled={1F * 1e15 * R1}
+V1 in 0 10V
+R1 in out {Rscaled}
+R2 out 0 1kOhm
+.end";
+    let circuit = parse(deck).unwrap();
+    rel_close(dc_volts(&circuit, "out"), 5.0, 1e-12);
+
+    // Spaced `1 F` in `.param` IS 1 Farad and refuses on a resistor naming Ohm and F.
+    let err = parse(".param Cbig=1 F\nV1 in 0 1V\nR1 in 0 {Cbig}\n.end").unwrap_err();
+    assert!(
+        err.message.contains("Ohm") && err.message.contains('F'),
+        "got: {}",
+        err.message
+    );
+
+    // `mil` is a length unit (25.4e-6 m), NEVER a metric prefix before another unit.
+    for bogus in [
+        "C1 a 0 10milF",
+        "V1 a 0 10milV",
+        "R1 a 0 10milOhm",
+        "L1 a 0 10milH",
+    ] {
+        let d = format!("Vref ref 0 1V\nRref ref 0 1kOhm\n{bogus}\n.end");
+        assert!(
+            parse(&d).is_err(),
+            "bogus mil-prefixed literal '{bogus}' must be rejected"
+        );
+    }
+}
+
+#[test]
+fn pow_pwr_short_circuit_ternary_and_nested_braces_match_spice_expr() {
+    // `pow(-2, 3) == -8`, `pwr(-3, 3) == 27`, short-circuit ternary avoids untaken div-by-zero,
+    // and `{R1} + {R2}` inside `{...}` or unbraced param expressions works cleanly.
+    let deck = "\
+.param R1=1kOhm R2=2kOhm
+.param Rzero=0Ohm
+.param Rpow={abs(pow(-2, 3)) * R1}
+.param Rpwr={pwr(-3, 3) * R1}
+.param Rsafe_const={0 > 0 ? 1kOhm / 0 : 5kOhm}
+.param Rsafe_rt={Rzero != 0Ohm ? 1kOhm * 1kOhm / Rzero : 4kOhm}
+.param Rbraces={{R1} + {R2}}
+V1 in 0 10V
+Ra in n1 {Rpow}
+Rb n1 0 8kOhm
+Rc in n2 {Rpwr}
+Rd n2 0 27kOhm
+Re in n3 {Rsafe_const}
+Rf n3 0 5kOhm
+Rg in n4 {Rsafe_rt}
+Rh n4 0 4kOhm
+Ri in n5 {Rbraces}
+Rj n5 0 3kOhm
+.end";
+    let circuit = parse(deck).unwrap();
+    for node in ["n1", "n2", "n3", "n4", "n5"] {
+        rel_close(dc_volts(&circuit, node), 5.0, 1e-12);
+    }
+
+    // Subcircuit formal override with runtime ternary guard against division by zero.
+    let subckt = "\
+.subckt guard in out params: r=0Ohm
+.param reff={r != 0Ohm ? r : 10kOhm}
+Ra in out {reff}
+Rb out 0 10kOhm
+.ends
+V1 in 0 10V
+X1 in n1 guard r=0Ohm
+X2 in n2 guard r=10kOhm
+.end";
+    let circuit = parse(subckt).unwrap();
+    rel_close(dc_volts(&circuit, "n1"), 5.0, 1e-12);
+    rel_close(dc_volts(&circuit, "n2"), 5.0, 1e-12);
+}
+
+#[test]
+fn spaced_units_work_in_subckt_headers_x_overrides_and_spaced_equals_params() {
+    // `.param` with spaces around `=` must NOT steal the next parameter name (e.g. `v`, `s`, `a`)
+    // as a unit for the preceding number.
+    let spaced_eq = "\
+.param k = {2} v = 10 V
+.param r = 10 kOhm a = 2 mA
+V1 in 0 {v}
+R1 in out {r}
+R2 out 0 {k * r}
+.end";
+    let circuit = parse(spaced_eq).unwrap();
+    rel_close(dc_volts(&circuit, "out"), 10.0 * 20.0 / 30.0, 1e-12);
+
+    // `.param k = 10 v = 5V` must report that `k` needs a unit (NOT steal `v` as volts!).
+    let err = parse(".param k = 10 v = 5V\nV1 in 0 1V\nR1 in 0 1kOhm\n.end").unwrap_err();
+    assert!(
+        err.message.contains("needs a unit"),
+        "expected unit error on k, got: {}",
+        err.message
+    );
+
+    // `.subckt ... params:` and `X` overrides accept spaced quantity literals (`10 kOhm`, `5 kOhm`).
+    let subckt_spaced = "\
+.subckt div in out params: r1=10 kOhm r2={2 * r1}
+Ra in out {r1}
+Rb out 0 {r2}
+.ends
+V1 in 0 12V
+X1 in n1 div
+X2 in n2 div r1=5 kOhm
+X3 in n3 div r2=10 kOhm
+.end";
+    let circuit = parse(subckt_spaced).unwrap();
+    // X1: r1=10k, r2=20k -> V(n1) = 8 V.
+    rel_close(dc_volts(&circuit, "n1"), 8.0, 1e-12);
+    // X2: r1=5k, r2=10k -> V(n2) = 8 V.
+    rel_close(dc_volts(&circuit, "n2"), 8.0, 1e-12);
+    // X3: r1=10k, r2=10k -> V(n3) = 6 V.
+    rel_close(dc_volts(&circuit, "n3"), 6.0, 1e-12);
+}
