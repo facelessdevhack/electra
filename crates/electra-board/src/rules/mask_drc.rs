@@ -466,28 +466,48 @@ pub fn check_mask_drc(cell: &GdsCell, rules: &MaskDesignRules) -> Vec<MaskViolat
         }
     }
 
-    // 6. Quantum airbridge pier-to-underpass clearance check.
+    // 6. Quantum airbridge pier-to-underpass clearance check (including nested/overlapping polygons).
     for &(bridge_layer, under_layer, min_clr) in &rules.airbridge_rules {
         let req_m = length_from_nm(min_clr.0 as f64).into_base();
-        let bridges: Vec<(usize, Vec<Point>, f64)> = cell
-            .elements
-            .iter()
-            .enumerate()
-            .filter_map(|(i, e)| {
-                element_segments_and_halfwidth(e, bridge_layer).map(|(p, hw)| (i, p, hw))
-            })
-            .collect();
-        let unders: Vec<(usize, Vec<Point>, f64)> = cell
-            .elements
-            .iter()
-            .enumerate()
-            .filter_map(|(i, e)| {
-                element_segments_and_halfwidth(e, under_layer).map(|(p, hw)| (i, p, hw))
-            })
-            .collect();
+        let collect_layer = |target_layer: i16| -> Vec<SpaceFeature<'_>> {
+            cell.elements
+                .iter()
+                .enumerate()
+                .filter_map(|(i, e)| {
+                    let (polyline, half_width) = element_segments_and_halfwidth(e, target_layer)?;
+                    let polygon = match e {
+                        GdsElement::Boundary { points, .. } => Some(strip_closing_vertex(points)),
+                        _ => None,
+                    };
+                    Some(SpaceFeature {
+                        elem_idx: i,
+                        polyline,
+                        half_width,
+                        polygon,
+                    })
+                })
+                .collect()
+        };
+        let bridges = collect_layer(bridge_layer);
+        let unders = collect_layer(under_layer);
         for b in &bridges {
             for u in &unders {
-                let d_nm = polyline_pair_distance_nm(&b.1, &u.1) - b.2 - u.2;
+                let nested = b.polygon.is_some_and(|ring| {
+                    element_sample_points_with_midpoints(&cell.elements[u.elem_idx])
+                        .into_iter()
+                        .any(|pt| point_in_polygon(pt, ring))
+                }) || u.polygon.is_some_and(|ring| {
+                    element_sample_points_with_midpoints(&cell.elements[b.elem_idx])
+                        .into_iter()
+                        .any(|pt| point_in_polygon(pt, ring))
+                });
+                let d_nm = if nested {
+                    0.0
+                } else {
+                    polyline_pair_distance_nm(&b.polyline, &u.polyline)
+                        - b.half_width
+                        - u.half_width
+                };
                 if d_nm + 0.5 < min_clr.0 as f64 {
                     violations.push(MaskViolation {
                         kind: MaskViolationKind::AirbridgeClearance,
@@ -496,8 +516,8 @@ pub fn check_mask_drc(cell: &GdsCell, rules: &MaskDesignRules) -> Vec<MaskViolat
                         required: req_m,
                         message: format!(
                             "airbridge pier #{} (layer {bridge_layer}) to underpass #{} (layer {under_layer}) clearance {:.1} nm < {} nm",
-                            b.0,
-                            u.0,
+                            b.elem_idx,
+                            u.elem_idx,
                             d_nm.max(0.0),
                             min_clr.0
                         ),

@@ -160,9 +160,11 @@ pub fn floorplan_array(spec: ArrayFloorplanSpec) -> Result<ArrayFloorplan, Floor
             if count == 0 {
                 return Err(FloorplanError::InvalidSpec);
             }
-            // Golden angle = pi * (3 - sqrt(5)); radial scale c = pitch / sqrt(pi) gives mean spacing ~ pitch.
+            // Golden angle = pi * (3 - sqrt(5)); normalize by the exact unit Vogel spiral minimum
+            // nearest-neighbor spacing (pair 0 and 3) so min_center_spacing >= pitch for all count >= 2.
+            const UNIT_VOGEL_MIN_DIST: f64 = 1.546_034_309_406_66;
             let golden = PI * (3.0 - 5.0_f64.sqrt());
-            let scale = pitch_nm / PI.sqrt();
+            let scale = pitch_nm / UNIT_VOGEL_MIN_DIST;
             for k in 0..count {
                 let rad = scale * (k as f64 + 0.5).sqrt();
                 let ang = k as f64 * golden;
@@ -200,6 +202,9 @@ pub fn floorplan_array(spec: ArrayFloorplanSpec) -> Result<ArrayFloorplan, Floor
     }
     if !min_sep_nm.is_finite() {
         min_sep_nm = pitch_nm;
+    }
+    if min_sep_nm <= diam_nm {
+        return Err(FloorplanError::InvalidSpec);
     }
 
     // Allocate bond pads evenly around the 4 die perimeter edges, ordered by polar angle so fanout

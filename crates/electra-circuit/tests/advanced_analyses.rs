@@ -29,14 +29,18 @@ fn pole_zero_recovers_rc_rlc_highpass_and_bjt_poles() {
         .unwrap();
     assert!(res.is_stable());
     assert_eq!(res.poles.len(), 1);
-    assert!((res.poles[0].re + 1000.).abs() < 1e-6, "{:?}", res.poles);
-    assert!(res.poles[0].im.abs() < 1e-6);
+    assert!(
+        (res.poles[0].into_base().re + 1000.).abs() < 1e-6,
+        "{:?}",
+        res.poles
+    );
+    assert!(res.poles[0].into_base().im.abs() < 1e-6);
     assert!(
         res.zeros.is_empty(),
         "expected no finite zeros: {:?}",
         res.zeros
     );
-    assert!((res.dc_gain.unwrap() - 1.).abs() < 1e-12);
+    assert!((res.dc_gain.unwrap().voltage_gain().unwrap().into_base() - 1.).abs() < 1e-12);
 
     // 2. First-order RC high-pass: pole at -1000 rad/s and zero at s = 0.
     let rc_hp = "V1 in 0 1\nC1 in out 1u\nR1 out 0 1k\n.end\n";
@@ -53,14 +57,26 @@ fn pole_zero_recovers_rc_rlc_highpass_and_bjt_poles() {
         .unwrap();
     assert!(hp.is_stable());
     assert_eq!(hp.poles.len(), 1);
-    assert!((hp.poles[0].re + 1000.).abs() < 1e-6, "{:?}", hp.poles);
+    assert!(
+        (hp.poles[0].into_base().re + 1000.).abs() < 1e-6,
+        "{:?}",
+        hp.poles
+    );
     assert_eq!(hp.zeros.len(), 1);
     assert!(
-        hp.zeros[0].re.abs() < 1e-6 && hp.zeros[0].im.abs() < 1e-6,
+        hp.zeros[0].into_base().re.abs() < 1e-6 && hp.zeros[0].into_base().im.abs() < 1e-6,
         "{:?}",
         hp.zeros
     );
-    assert!(hp.dc_gain.unwrap().abs() < 1e-12);
+    assert!(
+        hp.dc_gain
+            .unwrap()
+            .voltage_gain()
+            .unwrap()
+            .into_base()
+            .abs()
+            < 1e-12
+    );
 
     // 3. Second-order underdamped RLC: s^2 + (R/L) s + 1/(LC) = 0.
     // R = 20, L = 1e-3, C = 1e-6 => sigma = -10000, w0 = 31622.7766, wd = 30000.
@@ -79,12 +95,12 @@ fn pole_zero_recovers_rc_rlc_highpass_and_bjt_poles() {
     assert!(res_rlc.is_stable());
     assert_eq!(res_rlc.poles.len(), 2);
     assert!(
-        (res_rlc.poles[0].re + 10_000.).abs() < 1e-3,
+        (res_rlc.poles[0].into_base().re + 10_000.).abs() < 1e-3,
         "{:?}",
         res_rlc.poles
     );
     assert!(
-        (res_rlc.poles[0].im.abs() - 30_000.).abs() < 1e-2,
+        (res_rlc.poles[0].into_base().im.abs() - 30_000.).abs() < 1e-2,
         "{:?}",
         res_rlc.poles
     );
@@ -113,16 +129,33 @@ Q1 out base 0 QMOD
     assert!(bjt_pz.is_stable(), "{:?}", bjt_pz.poles);
     assert!(!bjt_pz.poles.is_empty());
     assert!(
-        bjt_pz.dc_gain.unwrap() < -1.,
+        bjt_pz.dc_gain.unwrap().voltage_gain().unwrap().into_base() < -1.,
         "inverting CE stage: {:?}",
         bjt_pz.dc_gain
     );
     // Miller feedthrough CJC creates a right-half-plane zero (Re(z) > 0).
     assert!(
-        bjt_pz.zeros.iter().any(|z| z.re > 0.),
+        bjt_pz.zeros.iter().any(|z| z.into_base().re > 0.),
         "expected RHP zero from CJC, got {:?}",
         bjt_pz.zeros
     );
+
+    // 5. Current-source input yields typed Transimpedance in Ohms (V/A).
+    let rc_i = "I1 0 out 0\nR1 out 0 2.5k\nC1 out 0 1u\n.end\n";
+    let res_i = parse_nonlinear(rc_i)
+        .unwrap()
+        .pole_zero(
+            &PoleZeroSpec {
+                input_source: "I1".into(),
+                output_positive: "out".into(),
+                output_negative: None,
+            },
+            NewtonOptions::default(),
+        )
+        .unwrap();
+    let gain_i = res_i.dc_gain.unwrap();
+    assert!(gain_i.voltage_gain().is_none());
+    assert!((gain_i.transimpedance().unwrap().into_base() - 2500.).abs() < 1e-9);
 }
 
 #[test]
@@ -301,7 +334,10 @@ fn poles_and_zeros(deck: &str, output: &str) -> [Vec<electra_ac::Complex64>; 2] 
     };
     let deck = parse_nonlinear(deck).unwrap();
     let found = deck.pole_zero(&spec, NewtonOptions::default()).unwrap();
-    [found.poles, found.zeros]
+    [
+        found.poles.into_iter().map(|p| p.into_base()).collect(),
+        found.zeros.into_iter().map(|z| z.into_base()).collect(),
+    ]
 }
 
 #[test]
@@ -757,7 +793,7 @@ C1 out 0 1u
     assert!(pz.is_stable());
     assert_eq!(pz.poles.len(), 1);
     let want_p = -1.0 / (TAU * 1e3 * 1e-6);
-    assert!((pz.poles_hz()[0].re - want_p).abs() < 1e-6 * want_p.abs());
+    assert!((pz.poles_hz()[0].into_base().re - want_p).abs() < 1e-6 * want_p.abs());
 
     let bin = env!("CARGO_BIN_EXE_electra");
     let pid = std::process::id();

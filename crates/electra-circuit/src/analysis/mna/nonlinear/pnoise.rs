@@ -99,8 +99,11 @@ pub fn solve_pnoise_conversion_matrix(
         .conductance_s
         .iter()
         .chain(&orbit.capacitance_f)
-        .chain(&orbit.current_noise_psd_a2_hz)
         .all(|x| x.is_finite())
+        || !orbit
+            .current_noise_psd_a2_hz
+            .iter()
+            .all(|x| x.is_finite() && *x >= 0.0)
     {
         return Err(PnoiseError::InvalidParameter);
     }

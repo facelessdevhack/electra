@@ -60,6 +60,48 @@ fn cpw_and_cpwg_elliptic_integrals_match_analytical_references_and_kinetic_induc
     let sec_cpwg = CpwSection::solve(cpwg, Inductance::from_base(0.0)).unwrap();
     assert!(sec_cpwg.effective_permittivity.into_base() > sec.effective_permittivity.into_base());
     assert!(sec_cpwg.characteristic_impedance.into_base() < z0);
+
+    // Issue #302 regression: thin-substrate / wide-trace CPWG (pi * w / (4 h) >= 19) must not NaN
+    // and must approach the parallel-plate capacitance eps_0 * eps_r * w / h (+ fringing) and eps_r.
+    let eps0 = *aequitas::systems::si::constants::VACUUM_PERMITTIVITY.as_base();
+    let c0 = *aequitas::systems::si::constants::SPEED_OF_LIGHT.as_base();
+    for h_sub in [20e-6, 5e-6] {
+        let wide_cpwg = CpwGeometry {
+            center_width: Length::from_base(500e-6),
+            slot_gap: Length::from_base(50e-6),
+            substrate_thickness: Length::from_base(h_sub),
+            film_thickness: Length::from_base(100e-9),
+            relative_permittivity: Dimensionless::from_base(11.45),
+            kind: CpwKind::ConductorBacked,
+        };
+        let sec_wide = CpwSection::solve(wide_cpwg, Inductance::from_base(0.0)).unwrap();
+        let eps_eff = sec_wide.effective_permittivity.into_base();
+        let z_wide = sec_wide.characteristic_impedance.into_base();
+        let c_wide = sec_wide.capacitance_f_per_m;
+        let l_wide = sec_wide.geometric_inductance_h_per_m;
+        assert!(
+            eps_eff.is_finite() && z_wide.is_finite() && c_wide.is_finite() && l_wide.is_finite()
+        );
+        assert!(
+            eps_eff > 10.0 && eps_eff <= 11.45,
+            "eps_eff={eps_eff} at h={h_sub}"
+        );
+        let c_pp = eps0 * 11.45 * 500e-6 / h_sub;
+        assert!(
+            c_wide >= c_pp && (c_wide - c_pp) / c_pp < 0.25,
+            "c_wide={c_wide} vs c_pp={c_pp} at h={h_sub}"
+        );
+        let c_air = CpwSection::solve(
+            CpwGeometry {
+                relative_permittivity: Dimensionless::from_base(1.0),
+                ..wide_cpwg
+            },
+            Inductance::from_base(0.0),
+        )
+        .unwrap()
+        .capacitance_f_per_m;
+        assert!((l_wide - 1.0 / (c0 * c0 * c_air)).abs() / l_wide < 1e-12);
+    }
 }
 
 #[test]

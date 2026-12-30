@@ -460,7 +460,9 @@ impl PmutMembrane {
     pub fn modal_summary(&self, fluid: PmutFluidLoad) -> Result<PmutModalSummary, PmutError> {
         let rho_f = fluid.density.into_base();
         let c_f = fluid.sound_speed.into_base();
-        if !(rho_f.is_finite() && rho_f >= 0.0 && c_f.is_finite() && c_f >= 0.0) {
+        if !(rho_f.is_finite() && rho_f >= 0.0 && c_f.is_finite() && c_f >= 0.0)
+            || (rho_f > 0.0 && c_f == 0.0)
+        {
             return Err(PmutError::InvalidFluid);
         }
         let (m_vac, i_curv) = self.modal_integrals();

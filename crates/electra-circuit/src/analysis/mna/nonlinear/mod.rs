@@ -49,7 +49,7 @@ pub use pnoise::{
     IsfPhaseNoiseSpec, PeriodicNoiseOrbit, PhaseNoisePoint, PhaseNoiseResult, PnoiseError,
     PnoisePoint, isf_phase_noise, leeson_phase_noise, solve_pnoise_conversion_matrix,
 };
-pub use pz::{PoleZeroResult, PoleZeroSpec};
+pub use pz::{DcGain, PoleZeroResult, PoleZeroSpec};
 pub use sweep::{NonlinearSample, NonlinearSweep};
 pub use tran::{InitialConditions, ShootingResult, ShootingSpec};
 pub(crate) use varied::{Output, Slope, Varied};

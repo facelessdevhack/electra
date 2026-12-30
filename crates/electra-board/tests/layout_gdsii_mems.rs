@@ -310,6 +310,26 @@ fn parametric_array_floorplanner_topologies_grating_lobe_and_gds_export() {
     // 16 SREF + 16 fanout PATHs in ARRAY_TOP!
     assert_eq!(rt.cells[1].elements.len(), 32);
     let _ = PI;
+
+    // Issue #303 regression: FermatSpiral with tight kerf (diam = 0.95 * pitch) must not overlap.
+    let tight_spiral = floorplan_array(ArrayFloorplanSpec {
+        topology: ArrayTopology::FermatSpiral { count: 64 },
+        pitch: Length::from_base(100e-6),
+        element_diameter: Length::from_base(95e-6),
+        bond_pad_margin: Length::from_base(200e-6),
+        wavelength: None,
+    })
+    .unwrap();
+    assert!(
+        tight_spiral.min_center_spacing.into_base() >= 99.9e-6,
+        "spiral min_center_spacing={} m < pitch",
+        tight_spiral.min_center_spacing.into_base()
+    );
+    assert!(
+        tight_spiral.min_kerf.into_base() >= 4.9e-6,
+        "spiral min_kerf={} m",
+        tight_spiral.min_kerf.into_base()
+    );
 }
 
 #[test]
@@ -437,6 +457,36 @@ fn mask_drc_handles_circular_membranes_non_bbox_enclosure_and_nested_space() {
     unclosed.extend_from_slice(&[0x00, 0x04, 0x05, 0x02]); // BGNSTR (empty body)
     unclosed.extend_from_slice(&[0x00, 0x04, 0x04, 0x00]); // ENDLIB without ENDSTR
     assert!(GdsLibrary::from_bytes(&unclosed).is_err());
+
+    // Issue #301 regression: airbridge pier strictly nested inside an underpass polygon (or vice versa)
+    // must report AirbridgeClearance with measured == 0.0 even when edges are > min_clr apart.
+    let mut ab_nested = GdsCell::new("AB_NESTED");
+    ab_nested.add_rect(20, 0, 0, 0, 50_000, 50_000); // large underpass polygon
+    ab_nested.add_rect(21, 0, 15_000, 15_000, 35_000, 35_000); // nested airbridge pier (15 um from edges)
+    let ab_rules = MaskDesignRules {
+        airbridge_rules: vec![(21, 20, Nm(2_000))],
+        ..Default::default()
+    };
+    let ab_v = check_mask_drc(&ab_nested, &ab_rules);
+    assert!(
+        ab_v.iter()
+            .any(|x| x.kind == MaskViolationKind::AirbridgeClearance && x.measured == 0.0),
+        "nested airbridge pier missed by AirbridgeClearance: {ab_v:?}"
+    );
+    let mut ab_rev = GdsCell::new("AB_REV");
+    ab_rev.add_rect(21, 0, 0, 0, 50_000, 50_000); // large pier polygon
+    ab_rev.add_rect(20, 0, 15_000, 15_000, 35_000, 35_000); // nested underpass
+    let ab_v_rev = check_mask_drc(&ab_rev, &ab_rules);
+    assert!(
+        ab_v_rev
+            .iter()
+            .any(|x| x.kind == MaskViolationKind::AirbridgeClearance && x.measured == 0.0),
+        "nested underpass missed by AirbridgeClearance: {ab_v_rev:?}"
+    );
+    let mut ab_ok = GdsCell::new("AB_OK");
+    ab_ok.add_rect(20, 0, 0, 0, 10_000, 10_000);
+    ab_ok.add_rect(21, 0, 15_000, 0, 25_000, 10_000); // 5 um clearance >= 2 um
+    assert!(check_mask_drc(&ab_ok, &ab_rules).is_empty());
 }
 
 #[test]

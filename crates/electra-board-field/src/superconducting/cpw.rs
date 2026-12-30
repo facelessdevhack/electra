@@ -133,13 +133,21 @@ impl CpwSection {
                 // k1 = sinh(pi w / (4 h)) / sinh(pi (w + 2s) / (4 h))
                 let arg_a = PI * w / (4.0 * h);
                 let arg_b = PI * b / (4.0 * h);
-                let k1 = if arg_b > 50.0 {
-                    // sinh(a)/sinh(b) -> exp(a - b) cleanly without overflow
-                    (arg_a - arg_b).exp()
+                let diff = arg_b - arg_a; // pi s / (2 h)
+                let r1 = if arg_b > 50.0 {
+                    // sinh(a)/sinh(b) -> exp(-diff)
+                    let k1 = (-diff).exp();
+                    let k1p = if diff < 1e-3 {
+                        (-(-2.0 * diff).exp_m1()).sqrt()
+                    } else {
+                        (1.0 - k1 * k1).max(0.0).sqrt()
+                    };
+                    elliptic_ratio_from_complement(k1, k1p)
                 } else {
-                    arg_a.sinh() / arg_b.sinh()
+                    let k1 = arg_a.sinh() / arg_b.sinh();
+                    let k1p = (diff.sinh() * (arg_b + arg_a).sinh()).max(0.0).sqrt() / arg_b.sinh();
+                    elliptic_ratio_from_complement(k1, k1p)
                 };
-                let r1 = elliptic_ratio(k1);
                 let eps_eff = 1.0 + 0.5 * (er - 1.0) * (r1 / r0);
                 // C_g = 4 eps_0 eps_eff K(k0) / K'(k0), L_g = mu_0 K'(k0) / (4 K(k0))
                 let c_g = 4.0 * EPS0 * eps_eff * r0;
@@ -148,8 +156,33 @@ impl CpwSection {
             }
             CpwKind::ConductorBacked => {
                 // k3 = tanh(pi w / (4 h)) / tanh(pi (w + 2s) / (4 h))
-                let k3 = (PI * w / (4.0 * h)).tanh() / (PI * b / (4.0 * h)).tanh();
-                let r3 = elliptic_ratio(k3);
+                // Exact complement:
+                //   k3' = sqrt(sinh(b - a) * sinh(b + a)) / (cosh(a) * sinh(b))
+                let arg_a = PI * w / (4.0 * h);
+                let arg_b = PI * b / (4.0 * h);
+                let diff = arg_b - arg_a; // pi s / (2 h)
+                let r3 = if arg_a > 20.0 {
+                    // Asymptotic cancellation- and overflow-free branch:
+                    //   ln(k3') = ln(2) - arg_a + 0.5 * ln(1 - exp(-2 * diff))
+                    //   K(k3)/K'(k3) = (2/pi) * (ln(4) - ln(k3'))
+                    //                = (2/pi) * (arg_a + ln(2) - 0.5 * ln(1 - exp(-2 * diff)))
+                    let one_minus_e = -(-2.0 * diff).exp_m1();
+                    let ln_term = if one_minus_e > 0.0 {
+                        0.5 * one_minus_e.ln()
+                    } else {
+                        0.0
+                    };
+                    (2.0 / PI) * (arg_a + std::f64::consts::LN_2 - ln_term)
+                } else if arg_b > 50.0 {
+                    let k3 = arg_a.tanh();
+                    let k3p = 1.0 / arg_a.cosh();
+                    elliptic_ratio_from_complement(k3, k3p)
+                } else {
+                    let k3 = arg_a.tanh() / arg_b.tanh();
+                    let k3p = (diff.sinh() * (arg_b + arg_a).sinh()).max(0.0).sqrt()
+                        / (arg_a.cosh() * arg_b.sinh());
+                    elliptic_ratio_from_complement(k3, k3p)
+                };
                 // C_air = 2 eps_0 (K(k0)/K'(k0) + K(k3)/K'(k3))
                 // C_tot = 2 eps_0 (K(k0)/K'(k0) + er * K(k3)/K'(k3))
                 let eps_eff = (r0 + er * r3) / (r0 + r3);
@@ -227,6 +260,23 @@ pub fn complete_elliptic_k(k: f64) -> f64 {
     FRAC_PI_2 / a
 }
 
+/// Ratio `K(k) / K'(k)` given both modulus `k` and complementary modulus `kp = sqrt(1 - k^2)`,
+/// avoiding catastrophic cancellation when `k -> 1` (`kp -> 0`).
+fn elliptic_ratio_from_complement(k: f64, kp: f64) -> f64 {
+    let k = k.abs();
+    let kp = kp.abs();
+    if k <= 1e-15 {
+        return 0.0;
+    }
+    if kp <= 1e-7 {
+        if kp == 0.0 {
+            return f64::INFINITY;
+        }
+        return (2.0 / PI) * (4.0_f64.ln() - kp.ln());
+    }
+    complete_elliptic_k(k) / complete_elliptic_k(kp)
+}
+
 /// Ratio `K(k) / K'(k) = K(k) / K(sqrt(1 - k^2))` accurate across `k in (0, 1)`.
 #[must_use]
 pub fn elliptic_ratio(k: f64) -> f64 {
@@ -238,5 +288,5 @@ pub fn elliptic_ratio(k: f64) -> f64 {
         return f64::INFINITY;
     }
     let kp = (1.0 - k * k).sqrt();
-    complete_elliptic_k(k) / complete_elliptic_k(kp)
+    elliptic_ratio_from_complement(k, kp)
 }
