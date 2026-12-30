@@ -90,12 +90,12 @@ fn ekv_and_cryo_cmos_model_and_nonlinear_circuit_integration() {
             &[Frequency::from_base(1e6)],
         )
         .unwrap();
-    assert!(noise.points[0].output_psd_v2_hz > 0.0);
+    assert!(noise.points[0].output.into_base() > 0.0);
     assert!(
         noise.points[0]
             .contributions
             .iter()
-            .any(|(lbl, v)| lbl.eq_ignore_ascii_case("M1:ch_th") && *v > 0.0)
+            .any(|(lbl, v)| lbl.eq_ignore_ascii_case("M1:ch_th") && v.into_base() > 0.0)
     );
 
     // Harmonic balance on EKV amplifier produces clean 2nd harmonic distortion!
@@ -539,7 +539,7 @@ M1 drain gate 0 0 nch_ekv W=20u L=1u
         )
         .unwrap();
     assert!(
-        noise_rt.points[0].output_psd_v2_hz > noise_rt.points[1].output_psd_v2_hz,
+        noise_rt.points[0].output > noise_rt.points[1].output,
         "expected 1/f flicker noise rise at low frequency"
     );
 

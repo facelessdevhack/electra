@@ -350,6 +350,15 @@ impl RealCapacitor {
         Capacitance::from_base(self.effective_c)
     }
 
+    /// Zero-bias temperature-adjusted capacitance `C_T(T)` before DC-bias derating.
+    #[must_use]
+    pub fn zero_bias_capacitance(&self) -> Capacitance {
+        let temp_factor = (1.0
+            + self.spec.tcc.into_base() * (self.temp_k - self.spec.ref_temp.into_base()))
+        .clamp(0.15, 2.0);
+        Capacitance::from_base(self.spec.nominal_capacitance.into_base() * temp_factor)
+    }
+
     /// Temperature-adjusted equivalent series resistance `ESR(T)`.
     #[must_use]
     pub fn effective_esr(&self) -> ElectricalImpedance {
@@ -570,7 +579,8 @@ impl Supercapacitor {
         voltage: ElectricPotential,
     ) -> Result<PortImpedance, CapacitorError> {
         let f = frequency.into_base();
-        if !(f.is_finite() && f >= 0.0) {
+        let v_raw = voltage.into_base();
+        if !(f.is_finite() && f >= 0.0 && v_raw.is_finite()) {
             return Err(CapacitorError::InvalidOperatingPoint);
         }
         if f == 0.0 {
@@ -579,7 +589,7 @@ impl Supercapacitor {
             )));
         }
         let w = TAU * f;
-        let v = voltage.into_base().abs();
+        let v = v_raw.abs();
         let ci = self.0.immediate_c0.into_base() + self.0.immediate_kv_f_per_v * v;
         let zi = Complex64::new(self.0.immediate_r.into_base(), -1.0 / (w * ci));
         let zd = Complex64::new(

@@ -1,7 +1,7 @@
 //! Tests for pole-zero analysis (`.pz`), small-signal adjoint noise (`.noise`),
 //! two-tone intermodulation harmonic balance (`IM3`/`IIP3`/`OIP3`), and extended
 //! `.raw` / `stats` / HB stress cases.
-use electra_ac::Frequency;
+use electra_ac::{Complex64, Frequency};
 use electra_circuit::nonlinear::{
     NewtonOptions, NoiseSpec, PoleZeroSpec, ShootingSpec, TransientAccuracy, TwoToneHbSpec,
 };
@@ -146,13 +146,13 @@ fn adjoint_noise_matches_thermal_equipartition_and_diode_shot_noise() {
         )
         .unwrap();
     let want_v2 = 4. * K_B * 300. * r_val;
-    let got_v2 = res.points[0].output_psd_v2_hz;
+    let got_v2 = res.points[0].output.into_base();
     assert!(
         ((got_v2 - want_v2) / want_v2).abs() < 1e-12,
         "{got_v2} vs {want_v2}"
     );
     let want_in = 4. * K_B * 300. / r_val;
-    let got_in = res.points[0].input_referred_psd_v2_hz.unwrap();
+    let got_in = res.points[0].input.unwrap().current().unwrap().into_base();
     assert!(((got_in - want_in) / want_in).abs() < 1e-12);
 
     // 2. RC low-pass integrated noise matches equipartition theorem sqrt(k_B T / C).
@@ -197,7 +197,8 @@ fn adjoint_noise_matches_thermal_equipartition_and_diode_shot_noise() {
             NewtonOptions::default(),
         )
         .unwrap();
-    let got_shot = d_noise.points[0].input_referred_psd_v2_hz.unwrap();
+    let got_shot = d_noise.points[0].input.unwrap().current().unwrap();
+    let got_shot = got_shot.into_base();
     let want_shot = 2. * Q_E * i_bias;
     assert!(
         ((got_shot - want_shot) / want_shot).abs() < 1e-3,
@@ -384,8 +385,9 @@ fn every_device_adds_its_noise() {
         "VIN",
         "out",
     );
-    assert!((point.output_psd_v2_hz.sqrt() / 7.244144e-8 - 1.).abs() < 1e-6);
-    let input = point.input_referred_psd_v2_hz.unwrap().sqrt();
+    assert!((point.output.into_base().sqrt() / 7.244144e-8 - 1.).abs() < 1e-6);
+    let input = point.input.unwrap().voltage().unwrap();
+    let input = input.into_base().sqrt();
     assert!((input / 5.131629e-9 - 1.).abs() < 1e-6);
     let labels: Vec<_> = point
         .contributions
@@ -399,7 +401,7 @@ fn every_device_adds_its_noise() {
         let deck = format!(
             "V1 in 0 0.9\nR1 in a 100\nD1 a 0 DM\n.model DM D(IS=1e-14 RS=50 {more})\n.end\n"
         );
-        output_noise(&deck, "V1", "a").output_psd_v2_hz
+        output_noise(&deck, "V1", "a").output.into_base()
     };
     let [solved, opened] = [diode(""), diode("CJO=1f")];
     let stores = "V1 in 0 0.9\nR1 in a 100\nD1 a 0 DM\n.model DM D(IS=1e-14 RS=50 CJO=1f)\n.end\n";
@@ -444,11 +446,13 @@ fn a_power_mosfet_has_the_noise_of_its_channel_and_leads() {
         found
             .unwrap_or_else(|| panic!("{label}: {:?}", point.contributions))
             .1
+            .into_base()
     };
     // At the gate, the channel has 8 kT / (3 gm), and gm from the gain to R1 without a slope of
     // the channel.
     let channel = of("M7:ch_th");
-    let gain = point.output_psd_v2_hz / point.input_referred_psd_v2_hz.unwrap();
+    let input = point.input.unwrap().voltage().unwrap();
+    let gain = point.output.into_base() / input.into_base();
     let gm = gain.sqrt() / 100.;
     let expected = 8. / 3. * K_B * 300.15 / gm * gain;
     assert!(
@@ -723,7 +727,8 @@ D1 out 0 DFLK
                     .total_cmp(&(b.frequency.into_base() - target_f).abs())
             })
             .unwrap()
-            .output_psd_v2_hz
+            .output
+            .into_base()
     };
     let s10 = psd_at(10.0);
     let s100 = psd_at(100.0);
@@ -796,4 +801,95 @@ C1 out 0 1u
 
     let _ = std::fs::remove_file(&pz_path);
     let _ = std::fs::remove_file(&noise_path);
+}
+
+/// An amplifier with the noise of its data sheet as a current to voltage converter. Each part has
+/// a known gain to the output.
+#[test]
+fn an_amplifier_adds_the_noise_of_its_data_sheet() {
+    use aequitas::systems::si::spectral::{
+        CurrentAmplitudeSpectralDensity, VoltageAmplitudeSpectralDensity,
+    };
+    use electra_circuit::nonlinear::{AddedNoise, NoiseGenerator};
+    let (rf, cf, cs, gain) = (5e3, 1e-12, 1e-9, 1e4);
+    let deck = format!(
+        "I1 0 in 0\nCS in 0 {cs}\nVN pos 0 0\nE1 out 0 pos in {gain}\nRF out in {rf}\n\
+         CF out in {cf}\n.end\n"
+    );
+    let deck = parse_nonlinear(&deck).unwrap();
+    let net = deck.build().unwrap();
+    let lines = net.small_signal(NewtonOptions::default()).unwrap();
+    let spec = NoiseSpec {
+        output_positive: "out".into(),
+        output_negative: None,
+        input_source: Some("I1".into()),
+        temperature: ThermodynamicTemperature::from_base(300.),
+    };
+    let (en, i_n) = (0.98e-9, 2.5e-12);
+    let generators = [
+        NoiseGenerator::Voltage {
+            source: "VN",
+            density: VoltageAmplitudeSpectralDensity::from_base(en),
+        },
+        NoiseGenerator::Current {
+            name: "A1",
+            nodes: ["in", "0"],
+            density: CurrentAmplitudeSpectralDensity::from_base(i_n),
+        },
+    ];
+    let added = AddedNoise {
+        flicker: &[],
+        generators: &generators,
+    };
+    let sweep = lines.noise_sweep_with(&spec, &added, &[Frequency::from_base(2e6)]);
+    let point = &sweep.unwrap().points[0];
+    let w = std::f64::consts::TAU * 2e6;
+    // The admittances at the input, the input at -out / gain.
+    let feedback = Complex64::new(1. / rf, w * cf);
+    let input = feedback + Complex64::new(0., w * cs);
+    let whole = feedback + input * (1. / gain);
+    let size = |z: Complex64| z.re.hypot(z.im);
+    let of = |label: &str| {
+        let found = point.contributions.iter().find(|(name, _)| name == label);
+        found.unwrap().1.into_base().sqrt()
+    };
+    let close = |got: f64, want: f64| assert!((got / want - 1.).abs() < 1e-9, "{got} {want}");
+    close(of("VN:added"), en * size(input) / size(whole));
+    close(of("A1:added"), i_n / size(whole));
+    close(of("RF"), (4. * K_B * 300. / rf).sqrt() / size(whole));
+    // The current that would make the same noise.
+    let sum = point
+        .contributions
+        .iter()
+        .map(|c| c.1.into_base())
+        .sum::<f64>();
+    let referred = point.input.unwrap().current().unwrap().into_base();
+    close(referred.sqrt(), sum.sqrt() * size(whole));
+
+    for generator in [
+        NoiseGenerator::Voltage {
+            source: "RF",
+            density: VoltageAmplitudeSpectralDensity::from_base(en),
+        },
+        NoiseGenerator::Current {
+            name: "A1",
+            nodes: ["nowhere", "0"],
+            density: CurrentAmplitudeSpectralDensity::from_base(i_n),
+        },
+        NoiseGenerator::Voltage {
+            source: "VN",
+            density: VoltageAmplitudeSpectralDensity::from_base(-en),
+        },
+        NoiseGenerator::Voltage {
+            source: "VN",
+            density: VoltageAmplitudeSpectralDensity::from_base(1e200),
+        },
+    ] {
+        let added = AddedNoise {
+            flicker: &[],
+            generators: &[generator],
+        };
+        let sweep = lines.noise_sweep_with(&spec, &added, &[Frequency::from_base(2e6)]);
+        assert!(sweep.is_err(), "{generator:?}");
+    }
 }

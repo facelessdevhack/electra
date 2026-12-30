@@ -9,6 +9,11 @@ Electra Review 0.1.0 is a new crate and command that reviews a KiCad schematic. 
 
 Electra Circuit gains `transient::Pattern`, which finds the durations of a switching pattern for conditions on the state, such as arrival at zero voltage with zero current, from a given or a periodic start. It returns the exact slopes for a controller. Released in 0.15.0. [Switching times](docs/switched-linear.md#switching-times)
 
+Next release after Electra Circuit 0.17.0 (breaking: the onsets and stops of a campaign take `transient::Instant`, and noise densities have their quantities as types):
+
+- Circuit: `NoisePoint` holds aequitas densities, and `InputNoise` tells the noise in series with a voltage source from that beside a current source. `noise_sweep_with` takes `AddedNoise`: flicker noise and `NoiseGenerator`s for the voltage and current noise that a data sheet states for an amplifier. It replaces `noise_sweep_with_flicker`.
+- Circuit: `periodic` and `timed` tell a charge that every period keeps from a drift by the rounding of all intervals, and extrapolate from the laps so far where a diode conducts less and less. Circuits with many states and pieces, such as nodes between open transistors, no longer fail or take minutes. Breaking: the onsets of a `Fault`, `Fault::Stop` and `Campaign::stops` take a `transient::Instant`. New: `SwitchedCircuit::state` builds a start from typed voltages and currents.
+
 Next release of Electra Circuit (0.16.0) and Electra Review:
 
 - Circuit: `Run::timed` finds the durations of a gate pattern that bring a circuit from a netlist to wanted voltages and currents in its periodic state, through every diode, current limit and curved part. [Switching times of a circuit](docs/switched-linear.md#switching-times-of-a-circuit) Breaking: `CircuitError` has the new variants `Aims` and `Times`.

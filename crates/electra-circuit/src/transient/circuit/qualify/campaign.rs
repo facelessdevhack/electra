@@ -9,8 +9,8 @@ use super::{
     stress::follow,
 };
 use crate::{
-    ElectricConductance, ElectricalImpedance,
-    transient::{ModeError, Time},
+    Dimensionless, ElectricalImpedance,
+    transient::{Instant, ModeError, Time},
 };
 use std::sync::Arc;
 
@@ -44,7 +44,7 @@ pub enum Fault {
         /// It stays on.
         on: bool,
         /// Since this instant.
-        from: Time,
+        from: Instant,
     },
     /// A transistor has failed as a short circuit with the resistance of its channel. Its
     /// gate shows nothing, and the current of its own device no longer counts.
@@ -52,7 +52,7 @@ pub enum Fault {
         /// The switch.
         switch: Switch,
         /// Since this instant.
-        from: Time,
+        from: Instant,
     },
     /// Two nodes are joined from an instant on: a shorted load or cable, or a bridge between
     /// two conductors.
@@ -62,7 +62,7 @@ pub enum Fault {
         /// Resistance of the bridge.
         through: ElectricalImpedance,
         /// Since this instant.
-        from: Time,
+        from: Instant,
     },
     /// A connection opens: a lead, a connector or a fuse, given by the resistor that stands
     /// for it. The gap lies at its second end. A coil that loses its path this way ends the
@@ -71,7 +71,7 @@ pub enum Fault {
         /// The connection.
         resistor: Resistor,
         /// Since this instant.
-        from: Time,
+        from: Instant,
     },
     /// Some gates go low and stay there whatever the pattern and the stop plan ask: a driver
     /// that loses its supply or its command pulls its outputs down.
@@ -79,12 +79,12 @@ pub enum Fault {
         /// Switches of that driver.
         switches: Vec<Switch>,
         /// Since this instant.
-        from: Time,
+        from: Instant,
     },
     /// The controller stops at an arbitrary instant.
     Stop {
         /// The instant.
-        at: Time,
+        at: Instant,
     },
 }
 
@@ -335,8 +335,12 @@ impl Campaign<'_> {
             }
             faults.extend(shifts.iter().map(|&by| Fault::Shift { edge, by }));
             if e.on {
-                let (switch, from) = (e.switch, e.at);
+                let switch = e.switch;
                 faults.push(Fault::Lost { edge });
+                // The edges of a timeline are finite.
+                let Ok(from) = Instant::new(e.at) else {
+                    continue;
+                };
                 faults.extend([false, true].map(|on| Fault::Stuck { switch, on, from }));
                 faults.push(Fault::Shorted { switch, from });
             }
@@ -346,10 +350,15 @@ impl Campaign<'_> {
 
     /// Stops at `count` even instants of a span.
     #[must_use]
-    pub fn stops(&self, span: [Time; 2], count: u32) -> Vec<Fault> {
-        let width = (span[1] - span[0]).into_base() / f64::from(count.max(1));
-        let at = |k: u32| span[0] + Time::from_base(f64::from(k) * width);
-        (0..count).map(|k| Fault::Stop { at: at(k) }).collect()
+    pub fn stops(&self, span: [Instant; 2], count: u32) -> Vec<Fault> {
+        let [first, last] = span.map(|at| at.into_time().into_base());
+        let at = |k: u32| {
+            // Each term is finite, also for a span that has no finite length.
+            let share = f64::from(k) / f64::from(count.max(1));
+            Instant::new(Time::from_base(first * (1. - share) + last * share))
+        };
+        let stop = |k| at(k).ok().map(|at| Fault::Stop { at });
+        (0..count).filter_map(stop).collect()
     }
 
     /// Edges that reach the logic under a fault.
@@ -464,10 +473,11 @@ impl Campaign<'_> {
                 // A node in the connection, and a switch from there to its second end.
                 let gap = net.node();
                 let own = net.resistors.get_mut(resistor.0).ok_or(missing)?;
-                let whole = 1. / own.value.into_base();
+                let whole = own.value.reciprocal();
+                let share = |by: f64| whole * Dimensionless::from_base(by);
                 let end = std::mem::replace(&mut own.ends[1], gap.0);
-                own.value = ElectricConductance::from_base(1. / (whole * (1. - GAP)));
-                let on = ElectricalImpedance::from_base(whole * GAP);
+                own.value = share(1. - GAP).reciprocal();
+                let on = share(GAP);
                 net.switch(gap, Node(end), on)?;
             }
             _ => return Ok(None),
@@ -509,9 +519,10 @@ impl Campaign<'_> {
             on: vec![false; count],
             off: vec![Time::from_base(f64::NEG_INFINITY); count],
             stuck: match &fault {
-                Fault::Stuck { switch, on, from } => vec![(switch.0, *on, *from)],
+                Fault::Stuck { switch, on, from } => vec![(switch.0, *on, from.into_time())],
                 Fault::Dropped { switches, from } => {
-                    switches.iter().map(|s| (s.0, false, *from)).collect()
+                    let from = from.into_time();
+                    switches.iter().map(|s| (s.0, false, from)).collect()
                 }
                 _ => Vec::new(),
             },
@@ -535,7 +546,7 @@ impl Campaign<'_> {
             | Fault::Shorted { from, .. }
             | Fault::Bridged { from, .. }
             | Fault::Broken { from, .. }
-            | Fault::Dropped { from, .. } => Some(from),
+            | Fault::Dropped { from, .. } => Some(from.into_time()),
             _ => None,
         };
         // A fault after the end of the run would pass for one that does no harm.
@@ -552,7 +563,7 @@ impl Campaign<'_> {
         let mut commands = self.commands(&fault).into_iter().peekable();
         let mut plan: Vec<(Time, Vec<Switch>)> = Vec::new();
         let mut trip: Option<(Option<usize>, Time)> = match fault {
-            Fault::Stop { at } => Some((None, at)),
+            Fault::Stop { at } => Some((None, at.into_time())),
             _ => None,
         };
         let mut done = Case {

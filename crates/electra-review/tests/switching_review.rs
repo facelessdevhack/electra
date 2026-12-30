@@ -6,7 +6,7 @@ use electra_circuit::transient::circuit::qualify::{
 use electra_circuit::transient::circuit::{
     CapacitanceCurve, GROUND, Inductor, Node, Resistor, Switch, SwitchedNetlist,
 };
-use electra_circuit::transient::{Capacitance, Inductance, Time};
+use electra_circuit::transient::{Capacitance, Inductance, Instant, Time};
 use electra_circuit::{ElectricCurrent, ElectricPotential, ElectricalImpedance};
 use electra_review::{
     Basis, Input, Level, OperatingPoint, Report, SwitchingSubject, Verdict, review_inputs,
@@ -18,6 +18,9 @@ fn volt(v: f64) -> ElectricPotential {
 }
 fn ns(t: f64) -> Time {
     Time::from_base(t * 1e-9)
+}
+fn since(t: f64) -> Instant {
+    Instant::new(ns(t)).unwrap()
 }
 
 /// An error of the driver, with exact parts.
@@ -165,9 +168,9 @@ fn a_driver_error_a_missing_path_and_a_fault_are_errors() {
     let start = orbit.intervals()[0].start;
     let mut faults = vec![Fault::None];
     faults.extend(campaign.single_faults([ns(0.), ns(1000.)], &[ns(-3.4), ns(3.4)]));
-    faults.extend(campaign.stops([ns(0.), ns(1000.)], 10));
+    faults.extend(campaign.stops([since(0.), since(1000.)], 10));
     let switches = campaign.run(start, faults.clone()).unwrap();
-    let from = ns(100.);
+    let from = since(100.);
     faults.push(Fault::Bridged {
         nodes: [e.out, GROUND],
         through: ElectricalImpedance::from_base(0.05),

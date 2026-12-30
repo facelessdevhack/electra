@@ -422,3 +422,97 @@ fn adversarial_invalid_optimizer_inputs_return_errors() {
         .is_err()
     );
 }
+
+#[test]
+fn regression_issue_299_strict_eseries_bounds_pareto_spread_and_device_validation() {
+    // Non-E12 upper bound 5000.0 must snap to 4700.0 (strictly inside E12), never clamped 5000.0.
+    let res = optimize_single_component(
+        SingleComponentSpec {
+            lower: 1000.0,
+            upper: 5000.0,
+            series: Some(PreferredSeries::E12),
+            max_iterations: 60,
+        },
+        |r| Ok((r - 4900.0).powi(2)),
+        |_| true,
+    )
+    .unwrap();
+    assert!(
+        PreferredSeries::E12.contains(res.selected_value, 1e-6),
+        "selected value must be strictly in E12, got {}",
+        res.selected_value
+    );
+    assert!((res.selected_value - 4700.0).abs() < 1e-6);
+
+    // Group optimizer with non-E12 bounds must emit strictly E12 values and keep trade-off spread.
+    let vars = [GroupVariable::Continuous {
+        name: "x".into(),
+        lower: 1050.0,
+        upper: 5000.0,
+        series: Some(PreferredSeries::E12),
+    }];
+    let pf = pareto_optimize_component_group(
+        &vars,
+        GroupParetoOptions {
+            population: 32,
+            generations: 20,
+            seed: 0x1234_5678,
+            mutation_prob: 0.3,
+            polish_steps: 2,
+        },
+        |c, _| {
+            let x = c[0];
+            Ok(GroupEvaluation {
+                objectives: vec![x, 10_000.0 - x],
+                constraint_violations: vec![0.0],
+            })
+        },
+    )
+    .unwrap();
+    assert!(
+        pf.front.len() >= 3,
+        "expected spread Pareto front, got {}",
+        pf.front.len()
+    );
+    for c in &pf.front {
+        assert!(
+            PreferredSeries::E12.contains(c.continuous[0], 1e-6),
+            "non-E12 value emitted: {}",
+            c.continuous[0]
+        );
+    }
+
+    // Invalid per-device parameters in AFE and RF stage optimizers must return Err.
+    let bad_op = OpAmpMacro {
+        gbw: Frequency::from_base(-1e6),
+        ..Default::default()
+    };
+    assert!(
+        optimize_afe_group(
+            &AfeSpec {
+                opamps: vec![(bad_op, 0.01)],
+                target_gain: 2.0,
+                min_bandwidth: Frequency::from_base(1e4),
+                temperature: ThermodynamicTemperature::from_base(300.0),
+            },
+            GroupParetoOptions::default(),
+        )
+        .is_err()
+    );
+    assert!(
+        optimize_rf_stage_group(
+            &RfStageSpec {
+                devices: vec![RfStageDevice {
+                    gm_s: -0.1,
+                    c_in_f: 0.5e-12,
+                    r_in_ohm: 50.0,
+                    nf_min_db: 1.0,
+                }],
+                frequency: Frequency::from_base(2.4e9),
+                z0: ElectricalImpedance::from_base(50.0),
+            },
+            GroupParetoOptions::default(),
+        )
+        .is_err()
+    );
+}

@@ -309,7 +309,7 @@ impl TransformerStamp {
         let n = self.turns_ratio;
         let sense_s = circuit.add_voltage_source(
             &format!("{name}_Vsense"),
-            [&s_in, &format!("{name}_sref")],
+            [&format!("{name}_sref"), &s_in],
             ElectricPotential::from_base(0.0),
         )?;
         let e_expr = BehavioralExpr::parse(&format!("{n:.17e} * V({p_in}, {p_neg})"))

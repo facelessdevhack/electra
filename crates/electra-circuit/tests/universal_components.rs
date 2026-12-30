@@ -809,3 +809,256 @@ fn ic_vacuum_tubes_and_electromechanical_models() {
     assert!(ocxo.jitter_1s_s().into_base() < tcxo.jitter_1s_s().into_base());
     let _ = (Time::from_base(1.0), TAU);
 }
+
+#[test]
+fn regression_issues_294_295_296_capacitor_transformer_buck_and_choke() {
+    let t_ref = ThermodynamicTemperature::from_base(298.15);
+    let exc = AcExcitation::Voltage(ElectricPotential::from_base(Complex64::new(1.0, 0.0)));
+
+    // Issue #294: X7R stamped at DC bias must match RealCapacitor::effective_capacitance() (no double derating),
+    // and Y5V (p = 0.65 > 0.5) at high bias must keep strictly positive differential capacitance (passive).
+    for (tech, v_bias, tol) in [
+        (CapacitorTechnology::X7r, 10.0, 0.02),
+        (CapacitorTechnology::Y5v, 12.8, 0.05),
+    ] {
+        let spec = CapacitorSpec::preset(
+            tech,
+            Capacitance::from_base(10e-6),
+            ElectricalImpedance::from_base(0.0),
+            Inductance::from_base(0.0),
+            ElectricPotential::from_base(16.0),
+        );
+        let rc = RealCapacitor::new(spec, ElectricPotential::from_base(v_bias), t_ref).unwrap();
+        let c_ref = rc.effective_capacitance().into_base();
+        let deck = format!("V1 s 0 {v_bias:.6}\nR1 s c 10\n");
+        let mut ckt = NonlinearCircuit::new(parse(&deck).unwrap());
+        stamp_real_capacitor(&mut ckt, "C1", ["c", "0"], &rc).unwrap();
+        let ss = ckt
+            .small_signal(NewtonOptions::default())
+            .unwrap()
+            .with_source("V1", exc)
+            .unwrap();
+        let f = Frequency::from_base(10e3);
+        let ac = ss.solve(f).unwrap();
+        let vc = ac.voltage("c").unwrap().into_base();
+        let z_c = Complex64::new(10.0, 0.0) * vc / (Complex64::new(1.0, 0.0) - vc);
+        let y_c = Complex64::new(1.0, 0.0) / z_c;
+        let c_sim = y_c.im / (TAU * f.into_base());
+        assert!(
+            c_sim > 0.0,
+            "{tech:?} must stay passive (dQ/dV > 0): c_sim={c_sim}"
+        );
+        let rel = (c_sim - c_ref).abs() / c_ref;
+        assert!(
+            rel < tol,
+            "{tech:?} biased C mismatch: sim={c_sim} ref={c_ref} rel={rel}"
+        );
+    }
+
+    // Issue #295: TransformerStamp & SwitchingRegulator (Buck/Boost/BuckBoost) must present POSITIVE Z_in.
+    let xfmr = TransformerStamp {
+        kind: TransformerKind::PowerIsolation,
+        turns_ratio: 2.0,
+        magnetizing_l: Inductance::from_base(1.0),
+        winding_r: ElectricalImpedance::from_base(1e-3),
+    };
+    let mut ckt_xf = NonlinearCircuit::new(parse("V1 s 0 0\nRS s p 25\nRL sec 0 100\n").unwrap());
+    xfmr.stamp(&mut ckt_xf, "T1", ["p", "0"], ["sec", "0"])
+        .unwrap();
+    let ss_xf = ckt_xf
+        .small_signal(NewtonOptions::default())
+        .unwrap()
+        .with_source("V1", exc)
+        .unwrap();
+    let ac_xf = ss_xf.solve(Frequency::from_base(10e3)).unwrap();
+    let vp_xf = ac_xf.voltage("p").unwrap().into_base();
+    // Reflected R_L / n^2 = 25 Ohm -> divider with RS=25 gives V(p) ≈ 0.5 V (NOT negative Z_in!).
+    assert!(
+        (vp_xf.re - 0.5).abs() < 0.02,
+        "transformer input divider must be passive: vp={vp_xf:?}"
+    );
+
+    for (kind, duty, expected_m) in [
+        (ConverterKind::Buck, 0.5, 0.5),
+        (ConverterKind::Boost, 0.5, 2.0),
+        (ConverterKind::BuckBoost, 0.5, -1.0),
+    ] {
+        let reg = SwitchingRegulator {
+            kind,
+            duty: Dimensionless::from_base(duty),
+            switching_frequency: Frequency::from_base(500e3),
+            r_sw: ElectricalImpedance::from_base(1e-4),
+            r_l: ElectricalImpedance::from_base(0.0),
+        };
+        let mut ckt =
+            NonlinearCircuit::new(parse("V1 src 0 12\nRS src vin 1\nRL vout 0 10\n").unwrap());
+        reg.stamp_averaged(&mut ckt, "CV", ["vin", "vout"]).unwrap();
+        let dc = ckt.operating_point(NewtonOptions::default()).unwrap();
+        let vin = dc.voltage("vin").unwrap().into_base();
+        let vout = dc.voltage("vout").unwrap().into_base();
+        let r_in_expected = 10.0 / (expected_m * expected_m);
+        let vin_expected = 12.0 * r_in_expected / (1.0 + r_in_expected);
+        assert!(
+            vin < 12.0 && (vin - vin_expected).abs() < 1e-3,
+            "{kind:?} must draw positive input current: vin={vin} expected={vin_expected}"
+        );
+        assert!((vout - expected_m * vin).abs() < 1e-3);
+    }
+
+    // Issue #296: stamp_common_mode_choke with non-zero C_iw matches CommonModeChoke::to_touchstone_4p.
+    let choke = CommonModeChoke::new(ChokeSpec {
+        cm_inductance: Inductance::from_base(1e-3),
+        leakage_inductance: Inductance::from_base(5e-6),
+        r_dc: ElectricalImpedance::from_base(0.5),
+        r_core: ElectricalImpedance::from_base(200.0),
+        interwinding_c: Capacitance::from_base(50e-12),
+    })
+    .unwrap();
+    let f_t = Frequency::from_base(5e6);
+    let ts4 = choke
+        .to_touchstone_4p(&[f_t], ElectricalImpedance::from_base(50.0))
+        .unwrap();
+    let s11_ref = ts4.points[0].1[0];
+    let s21_ref = ts4.points[0].1[1];
+    // Measure port 0 input reflection S11 and thru S21 with 50 Ohm terminations on all 4 ports.
+    let mut ckt_s = NonlinearCircuit::new(
+        parse("V1 s 0 0\nR0 s p0 50\nR1 p1 0 50\nR2 p2 0 50\nR3 p3 0 50\n").unwrap(),
+    );
+    stamp_common_mode_choke(&mut ckt_s, "CMC", ["p0", "p1", "p2", "p3"], &choke).unwrap();
+    let ss_s = ckt_s
+        .small_signal(NewtonOptions::default())
+        .unwrap()
+        .with_source("V1", exc)
+        .unwrap();
+    let ac_s = ss_s.solve(f_t).unwrap();
+    let s11_sim = Complex64::new(2.0, 0.0) * ac_s.voltage("p0").unwrap().into_base()
+        - Complex64::new(1.0, 0.0);
+    let s21_sim = Complex64::new(2.0, 0.0) * ac_s.voltage("p1").unwrap().into_base();
+    assert!(
+        (s11_sim - s11_ref).norm() < 1e-6 && (s21_sim - s21_ref).norm() < 1e-6,
+        "CMC stamp vs Touchstone4P mismatch: s11=({s11_sim:?} vs {s11_ref:?}), s21=({s21_sim:?} vs {s21_ref:?})"
+    );
+}
+
+#[test]
+fn regression_issue_297_nonlinear_component_edge_cases() {
+    // 1. Memristor Joglekar window near w = 0.05 stays strictly bounded with suppressed drift.
+    let mem_j = Memristor {
+        r_on: ElectricalImpedance::from_base(100.0),
+        r_off: ElectricalImpedance::from_base(10_000.0),
+        mobility_factor_per_a_s: 5000.0,
+        initial_state: 0.05,
+        window: MemristorWindow::Joglekar { order: 1 },
+    };
+    let mut ckt_mj =
+        NonlinearCircuit::new(parse("V1 in 0 SIN(0 -1.5 1)\n.tran 0.01 0.5\n").unwrap());
+    let wj = mem_j.stamp(&mut ckt_mj, "MJ", ["in", "0"]).unwrap();
+    let tr_mj = ckt_mj.transient(NewtonOptions::default()).unwrap();
+    for i in 0..tr_mj.samples.len() {
+        let w = sample_v(&tr_mj, i, &wj);
+        assert!(
+            (0.0..=1.0).contains(&w),
+            "Joglekar state escaped [0,1]: {w}"
+        );
+    }
+
+    // 2. Thermistor Steinhart-Hart with c == 0.0 exact formula + self-heating temperature rise.
+    let t_ref = ThermodynamicTemperature::from_base(298.15);
+    let sh0 = Thermistor {
+        kind: ThermistorKind::NtcSteinhartHart {
+            a: 1.0 / 298.15 - 2.5e-4 * 1000.0_f64.ln(),
+            b: 2.5e-4,
+            c: 0.0,
+        },
+        dissipation_w_per_k: 5e-3,
+        thermal_capacitance_j_per_k: 1e-2,
+    };
+    assert!((sh0.resistance_at(t_ref).into_base() - 1000.0).abs() < 1e-6);
+    let mut ckt_sh = NonlinearCircuit::new(parse("V1 a 0 3\n").unwrap());
+    let dt_sh = sh0
+        .stamp_self_heating(&mut ckt_sh, "SH1", ["a", "0"], t_ref)
+        .unwrap();
+    let dc_sh = ckt_sh.operating_point(NewtonOptions::default()).unwrap();
+    assert!(dc_sh.voltage(&dt_sh).unwrap().into_base() > 0.5);
+
+    // 3. Varistor 50 kV surge DC convergence with high exponent.
+    let mov = Varistor {
+        nominal_voltage: ElectricPotential::from_base(20.0),
+        reference_current: ElectricCurrent::from_base(1e-3),
+        exponent: 35.0,
+        leakage_resistance: ElectricalImpedance::from_base(1e7),
+    };
+    let mut ckt_mov = NonlinearCircuit::new(parse("V1 s 0 50000\nR1 s a 100\n").unwrap());
+    mov.stamp(&mut ckt_mov, "MV1", ["a", "0"]).unwrap();
+    let dc_mov = ckt_mov.operating_point(NewtonOptions::default()).unwrap();
+    assert!(dc_mov.voltage("a").unwrap().into_base().is_finite());
+
+    // 4. Thyristor SCR triggered by a current source (no singular floating gate).
+    let scr = Thyristor {
+        kind: ThyristorKind::Scr,
+        breakover_voltage: ElectricPotential::from_base(400.0),
+        gate_trigger_current: ElectricCurrent::from_base(10e-3),
+        holding_current: ElectricCurrent::from_base(20e-3),
+        r_on: ElectricalImpedance::from_base(0.1),
+        r_off: ElectricalImpedance::from_base(1e6),
+        v_on: ElectricPotential::from_base(1.0),
+    };
+    let mut ckt_scr = NonlinearCircuit::new(parse("V1 s 0 12\nRL s a 10\nIG 0 g 0.02\n").unwrap());
+    scr.stamp(&mut ckt_scr, "SCR2", ["a", "g", "0"]).unwrap();
+    let dc_scr = ckt_scr.operating_point(NewtonOptions::default()).unwrap();
+    assert!(dc_scr.voltage("a").unwrap().into_base() < 2.0);
+
+    // 5. SolarCell finite R_sh V_oc accuracy & I_ph == 0 handling.
+    let pv_sh = SolarCell {
+        photocurrent: ElectricCurrent::from_base(1.0),
+        i_s: ElectricCurrent::from_base(1e-9),
+        v_th_eff: 0.026,
+        r_s: ElectricalImpedance::from_base(0.05),
+        r_sh: ElectricalImpedance::from_base(2.0),
+    };
+    let mpp_sh = pv_sh.maximum_power_point();
+    assert!(
+        pv_sh.current_at(mpp_sh.v_oc).into_base().abs() < 1e-6,
+        "V_oc must satisfy I(V_oc) == 0"
+    );
+    let pv_dark = SolarCell {
+        photocurrent: ElectricCurrent::from_base(0.0),
+        ..pv_sh
+    };
+    assert!(pv_dark.maximum_power_point().p_max_w == 0.0);
+
+    // 6. Triode & Pentode positive grid drive (arg > 40) match plate_current() exactly.
+    let tri = Triode::preset_12ax7();
+    let mut ckt_tri = NonlinearCircuit::new(parse("VP s 0 200\nRS s p 100\nVG g 0 15\n").unwrap());
+    tri.stamp(&mut ckt_tri, "V1", ["p", "g", "0"]).unwrap();
+    let dc_tri = ckt_tri.operating_point(NewtonOptions::default()).unwrap();
+    let vp_sim = dc_tri.voltage("p").unwrap().into_base();
+    let ip_sim = (200.0 - vp_sim) / 100.0;
+    let ip_ref = tri
+        .plate_current(
+            ElectricPotential::from_base(vp_sim),
+            ElectricPotential::from_base(15.0),
+        )
+        .into_base();
+    assert!(
+        (ip_sim - ip_ref).abs() / ip_ref < 1e-3,
+        "high-overdrive triode mismatch: sim={ip_sim} ref={ip_ref}"
+    );
+
+    // 7. RtdSensor::temperature_c_from_r extreme inputs stay finite and clamped.
+    let rtd = RtdSensor {
+        r0: ElectricalImpedance::from_base(100.0),
+    };
+    assert!(
+        rtd.temperature_c_from_r(ElectricalImpedance::from_base(0.0))
+            .is_finite()
+    );
+    assert!(
+        rtd.temperature_c_from_r(ElectricalImpedance::from_base(10_000.0))
+            .is_finite()
+    );
+    assert!(
+        rtd.temperature_c_from_r(ElectricalImpedance::from_base(f64::NAN))
+            .is_nan()
+    );
+}

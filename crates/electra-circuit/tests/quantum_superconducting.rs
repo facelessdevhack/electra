@@ -5,9 +5,11 @@ use aequitas::systems::si::quantities::{
     Angle, Capacitance, Dimensionless, ElectricCurrent, ElectricalImpedance, Frequency, Inductance,
     MagneticFlux, Power, ThermodynamicTemperature, Time,
 };
+use aequitas::systems::si::spectral::CurrentAmplitudeSpectralDensity;
 use electra_ac::Complex64;
 use electra_circuit::nonlinear::{
-    AcExcitation, HarmonicBalanceSpec, HbExcitation, NewtonOptions, NoiseSpec, NonlinearCircuit,
+    AcExcitation, AddedNoise, HarmonicBalanceSpec, HbExcitation, NewtonOptions, NoiseGenerator,
+    NoiseSpec, NonlinearCircuit,
 };
 use electra_circuit::parse;
 use electra_circuit::quantum::{
@@ -270,8 +272,30 @@ fn callen_welton_quantum_noise_and_dilution_refrigerator_budget() {
         input_source: None,
         temperature: ThermodynamicTemperature::from_base(0.01),
     };
-    let q_sum =
-        CallenWeltonNoise::quantum_noise_sweep(&ss, &spec, &[Frequency::from_base(6e9)]).unwrap();
+    let q_sum = CallenWeltonNoise::quantum_noise_sweep(
+        &ss,
+        &spec,
+        &AddedNoise::default(),
+        &[Frequency::from_base(6e9)],
+    )
+    .unwrap();
+    let density = CurrentAmplitudeSpectralDensity::from_base(1e-12);
+    let generators = [NoiseGenerator::Current {
+        name: "A",
+        nodes: ["out", "0"],
+        density,
+    }];
+    let added = AddedNoise {
+        flicker: &[],
+        generators: &generators,
+    };
+    let more =
+        CallenWeltonNoise::quantum_noise_sweep(&ss, &spec, &added, &[Frequency::from_base(6e9)])
+            .unwrap();
+    // 1 pA through the resistor, without the factor of the thermal noise.
+    let extra = (more.points[0].output - q_sum.points[0].output).into_base();
+    let want = (1e-12 * r.into_base()).powi(2);
+    assert!((extra / want - 1.).abs() < 1e-9, "{extra} {want}");
     let sv_6g_ref = CallenWeltonNoise::voltage_psd(
         r,
         Frequency::from_base(6e9),
@@ -279,7 +303,7 @@ fn callen_welton_quantum_noise_and_dilution_refrigerator_budget() {
     )
     .unwrap()
     .into_base();
-    assert!((q_sum.points[0].output_psd_v2_hz - sv_6g_ref).abs() / sv_6g_ref < 1e-12);
+    assert!((q_sum.points[0].output.into_base() - sv_6g_ref).abs() / sv_6g_ref < 1e-12);
 
     // Standard 5-stage 60 dB drive line at 6 GHz: suppresses 300 K (~1040 photons) to < 1e-2 photons at MXC!
     let chain = CryoChain::standard_drive_line(20, Power::from_base(1e-5)); // 20 lines, -20 dBm

@@ -28,6 +28,10 @@ The output capacitance of a transistor falls with its voltage and a core saturat
 
 On each piece the circuit is linear, so the solver propagates it exactly and treats the end of a piece like any other event. Charge and flux have no jump there, energy balances to rounding with any number of pieces, and the periodic search includes the shift of these events. What is left is the distance between the lines and the true curve. It falls with the square of the number of pieces: for a ring with a 1 nF junction swinging from 1 V to 36 V, 16 pieces give the period within 2.4e-5 and the peak within 2.7e-4 of the closed form. Double the pieces to see what is left. The time of a run grows with the number of limits that it passes.
 
+A node that only open transistors and capacitors join, such as the common source of a pair that blocks both ways, has no path for a direct current. Its charge comes back after every period, whatever its level is, so the periodic state is not unique and the search keeps a level that the start leads to. Real parts leak: put a resistor of some megohm beside each of them, and the level follows from the circuit. `crates/electra-circuit/tests/nonlinear_storage.rs` compares such a pair with ngspice.
+
+The best times of a search can sit on a low of a ring, where the loss depends on the last details of the netlist. When two solvers disagree there, first compare every element value of both netlists.
+
 Not included: losses inside the capacitance (hysteresis of the output charge), remanence and hysteresis of a core, and mutual coupling of a winding that has a curve.
 
 Both transistors of a half bridge put their capacitance in a loop with the supply. The voltage of the second one follows from the first, and the current of the source includes its charge.

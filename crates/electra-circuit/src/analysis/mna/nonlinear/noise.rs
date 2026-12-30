@@ -4,6 +4,10 @@ use super::{MnaError, NonlinearError, SmallSignal, ac::position};
 use crate::analysis::mna::direct::sparse::{Pattern, Replay};
 use crate::semiconductor::ThermodynamicTemperature;
 use crate::{ElectricPotential, Element};
+use aequitas::systems::si::quantities::{CurrentNoisePsd, VoltageNoisePsd};
+use aequitas::systems::si::spectral::{
+    CurrentAmplitudeSpectralDensity, VoltageAmplitudeSpectralDensity,
+};
 use electra_ac::{Complex64, Frequency};
 use std::f64::consts::TAU;
 
@@ -28,12 +32,78 @@ pub struct NoiseSpec {
 pub struct NoisePoint {
     /// Cyclic frequency.
     pub frequency: Frequency,
-    /// Total output voltage noise PSD in `V²/Hz`.
-    pub output_psd_v2_hz: f64,
-    /// Input-referred noise PSD (`V²/Hz` or `A²/Hz`) when `input_source` is set and has a gain.
-    pub input_referred_psd_v2_hz: Option<f64>,
-    /// Per-source output-referred noise PSD contributions `(label, V²/Hz)`.
-    pub contributions: Vec<(String, f64)>,
+    /// Total noise of the output voltage.
+    pub output: VoltageNoisePsd,
+    /// Noise at the input when `input_source` is set and has a gain.
+    pub input: Option<InputNoise>,
+    /// Noise of the output voltage from each source, by label.
+    pub contributions: Vec<(String, VoltageNoisePsd)>,
+}
+
+/// Noise in the quantity of the input source that gives the same noise at the output.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum InputNoise {
+    /// The input is a voltage source.
+    Voltage(VoltageNoisePsd),
+    /// The input is a current source.
+    Current(CurrentNoisePsd),
+}
+
+impl InputNoise {
+    /// Noise in series with a voltage source.
+    #[must_use]
+    pub fn voltage(self) -> Option<VoltageNoisePsd> {
+        match self {
+            Self::Voltage(density) => Some(density),
+            Self::Current(_) => None,
+        }
+    }
+    /// Noise beside a current source.
+    #[must_use]
+    pub fn current(self) -> Option<CurrentNoisePsd> {
+        match self {
+            Self::Current(density) => Some(density),
+            Self::Voltage(_) => None,
+        }
+    }
+}
+
+/// White noise that a data sheet states for a part, such as the noise at the input of an
+/// amplifier whose inside is not in the circuit. All generators are independent.
+///
+/// ```compile_fail
+/// use aequitas::systems::si::spectral::VoltageAmplitudeSpectralDensity;
+/// use electra_circuit::nonlinear::NoiseGenerator;
+/// let density = VoltageAmplitudeSpectralDensity::from_base(1e-9);
+/// let _ = NoiseGenerator::Current { name: "A1", nodes: ["in", "0"], density };
+/// ```
+#[derive(Clone, Copy, Debug)]
+pub enum NoiseGenerator<'a> {
+    /// In series with a voltage source of the circuit, which may be one of 0 V.
+    Voltage {
+        /// Name of the source.
+        source: &'a str,
+        /// Noise voltage.
+        density: VoltageAmplitudeSpectralDensity,
+    },
+    /// Between two nodes.
+    Current {
+        /// Label of its contribution.
+        name: &'a str,
+        /// Ends of the generator.
+        nodes: [&'a str; 2],
+        /// Noise current.
+        density: CurrentAmplitudeSpectralDensity,
+    },
+}
+
+/// Noise sources that the device models do not have themselves.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct AddedNoise<'a> {
+    /// Flicker noise of devices.
+    pub flicker: &'a [FlickerNoise],
+    /// White noise from data sheets, labeled with the suffix `:added`.
+    pub generators: &'a [NoiseGenerator<'a>],
 }
 
 /// Aggregated noise sweep result including trapezoidal RMS integrated output voltage noise.
@@ -43,6 +113,22 @@ pub struct NoiseSummary {
     pub points: Vec<NoisePoint>,
     /// Integrated output RMS voltage noise across the swept band.
     pub integrated_rms: ElectricPotential,
+}
+
+impl NoiseSummary {
+    /// Integrate over the points by the trapezoidal rule, in the order of their frequencies.
+    pub(crate) fn new(points: Vec<NoisePoint>) -> Self {
+        let mut order: Vec<&NoisePoint> = points.iter().collect();
+        order.sort_by(|a, b| a.frequency.into_base().total_cmp(&b.frequency.into_base()));
+        let square = order.windows(2).fold(0., |sum, pair| {
+            let width = pair[1].frequency.into_base() - pair[0].frequency.into_base();
+            sum + 0.5 * width * (pair[0].output + pair[1].output).into_base()
+        });
+        Self {
+            integrated_rms: ElectricPotential::from_base(square.sqrt()),
+            points,
+        }
+    }
 }
 
 /// Per-device flicker (`1/f`) noise coefficients (`KF * I^AF / f`).
@@ -58,9 +144,11 @@ pub struct FlickerNoise {
 
 struct NoiseSource {
     label: String,
+    /// Unknowns whose difference in the adjoint solution is the gain to the output.
     a: usize,
     b: usize,
-    white_psd_a2_hz: f64,
+    /// White density, V²/Hz in series with a source and A²/Hz between nodes.
+    white: f64,
     flicker_num: f64,
 }
 
@@ -72,18 +160,24 @@ impl SmallSignal<'_, '_> {
         spec: &NoiseSpec,
         frequencies: &[Frequency],
     ) -> Result<NoiseSummary, NonlinearError> {
-        self.noise_sweep_with_flicker(spec, &[], frequencies)
+        self.noise_sweep_with(spec, &AddedNoise::default(), frequencies)
     }
 
-    /// Compute small-signal noise including per-device flicker (`1/f`) sources `KF * I^AF / f`.
-    pub fn noise_sweep_with_flicker(
+    /// Compute small-signal noise including per-device flicker (`1/f`) sources `KF * I^AF / f`
+    /// and generators from data sheets.
+    ///
+    /// Returns [`NonlinearError::Source`] for a generator at a node or voltage source that the
+    /// circuit does not have, and [`MnaError::InvalidOptions`] for a density that is negative or
+    /// not finite.
+    pub fn noise_sweep_with(
         &self,
         spec: &NoiseSpec,
-        flicker: &[FlickerNoise],
+        added: &AddedNoise<'_>,
         frequencies: &[Frequency],
     ) -> Result<NoiseSummary, NonlinearError> {
         let lookup_flicker = |device: &str| -> Option<(f64, f64)> {
-            let f = flicker
+            let f = added
+                .flicker
                 .iter()
                 .find(|e| e.device_name.eq_ignore_ascii_case(device))?;
             (f.kf.is_finite() && f.kf > 0. && f.af.is_finite()).then_some((f.kf, f.af))
@@ -175,24 +269,23 @@ impl SmallSignal<'_, '_> {
                         label,
                         a: part.positive,
                         b: part.negative,
-                        white_psd_a2_hz: four_kt * g,
+                        white: four_kt * g,
                         flicker_num: 0.,
                     });
                 }
             }
         }
-        let mut add =
-            |at: usize, what: &str, [a, b]: [usize; 2], white_psd_a2_hz: f64, flicker_num: f64| {
-                if (white_psd_a2_hz > 0. || flicker_num > 0.) && a != b {
-                    sources.push(NoiseSource {
-                        label: format!("{}:{what}", name(at)),
-                        a,
-                        b,
-                        white_psd_a2_hz,
-                        flicker_num,
-                    });
-                }
-            };
+        let mut add = |at: usize, what: &str, [a, b]: [usize; 2], white: f64, flicker_num: f64| {
+            if (white > 0. || flicker_num > 0.) && a != b {
+                sources.push(NoiseSource {
+                    label: format!("{}:{what}", name(at)),
+                    a,
+                    b,
+                    white,
+                    flicker_num,
+                });
+            }
+        };
         // 2. Diodes (shot noise 2 q |I_d| + optional 1/f flicker KF * |I_d|^AF / f).
         let places = closed.diodes.iter().map(|d| d.at).chain(power());
         for (d, at) in open.diodes.iter().zip(places) {
@@ -283,6 +376,52 @@ impl SmallSignal<'_, '_> {
             }
         }
 
+        // 5. Generators from data sheets. One in series with a source acts on the equation of its
+        // branch.
+        for generator in added.generators {
+            let (label, a, b, density) = match *generator {
+                NoiseGenerator::Voltage { source, density } => {
+                    let branch = position(circuit.part_names.iter(), source)
+                        .filter(|&at| matches!(circuit.parts[at].element, Element::Voltage { .. }))
+                        .and_then(|at| self.branches[at])
+                        .ok_or_else(|| {
+                            NonlinearError::Source(format!("{source}: no such voltage source"))
+                        })?;
+                    (
+                        source,
+                        self.nodes + branch,
+                        0,
+                        density.squared().into_base(),
+                    )
+                }
+                NoiseGenerator::Current {
+                    name,
+                    nodes: [a, b],
+                    density,
+                } => (
+                    name,
+                    find_node(a)?,
+                    find_node(b)?,
+                    density.squared().into_base(),
+                ),
+            };
+            // A negative amplitude is a mistake that its square would hide.
+            let amplitude = match generator {
+                NoiseGenerator::Voltage { density, .. } => density.into_base(),
+                NoiseGenerator::Current { density, .. } => density.into_base(),
+            };
+            if !(density.is_finite() && amplitude >= 0.) {
+                return Err(MnaError::InvalidOptions.into());
+            }
+            sources.push(NoiseSource {
+                label: format!("{label}:added"),
+                a,
+                b,
+                white: density,
+                flicker_num: 0.,
+            });
+        }
+
         // Build transposed real-block sparse pattern: (G + jωC)^T -> swaps row & column.
         let order = self.units[0].len();
         let dim = 2 * (order - 1);
@@ -340,56 +479,38 @@ impl SmallSignal<'_, '_> {
             for ns in &sources {
                 let dz = z[ns.a] - z[ns.b];
                 let psd = if f_hz > 0. {
-                    ns.white_psd_a2_hz + ns.flicker_num / f_hz
+                    ns.white + ns.flicker_num / f_hz
                 } else {
-                    ns.white_psd_a2_hz
+                    ns.white
                 };
                 let out_c = psd * (dz.re * dz.re + dz.im * dz.im);
                 total += out_c;
-                contributions.push((ns.label.clone(), out_c));
+                contributions.push((ns.label.clone(), VoltageNoisePsd::from_base(out_c)));
             }
 
-            let input_referred_psd_v2_hz = in_src.and_then(|at| {
+            let input = in_src.and_then(|at| {
                 let p = &open.circuit.parts[at];
-                let gain = match (p.element, self.branches[at]) {
-                    (Element::Voltage { .. }, Some(br)) => z[self.nodes + br],
-                    (Element::Current { .. }, _) => z[p.negative] - z[p.positive],
-                    _ => Complex64::new(0., 0.),
+                let referred = |gain: Complex64| {
+                    let g2 = gain.re * gain.re + gain.im * gain.im;
+                    (g2 > 0.).then(|| total / g2).filter(|psd| psd.is_finite())
                 };
-                let g2 = gain.re * gain.re + gain.im * gain.im;
-                (g2 > 0.).then(|| total / g2).filter(|psd| psd.is_finite())
+                match (p.element, self.branches[at]) {
+                    (Element::Voltage { .. }, Some(br)) => referred(z[self.nodes + br])
+                        .map(|psd| InputNoise::Voltage(VoltageNoisePsd::from_base(psd))),
+                    (Element::Current { .. }, _) => referred(z[p.negative] - z[p.positive])
+                        .map(|psd| InputNoise::Current(CurrentNoisePsd::from_base(psd))),
+                    _ => None,
+                }
             });
 
             points.push(NoisePoint {
                 frequency: freq,
-                output_psd_v2_hz: total,
-                input_referred_psd_v2_hz,
+                output: VoltageNoisePsd::from_base(total),
+                input,
                 contributions,
             });
         }
 
-        // Trapezoidal integration over frequency-sorted points for RMS voltage noise,
-        // preserving caller order in `points` while handling unsorted sweeps accurately.
-        let mut order_idx: Vec<usize> = (0..points.len()).collect();
-        order_idx.sort_by(|&a, &b| {
-            points[a]
-                .frequency
-                .into_base()
-                .total_cmp(&points[b].frequency.into_base())
-        });
-        let mut integral = 0.;
-        for pair in order_idx.windows(2) {
-            let p0 = &points[pair[0]];
-            let p1 = &points[pair[1]];
-            let f0 = p0.frequency.into_base();
-            let f1 = p1.frequency.into_base();
-            if f1 > f0 {
-                integral += 0.5 * (f1 - f0) * (p0.output_psd_v2_hz + p1.output_psd_v2_hz);
-            }
-        }
-        Ok(NoiseSummary {
-            points,
-            integrated_rms: ElectricPotential::from_base(integral.sqrt()),
-        })
+        Ok(NoiseSummary::new(points))
     }
 }

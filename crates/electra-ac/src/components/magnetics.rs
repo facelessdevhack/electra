@@ -191,18 +191,16 @@ impl CommonModeChoke {
             )));
         }
         let w = TAU * f;
-        let z_l = Complex64::new(
-            0.0,
-            w * (self.0.cm_inductance.into_base() + 0.5 * self.0.leakage_inductance.into_base()),
-        );
+        let z_l = Complex64::new(0.0, w * self.0.cm_inductance.into_base());
         let rcore = self.0.r_core.into_base();
         let z_mag = if rcore.is_finite() {
             (z_l * rcore) / (z_l + Complex64::new(rcore, 0.0))
         } else {
             z_l
         };
+        let z_leak = Complex64::new(0.0, w * self.0.leakage_inductance.into_base());
         Ok(ElectricalImpedance::from_base(
-            Complex64::new(self.0.r_dc.into_base(), 0.0) + z_mag,
+            Complex64::new(self.0.r_dc.into_base(), 0.0) + z_leak + z_mag,
         ))
     }
 
@@ -233,16 +231,24 @@ impl CommonModeChoke {
         if !(r0.is_finite() && r0 > 0.0) {
             return Err(MagneticsError::InvalidOperatingPoint);
         }
+        let ciw = self.0.interwinding_c.into_base();
         let mut points = Vec::with_capacity(frequencies.len());
         for &freq in frequencies {
             let z_cm = self.cm_impedance(freq)?.into_base();
             let z_dm = self.dm_impedance(freq)?.into_base();
-            // Two-port symmetric series impedance Z_s in each mode:
-            //   S_11 = Z_s / (Z_s + 2 Z0),  S_21 = 2 Z0 / (Z_s + 2 Z0).
+            // Common-mode sees no voltage across C_iw: symmetric series Z_cm.
             let s11_cm = z_cm / (z_cm + Complex64::new(2.0 * r0, 0.0));
             let s21_cm = Complex64::new(2.0 * r0, 0.0) / (z_cm + Complex64::new(2.0 * r0, 0.0));
-            let s11_dm = z_dm / (z_dm + Complex64::new(2.0 * r0, 0.0));
-            let s21_dm = Complex64::new(2.0 * r0, 0.0) / (z_dm + Complex64::new(2.0 * r0, 0.0));
+            // Differential-mode sees symmetric Pi network: shunt Y_sh = j w C_iw at both ends
+            // (since each 0.5*C_iw bridges +V_dm to -V_dm => 2 * (0.5*C_iw) = C_iw per port to virtual ground).
+            let w = TAU * freq.into_base();
+            let y_sh = Complex64::new(0.0, w * ciw);
+            let a = Complex64::new(1.0, 0.0) + z_dm * y_sh;
+            let b = z_dm;
+            let c = y_sh * (Complex64::new(2.0, 0.0) + z_dm * y_sh);
+            let denom = Complex64::new(2.0, 0.0) * a + b / r0 + c * r0;
+            let s11_dm = (b / r0 - c * r0) / denom;
+            let s21_dm = Complex64::new(2.0, 0.0) / denom;
 
             // Transform symmetric modal (CM/DM) S-parameters back to 4 single-ended ports:
             //   a = 0.5*(s_cm + s_dm), b = 0.5*(s_cm - s_dm)

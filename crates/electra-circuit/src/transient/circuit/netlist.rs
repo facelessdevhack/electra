@@ -608,6 +608,32 @@ impl<const STATES: usize> SwitchedCircuit<STATES> {
         [0.; STATES]
     }
 
+    /// State with the given capacitor voltages and inductor currents, and every other one zero:
+    /// a start for [`Self::run`], [`Self::periodic`] and [`Self::timed`] in which a voltage
+    /// cannot stand in the place of a current. See [`Self::set_voltage`].
+    ///
+    /// ```compile_fail
+    /// use electra_circuit::{ElectricPotential, transient::circuit::SwitchedCircuit};
+    /// use electra_circuit::transient::circuit::{Capacitor, Inductor};
+    /// fn start(circuit: &SwitchedCircuit<2>, coil: Inductor, v: ElectricPotential) {
+    ///     let _ = circuit.state(&[], &[(coil, v)]);
+    /// }
+    /// ```
+    pub fn state(
+        &self,
+        voltages: &[(Capacitor, ElectricPotential)],
+        currents: &[(Inductor, ElectricCurrent)],
+    ) -> Result<[f64; STATES], CircuitError> {
+        let mut state = self.rest();
+        for &(part, voltage) in voltages {
+            self.set_voltage(&mut state, part, voltage)?;
+        }
+        for &(part, current) in currents {
+            self.set_current(&mut state, part, current)?;
+        }
+        Ok(state)
+    }
+
     /// Set the voltage of a capacitor, first node positive. A capacitor that
     /// closes a loop of capacitors and voltage sources has no voltage of its own and
     /// returns [`CircuitError::State`].

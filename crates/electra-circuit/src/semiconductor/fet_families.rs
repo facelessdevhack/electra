@@ -508,6 +508,11 @@ impl Hemt {
             && positive(spec.alpha_per_v)
             && not_negative(spec.lambda.into_base())
             && spec.dynamic_ron_factor.into_base() >= 1.0
+            && spec.dynamic_ron_factor.into_base().is_finite()
+            && not_negative(spec.r_on_parasitic.into_base())
+            && not_negative(spec.c_gs.into_base())
+            && not_negative(spec.c_gd.into_base())
+            && not_negative(spec.c_ds.into_base())
         {
             Some(Self(spec))
         } else {
@@ -565,8 +570,20 @@ impl Hemt {
         name: &str,
         [drain, gate, source]: [&str; 3],
     ) -> Result<(), NonlinearError> {
+        let r_par = self.0.r_on_parasitic.into_base() * self.0.dynamic_ron_factor.into_base();
+        let d_int = if r_par > 0.0 {
+            let inner = format!("{name}_dint");
+            circuit.add_resistor(
+                &format!("{name}_Ron"),
+                [drain, &inner],
+                ElectricalImpedance::from_base(r_par),
+            )?;
+            inner
+        } else {
+            drain.to_owned()
+        };
         let vgs_e = vdiff(gate, source);
-        let vds_e = vdiff(drain, source);
+        let vds_e = vdiff(&d_int, source);
         let dv = format!("(({vgs_e}) - ({:.17e}))", self.0.v_pk.into_base());
         let psi = format!(
             "({:.17e} * {dv} + {:.17e} * {dv} * {dv} + {:.17e} * {dv} * {dv} * {dv})",
@@ -579,15 +596,15 @@ impl Hemt {
             self.0.alpha_per_v
         );
         let expr = BehavioralExpr::parse(&expr_str).map_err(NonlinearError::Source)?;
-        circuit.behavioral_current(&format!("{name}_Bhemt"), [drain, source], expr)?;
+        circuit.behavioral_current(&format!("{name}_Bhemt"), [&d_int, source], expr)?;
         if self.0.c_gs.into_base() > 0.0 {
             circuit.add_capacitor(&format!("{name}_Cgs"), [gate, source], self.0.c_gs)?;
         }
         if self.0.c_gd.into_base() > 0.0 {
-            circuit.add_capacitor(&format!("{name}_Cgd"), [gate, drain], self.0.c_gd)?;
+            circuit.add_capacitor(&format!("{name}_Cgd"), [gate, &d_int], self.0.c_gd)?;
         }
         if self.0.c_ds.into_base() > 0.0 {
-            circuit.add_capacitor(&format!("{name}_Cds"), [drain, source], self.0.c_ds)?;
+            circuit.add_capacitor(&format!("{name}_Cds"), [&d_int, source], self.0.c_ds)?;
         }
         Ok(())
     }

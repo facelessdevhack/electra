@@ -40,23 +40,59 @@ pub fn stamp_real_capacitor(
         circuit.add_capacitor(
             &format!("{name}_C"),
             [&cur, neg],
-            cap.effective_capacitance(),
+            cap.zero_bias_capacitance(),
         )
     } else {
-        // Exact charge-differentiator using smooth voltage-dependent normalized charge
-        // q_norm(V) = V / (1 + (V/V_0)^2)^(p) (exact first-order MLCC/varactor C(V) profile).
-        let c0 = cap.effective_capacitance();
+        // Use zero-bias temperature-adjusted C_T (avoiding double DC-bias derating)
+        // and stamp a strictly passive charge Q(V) = C_T * int_0^V (1 + (u/V_0)^2)^(-p) du
+        // so dQ/dV > 0 holds for all V and all p > 0 (including Y5V with p = 0.65).
+        let c_t = cap.zero_bias_capacitance();
         let v0 = spec.bias_scale_voltage.into_base().max(1e-6);
         let v_ab = vdiff(&cur, neg);
         let q_node = format!("{name}_q");
         let qs_node = format!("{name}_qs");
-        let q_expr_str = format!(
-            "({v_ab}) * pwr(1 + ({v_ab}) * ({v_ab}) / {:.17e}, -{p:.17e})",
-            v0 * v0
-        );
+        let q_expr_str = if (p - 1.0).abs() < 1e-12 {
+            format!("{v0:.17e} * atan(({v_ab}) / {v0:.17e})")
+        } else if p < 1.0 {
+            // Substitute u = V_0 * tan(theta), theta in [0, atan(V / V_0)]:
+            //   int_0^V (1 + (u/V_0)^2)^(-p) du = V_0 * a * int_0^1 cos(t * a)^(2p - 2) dt
+            // Evaluated via 4-point Gauss-Legendre quadrature on [0, 1]. Since cos(t*a) > 0
+            // strictly for |a| < pi/2, the integrand is strictly positive everywhere.
+            let a = format!("atan(({v_ab}) / {v0:.17e})");
+            let exp_c = 2.0 * p - 2.0;
+            const GL_T: [f64; 4] = [
+                0.069_431_844_202_973_71,
+                0.330_009_478_207_571_87,
+                0.669_990_521_792_428_1,
+                0.930_568_155_797_026_2,
+            ];
+            const GL_W: [f64; 4] = [
+                0.173_927_422_568_726_93,
+                0.326_072_577_431_273_1,
+                0.326_072_577_431_273_1,
+                0.173_927_422_568_726_93,
+            ];
+            let mut sum = String::new();
+            for (k, (&tk, &wk)) in GL_T.iter().zip(&GL_W).enumerate() {
+                if k > 0 {
+                    sum.push_str(" + ");
+                }
+                sum.push_str(&format!(
+                    "{wk:.17e} * pwr(cos({tk:.17e} * ({a})), {exp_c:.17e})"
+                ));
+            }
+            format!("{v0:.17e} * ({a}) * ({sum})")
+        } else {
+            // Strictly passive monotonic fallback for p > 1:
+            //   Q(V) = (V_0 / sqrt(p)) * atan(sqrt(p) * V / V_0),
+            //   dQ/dV = 1 / (1 + p * (V/V_0)^2) > 0 everywhere.
+            let sp = p.sqrt();
+            let scale = v0 / sp;
+            format!("{scale:.17e} * atan({sp:.17e} * ({v_ab}) / {v0:.17e})")
+        };
         let q_expr = BehavioralExpr::parse(&q_expr_str).map_err(NonlinearError::Source)?;
         circuit.behavioral_voltage(&format!("{name}_Bq"), [&q_node, "0"], q_expr)?;
-        circuit.add_capacitor(&format!("{name}_C0"), [&q_node, &qs_node], c0)?;
+        circuit.add_capacitor(&format!("{name}_C0"), [&q_node, &qs_node], c_t)?;
         let sense = circuit.add_voltage_source(
             &format!("{name}_Vs"),
             [&qs_node, "0"],
