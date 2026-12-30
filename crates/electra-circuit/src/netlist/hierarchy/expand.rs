@@ -1,11 +1,12 @@
 //! Iterative elaboration. Sibling instances reuse node and parameter scratch space.
 use super::{
+    parameters::ParamInit,
     source::{Deck, Loc},
     template::{Operation, Template},
 };
 use crate::{
     Circuit, FileError,
-    netlist::{builder::Builder, value::Value},
+    netlist::{builder::Builder, value::DimValue},
 };
 
 struct Frame {
@@ -15,23 +16,59 @@ struct Frame {
     param_base: usize,
     parent_path_len: usize,
 }
+
 struct Expansion<'a> {
     builder: Builder,
     stack: Vec<Frame>,
     slots: Vec<usize>,
-    params: Vec<Value>,
+    params: Vec<DimValue>,
     path: String,
     models: &'a [Template<'a>],
 }
 
 impl<'a> Expansion<'a> {
-    fn push(&mut self, model: usize, parent_path_len: usize) {
+    fn push(
+        &mut self,
+        model: usize,
+        parent_path_len: usize,
+        parent_params_range: std::ops::Range<usize>,
+        overrides: &[(usize, super::parameters::Operand)],
+        at: Loc,
+        deck: &Deck,
+    ) -> Result<(), FileError> {
         let node_base = self.slots.len();
         let param_base = self.params.len();
+        let template = &self.models[model];
         self.slots
-            .resize(node_base + self.models[model].nodes.len(), usize::MAX);
+            .resize(node_base + template.nodes.len(), usize::MAX);
         self.slots[node_base] = 0;
-        self.params.extend_from_slice(&self.models[model].defaults);
+        let param_count = template.param_dims.len();
+        self.params.extend(
+            template
+                .param_dims
+                .iter()
+                .map(|&dim| DimValue { value: 0.0, dim }),
+        );
+        let mut overridden = vec![false; param_count];
+        for (slot, operand) in overrides {
+            let val = operand
+                .eval_dim(&self.params[parent_params_range.clone()])
+                .map_err(|msg| deck.error(at, msg))?;
+            self.params[param_base + *slot] = val;
+            overridden[*slot] = true;
+        }
+        for &slot in &template.eval_order {
+            if overridden[slot] {
+                continue;
+            }
+            let val = match &template.param_inits[slot] {
+                ParamInit::Const(v) => *v,
+                ParamInit::Expr(expr) => expr
+                    .eval(&self.params[param_base..param_base + param_count])
+                    .map_err(|msg| deck.error(at, msg))?,
+            };
+            self.params[param_base + slot] = val;
+        }
         self.stack.push(Frame {
             model,
             next: 0,
@@ -39,6 +76,7 @@ impl<'a> Expansion<'a> {
             param_base,
             parent_path_len,
         });
+        Ok(())
     }
 
     fn node(&mut self, node: usize, base: usize, label: &str) -> usize {
@@ -50,7 +88,7 @@ impl<'a> Expansion<'a> {
     }
 
     fn run(&mut self, deck: &Deck) -> Result<(), FileError> {
-        self.push(0, 0);
+        self.push(0, 0, 0..0, &[], Loc { file: 0, line: 1 }, deck)?;
         while let Some(frame) = self.stack.last_mut() {
             let model = &self.models[frame.model];
             let Some(card) = model.cards.get(frame.next) else {
@@ -65,6 +103,7 @@ impl<'a> Expansion<'a> {
             match &card.op {
                 Operation::Device {
                     nodes: [a, b],
+                    unit,
                     value,
                     input,
                     waveform,
@@ -79,15 +118,11 @@ impl<'a> Expansion<'a> {
                         }
                         Input::Branch(s) => Input::Branch(s),
                     };
+                    let val = value
+                        .eval_value(*unit, &self.params[params..])
+                        .map_err(|msg| deck.error(card.at, msg))?;
                     self.builder
-                        .emit(
-                            [&self.path, card.name],
-                            a,
-                            b,
-                            input,
-                            value.get(&self.params[params..]),
-                            waveform.clone(),
-                        )
+                        .emit([&self.path, card.name], a, b, input, val, waveform.clone())
                         .map_err(|msg| deck.error(card.at, msg))?;
                 }
                 Operation::Instance {
@@ -104,16 +139,19 @@ impl<'a> Expansion<'a> {
                     let parent_len = self.path.len();
                     let child_slots = self.slots.len();
                     let child_params = self.params.len();
-                    self.push(*target, parent_len);
+                    self.push(
+                        *target,
+                        parent_len,
+                        params..child_params,
+                        &model.overrides[overrides.clone()],
+                        card.at,
+                        deck,
+                    )?;
                     for (pin, &local) in model.pins[pins.clone()].iter().enumerate() {
                         if self.models[*target].used_pins[pin] {
                             let id = self.node(local, base, model.nodes[local]);
                             self.slots[child_slots + pin + 1] = id;
                         }
-                    }
-                    for &(slot, value) in &model.overrides[overrides.clone()] {
-                        self.params[child_params + slot] =
-                            value.get(&self.params[params..child_params]);
                     }
                     self.path.push_str(card.name);
                     self.path.push('/');

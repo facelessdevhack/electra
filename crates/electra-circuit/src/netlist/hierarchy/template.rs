@@ -1,14 +1,15 @@
 //! Link device and parameter names to compact slots before instantiation.
 use super::{
     declarations::{Block, Definitions},
-    parameters::{Operand, assignment, identifier},
+    parameters::{Operand, ParamInit, assignment, identifier},
     source::{Deck, Loc},
 };
 use crate::names::Folded;
 use crate::netlist::{
     FileError,
     device::{Device, Input, Magnitude},
-    value::Value,
+    split_brace_fields,
+    value::{Dim, DimValue, Unit},
     waveform::Waveform,
 };
 use std::{
@@ -19,6 +20,7 @@ use std::{
 pub(super) enum Operation<'a> {
     Device {
         nodes: [usize; 2],
+        unit: Unit,
         value: Operand,
         input: Input<usize, &'a str>,
         waveform: Option<Waveform>,
@@ -29,6 +31,7 @@ pub(super) enum Operation<'a> {
         overrides: Range<usize>,
     },
 }
+
 pub(super) struct Card<'a> {
     pub name: &'a str,
     pub at: Loc,
@@ -41,6 +44,7 @@ pub(super) struct Size {
     pub parts: usize,
     pub resistors: usize,
 }
+
 impl Size {
     pub fn checked_add(self, child: Self) -> Option<Self> {
         Some(Self {
@@ -53,7 +57,9 @@ impl Size {
 pub(super) struct Template<'a> {
     pub name: &'a str,
     pub nodes: Vec<&'a str>,
-    pub defaults: Vec<Value>,
+    pub param_dims: Vec<Dim>,
+    pub param_inits: Vec<ParamInit>,
+    pub eval_order: Vec<usize>,
     pub used_pins: Vec<bool>,
     pub size: Option<Size>,
     pub cards: Vec<Card<'a>>,
@@ -65,6 +71,7 @@ struct NodeTable<'a> {
     names: Vec<&'a str>,
     ids: HashMap<Folded<'a>, usize>,
 }
+
 impl<'a> NodeTable<'a> {
     fn intern(&mut self, name: &'a str) -> Result<usize, String> {
         identifier(name)?;
@@ -94,7 +101,9 @@ impl<'a> Template<'a> {
         let mut template = Self {
             name: block.name,
             nodes: Vec::new(),
-            defaults: block.params.iter().map(|p| p.default).collect(),
+            param_dims: block.params.iter().map(|p| p.dim).collect(),
+            param_inits: block.params.iter().map(|p| p.init.clone()).collect(),
+            eval_order: block.eval_order.clone(),
             used_pins: vec![false; block.pins.len()],
             size: None,
             cards: Vec::with_capacity(block.cards.len()),
@@ -102,8 +111,10 @@ impl<'a> Template<'a> {
             overrides: Vec::new(),
         };
         for &span in &block.cards {
-            let mut words = deck.text(span).split_whitespace();
-            let name = words.next().unwrap();
+            let fields = split_brace_fields(deck.text(span))
+                .map_err(|msg| deck.error(span.at, format!("{}: {msg}", block.name)))?;
+            let name = fields[0];
+            let words = &fields[1..];
             let err = |msg: String| deck.error(span.at, format!("{} / {name}: {msg}", block.name));
             identifier(name).map_err(err)?;
             if !names.insert(Folded(name)) {
@@ -130,14 +141,21 @@ impl<'a> Template<'a> {
                     .map_err(err)?;
                 let value = match card.magnitude {
                     Magnitude::Token(token) => {
-                        Operand::bind(token, card.unit, &block.params).map_err(err)?
+                        Operand::bind_unit(token, card.unit, &block.params).map_err(err)?
                     }
-                    Magnitude::Value(base) => Operand::Constant(card.unit.base(base)),
+                    Magnitude::Spaced(num, unit_tok) => {
+                        let v = card.unit.value_spaced(num, unit_tok).map_err(err)?;
+                        Operand::Constant(DimValue::from_value(v))
+                    }
+                    Magnitude::Value(base) => {
+                        Operand::Constant(DimValue::from_value(card.unit.base(base)))
+                    }
                 };
                 direct.parts += 1;
                 direct.resistors += usize::from(name.as_bytes()[0].eq_ignore_ascii_case(&b'R'));
                 Operation::Device {
                     nodes: ports,
+                    unit: card.unit,
                     input,
                     value,
                     waveform: card.waveform,
@@ -158,7 +176,13 @@ impl<'a> Template<'a> {
                 && (!matches!(sense.as_bytes()[0].to_ascii_uppercase(), b'V' | b'E' | b'H')
                     || !names.contains(&Folded(sense)))
             {
-                return Err(deck.error(card.at, format!("{} / {}: controlling branch {sense} must name a local voltage source (V, E or H)",block.name,card.name)));
+                return Err(deck.error(
+                    card.at,
+                    format!(
+                        "{} / {}: controlling branch {sense} must name a local voltage source (V, E or H)",
+                        block.name, card.name
+                    ),
+                ));
             }
         }
         template.nodes = nodes.names;
@@ -168,18 +192,18 @@ impl<'a> Template<'a> {
 
     fn call(
         &mut self,
-        words: std::str::SplitWhitespace<'a>,
+        words: &[&'a str],
         parent: &Block<'a>,
         defs: &Definitions<'a>,
         nodes: &mut NodeTable<'a>,
     ) -> Result<Operation<'a>, String> {
         let positional = words
-            .clone()
+            .iter()
             .take_while(|w| !w.eq_ignore_ascii_case("params:") && !w.contains('='))
             .count();
         let model = positional
             .checked_sub(1)
-            .and_then(|i| words.clone().nth(i))
+            .and_then(|i| words.get(i).copied())
             .ok_or("missing instance model")?;
         let target = *defs
             .ids
@@ -194,19 +218,19 @@ impl<'a> Template<'a> {
             ));
         }
         let start = self.pins.len();
-        for w in words.clone().take(positional - 1) {
+        for &w in &words[..positional - 1] {
             self.pins.push(nodes.intern(w)?);
         }
         let pins = start..self.pins.len();
         let start = self.overrides.len();
-        let mut arguments = words.skip(positional).peekable();
-        if arguments
-            .peek()
+        let mut rest = &words[positional..];
+        if rest
+            .first()
             .is_some_and(|w| w.eq_ignore_ascii_case("params:"))
         {
-            arguments.next();
+            rest = &rest[1..];
         }
-        for arg in arguments {
+        for &arg in rest {
             let (key, val) = assignment(arg)?;
             let slot = child.params[..child.formals]
                 .iter()
@@ -215,7 +239,8 @@ impl<'a> Template<'a> {
             if self.overrides[start..].iter().any(|(s, _)| *s == slot) {
                 return Err(format!("duplicate override {key}"));
             }
-            let operand = Operand::bind(val, child.params[slot].default.unit(), &parent.params)
+            let want_dim = child.params[slot].dim;
+            let operand = Operand::bind_dim(val, want_dim, None, &parent.params)
                 .map_err(|e| format!("{model}.{key}: {e}"))?;
             self.overrides.push((slot, operand));
         }

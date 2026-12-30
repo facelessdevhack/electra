@@ -5,7 +5,7 @@ use crate::{
         Cards,
         number::magnitude,
         title::{hint, title},
-        value::Unit,
+        value::{Unit, is_unit_token, parse_plain_number},
     },
 };
 use electra_ac::{
@@ -35,12 +35,14 @@ fn parse(text: &str) -> Result<AcDeck, ParseError> {
     let mut ended = false;
     for (line, card) in Cards::read(text, title.is_some())?.iter() {
         let error = |s| ParseError::new(line, s);
-        let mut fields = card.split_whitespace();
-        let Some(name) = fields.next() else { continue };
+        let fields: Vec<&str> = card.split_whitespace().collect();
+        let Some(&name) = fields.first() else {
+            continue;
+        };
         if ended {
             return Err(error("unexpected content after .end"));
         }
-        if name.eq_ignore_ascii_case(".end") && fields.clone().next().is_none() {
+        if name.eq_ignore_ascii_case(".end") && fields.len() == 1 {
             ended = true;
             continue;
         }
@@ -53,8 +55,13 @@ fn parse(text: &str) -> Result<AcDeck, ParseError> {
         if !devices.insert(Folded(name)) {
             return Err(error("duplicate element name"));
         }
+        let mut idx = 1usize;
         let mut node = || {
-            let label = fields.next().ok_or_else(|| error("missing endpoint"))?;
+            let label = fields
+                .get(idx)
+                .copied()
+                .ok_or_else(|| error("missing endpoint"))?;
+            idx += 1;
             let id = *ids.entry(Folded(label)).or_insert_with(|| {
                 let id = deck.names.len();
                 deck.names.push(label.to_owned());
@@ -65,21 +72,26 @@ fn parse(text: &str) -> Result<AcDeck, ParseError> {
         };
         let (a, b) = (node()?, node()?);
         if kind == b'V' {
-            super::source::prescribe(a, b, fields, line, &mut deck.boundary)?;
+            super::source::prescribe(a, b, &fields[idx..], line, &mut deck.boundary)?;
             continue;
         }
-        let token = fields.next();
-        let x = match (kind, token) {
-            (b'R', Some(token)) => Unit::Ohm
-                .number(token)
-                .map_err(|e| ParseError::new(line, e))?,
-            (b'C', Some(token)) => Unit::Farad
-                .number(token)
-                .map_err(|e| ParseError::new(line, e))?,
-            (b'L', Some(token)) => Unit::Henry
-                .number(token)
-                .map_err(|e| ParseError::new(line, e))?,
-            _ => value(token, line)?,
+        let rest = &fields[idx..];
+        let unit = match kind {
+            b'R' => Some(Unit::Ohm),
+            b'C' => Some(Unit::Farad),
+            b'L' => Some(Unit::Henry),
+            _ => None,
+        };
+        let x = match (unit, rest) {
+            (Some(u), [token]) => u.number(token).map_err(|e| ParseError::new(line, e))?,
+            (Some(u), [num, unit_tok])
+                if parse_plain_number(num).is_some() && is_unit_token(unit_tok) =>
+            {
+                u.number_spaced(num, unit_tok)
+                    .map_err(|e| ParseError::new(line, e))?
+            }
+            (Some(_), [_, _, ..]) => return Err(error("unexpected trailing field")),
+            _ => value(rest.first().copied(), line)?,
         };
         let element = match kind {
             b'R' => PassiveElement::resistor(ElectricalImpedance::from_base(x)),
@@ -89,9 +101,6 @@ fn parse(text: &str) -> Result<AcDeck, ParseError> {
         .map_err(|e| ParseError::new(line, e.to_string()))?;
         deck.branches
             .push((line, PassiveBranch::new(a, b, element)));
-        if fields.next().is_some() {
-            return Err(error("unexpected trailing field"));
-        }
     }
     if deck.branches.is_empty() {
         return Err(ParseError::new(1, "AC deck requires a passive branch"));

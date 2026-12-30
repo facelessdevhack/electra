@@ -2,12 +2,11 @@
 use super::ParseError;
 use crate::netlist::{device::Source, value::Unit};
 use electra_ac::{Complex64, ElectricPotential};
-use std::str::SplitWhitespace;
 
 pub(super) fn prescribe(
     a: usize,
     b: usize,
-    fields: SplitWhitespace<'_>,
+    fields: &[&str],
     line: usize,
     boundary: &mut [Option<ElectricPotential<Complex64>>],
 ) -> Result<(), ParseError> {
@@ -18,8 +17,8 @@ pub(super) fn prescribe(
     };
     // The constant part has no effect at a nonzero frequency, but it must be a number.
     if let Some(level) = source.level {
-        Unit::Volt
-            .number(level)
+        level
+            .number(Unit::Volt)
             .map_err(|e| ParseError::new(line, e))?;
     }
     let (target, sign) = match (a, b) {

@@ -25,6 +25,46 @@ pub use nonlinear::{
 };
 use std::{fs, path::Path};
 
+/// Split a deck card into whitespace-separated fields while keeping `{...}` brace
+/// expressions (such as `{R1 + R2}` or `r={2 * R1}`) intact as single fields.
+pub(super) fn split_brace_fields(card: &str) -> Result<Vec<&str>, String> {
+    if !card.contains('{') {
+        return Ok(card.split_whitespace().collect());
+    }
+    let mut fields = Vec::new();
+    let bytes = card.as_bytes();
+    let mut i = 0;
+    while i < bytes.len() {
+        while i < bytes.len() && bytes[i].is_ascii_whitespace() {
+            i += 1;
+        }
+        if i >= bytes.len() {
+            break;
+        }
+        let start = i;
+        let mut depth = 0usize;
+        while i < bytes.len() {
+            match bytes[i] {
+                b'{' => depth += 1,
+                b'}' => {
+                    if depth == 0 {
+                        return Err("unexpected '}' in card".into());
+                    }
+                    depth -= 1;
+                }
+                b if b.is_ascii_whitespace() && depth == 0 => break,
+                _ => {}
+            }
+            i += 1;
+        }
+        if depth != 0 {
+            return Err("unterminated '{' in card".into());
+        }
+        fields.push(&card[start..i]);
+    }
+    Ok(fields)
+}
+
 /// Check whether `text` contains any SPICE `+` continuation lines.
 pub(super) fn has_continuations(text: &str) -> bool {
     text.lines().any(|raw| raw.trim_start().starts_with('+'))

@@ -53,8 +53,20 @@ pub(super) trait Algebra {
     type Value;
     /// Whether `V(node)` and `V(a, b)` are voltages.
     const VOLTAGES: bool;
+    /// Whether a bare numeric literal may be followed by a space and a standalone unit token.
+    const SPACED_UNITS: bool = false;
 
     fn number(&mut self, value: f64) -> Self::Value;
+    /// Parse a single numeric-or-quantity literal token (default: strip trailing unit text).
+    fn literal(&mut self, token: &str) -> Result<Self::Value, String> {
+        let value =
+            number(token).ok_or_else(|| format!("invalid number '{token}' in an expression"))?;
+        Ok(self.number(value))
+    }
+    /// Parse a spaced quantity literal `number unit` (e.g. `10 kOhm`) when `SPACED_UNITS` is true.
+    fn spaced_literal(&mut self, number: &str, unit: &str) -> Result<Self::Value, String> {
+        self.literal(&format!("{number}{unit}"))
+    }
     fn name(&mut self, name: &str) -> Result<Self::Value, String>;
     fn voltage(&mut self, node: &str) -> Self::Value;
     fn negate(&mut self, value: Self::Value) -> Self::Value;
@@ -246,9 +258,22 @@ impl<'s, A: Algebra> Parser<'s, '_, A> {
                 });
                 let token = &rest[..end.unwrap_or(rest.len())];
                 self.at += token.len();
-                let value = number(token)
-                    .ok_or_else(|| format!("invalid number '{token}' in an expression"))?;
-                Ok(self.algebra.number(value))
+                if A::SPACED_UNITS && super::value::parse_plain_number(token).is_some() {
+                    let after = self.rest();
+                    let uend = after
+                        .find(|c: char| !c.is_ascii_alphabetic())
+                        .unwrap_or(after.len());
+                    let candidate = &after[..uend];
+                    let followed_by_call = after[uend..].trim_start().starts_with('(');
+                    if !candidate.is_empty()
+                        && !followed_by_call
+                        && super::value::is_unit_token(candidate)
+                    {
+                        self.at += candidate.len();
+                        return self.algebra.spaced_literal(token, candidate);
+                    }
+                }
+                self.algebra.literal(token)
             }
             Some(c) if c.is_ascii_alphabetic() || c == '_' => {
                 let end = rest.find(|c: char| !(c.is_ascii_alphanumeric() || "_$".contains(c)));
