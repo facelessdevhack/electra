@@ -3,7 +3,7 @@ use super::{
     source::{Deck, Span},
 };
 use crate::{
-    TranSpec,
+    TranMeasure, TranSpec,
     names::Folded,
     netlist::{FileError, control::Requests},
 };
@@ -59,6 +59,7 @@ pub(super) struct Definitions<'a> {
     pub ids: HashMap<Folded<'a>, usize>,
     pub sweep: Option<Span>,
     pub tran: Option<TranSpec>,
+    pub measures: Vec<TranMeasure>,
 }
 impl<'a> Definitions<'a> {
     pub fn read(deck: &'a Deck, cards: Vec<Span>) -> Result<Self, FileError> {
@@ -67,6 +68,7 @@ impl<'a> Definitions<'a> {
             ids: HashMap::new(),
             sweep: None,
             tran: None,
+            measures: Vec::new(),
         };
         let mut scope = 0;
         let mut requests = Requests::new();
@@ -113,6 +115,7 @@ impl<'a> Definitions<'a> {
         d.tran = requests
             .transient()
             .map_err(|(span, message)| deck.error(span.at, message))?;
+        d.measures = requests.measures;
         Ok(d)
     }
 }

@@ -10,8 +10,8 @@ use crate::names::Names;
 use crate::netlist::behavioral::BehavioralExpr;
 use crate::semiconductor::{Bipolar, Channel, DiodeModel, EkvMosfet, Mosfet, PowerMosfet};
 use crate::{
-    Circuit, Dimensionless, ElectricPotential, ElectricalImpedance, Element, Part, Resistor,
-    TranError, TranSpec, Transient, device::Controlled,
+    Capacitance, Circuit, Dimensionless, ElectricCurrent, ElectricPotential, ElectricalImpedance,
+    Element, Inductance, Part, Resistor, TranError, TranSpec, Transient, device::Controlled,
 };
 use std::collections::{HashMap, HashSet};
 
@@ -260,6 +260,69 @@ impl<'m> NonlinearCircuit<'m> {
     /// The linear parts, with those that devices have added.
     pub(crate) fn linear(&self) -> &Circuit {
         &self.net.circuit
+    }
+
+    /// Build a copy with `[factor, offset]` applied to each listed part index.
+    ///
+    /// Scales resistors (`R * factor`), capacitors (`C * factor`), inductors (`L * factor`),
+    /// independent sources (`value * factor + offset`, including any attached waveform), and
+    /// controlled-source gains (`gain * factor`).
+    pub(crate) fn with_scaled_parts(&self, changes: &[(usize, [f64; 2])]) -> Self {
+        let mut circuit = Circuit {
+            title: self.net.circuit.title.clone(),
+            names: self.net.circuit.names.clone(),
+            part_names: self.net.circuit.part_names.clone(),
+            tran: self.net.circuit.tran,
+            measures: self.net.circuit.measures.clone(),
+            waveforms: self.net.circuit.waveforms.clone(),
+            ..self.net.circuit.values()
+        };
+        for &(part, [factor, offset]) in changes {
+            let waveform = circuit.parts[part].waveform;
+            match &mut circuit.parts[part].element {
+                Element::Resistor { branch } => {
+                    circuit.branches[*branch].conductance =
+                        self.net.circuit.branches[*branch].conductance / factor;
+                }
+                Element::Capacitor { farads } => {
+                    *farads = Capacitance::from_base(farads.into_base() * factor);
+                }
+                Element::Inductor { henries } => {
+                    *henries = Inductance::from_base(henries.into_base() * factor);
+                }
+                Element::Voltage { volts } => {
+                    *volts = *volts * factor + ElectricPotential::from_base(offset);
+                    if let Some(w) = waveform {
+                        circuit.waveforms[w] = self.net.circuit.waveforms[w].scaled(factor, offset);
+                    }
+                }
+                Element::Current { amperes } => {
+                    *amperes = *amperes * factor + ElectricCurrent::from_base(offset);
+                    if let Some(w) = waveform {
+                        circuit.waveforms[w] = self.net.circuit.waveforms[w].scaled(factor, offset);
+                    }
+                }
+                Element::Controlled(law) => {
+                    circuit.controlled[*law] = self.net.circuit.controlled[*law].scaled(factor);
+                }
+            }
+        }
+        Self {
+            net: Network {
+                circuit,
+                names: self.net.names.clone(),
+                ends: self.net.ends.clone(),
+                diodes: self.net.diodes.clone(),
+                ideal_diode_names: self.net.ideal_diode_names.clone(),
+                bipolars: self.net.bipolars.clone(),
+                mosfets: self.net.mosfets.clone(),
+                ekv_mosfets: self.net.ekv_mosfets.clone(),
+                power_mosfets: self.net.power_mosfets.clone(),
+                behaviorals: self.net.behaviorals.clone(),
+            },
+            nodes: self.nodes.clone(),
+            labels: self.labels.clone(),
+        }
     }
 
     fn node(&mut self, name: &str) -> usize {

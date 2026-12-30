@@ -381,6 +381,97 @@ impl Quantity {
 }
 
 impl Waveform {
+    /// Return a copy whose output levels are mapped by `value -> factor * value + offset`.
+    pub(crate) fn scaled(&self, factor: f64, offset: f64) -> Self {
+        let map = |v: f64| factor.mul_add(v, offset);
+        match self {
+            Self::Sin {
+                offset: base,
+                amplitude,
+                frequency,
+                delay,
+                damping,
+                phase,
+            } => Self::Sin {
+                offset: map(*base),
+                amplitude: amplitude * factor,
+                frequency: *frequency,
+                delay: *delay,
+                damping: *damping,
+                phase: *phase,
+            },
+            Self::Pulse {
+                off,
+                on,
+                delay,
+                rise,
+                fall,
+                width,
+                period,
+            } => Self::Pulse {
+                off: map(*off),
+                on: map(*on),
+                delay: *delay,
+                rise: *rise,
+                fall: *fall,
+                width: *width,
+                period: *period,
+            },
+            Self::Exp {
+                initial,
+                pulsed,
+                rise_delay,
+                rise_tau,
+                fall_delay,
+                fall_tau,
+            } => Self::Exp {
+                initial: map(*initial),
+                pulsed: map(*pulsed),
+                rise_delay: *rise_delay,
+                rise_tau: *rise_tau,
+                fall_delay: *fall_delay,
+                fall_tau: *fall_tau,
+            },
+            Self::Sffm {
+                offset: base,
+                amplitude,
+                carrier_frequency,
+                mod_index,
+                signal_frequency,
+                carrier_phase,
+                signal_phase,
+            } => Self::Sffm {
+                offset: map(*base),
+                amplitude: amplitude * factor,
+                carrier_frequency: *carrier_frequency,
+                mod_index: *mod_index,
+                signal_frequency: *signal_frequency,
+                carrier_phase: *carrier_phase,
+                signal_phase: *signal_phase,
+            },
+            Self::Am {
+                amplitude,
+                offset: base,
+                mod_frequency,
+                carrier_frequency,
+                delay,
+                carrier_phase,
+                mod_phase,
+            } => Self::Am {
+                amplitude: amplitude * factor,
+                offset: *base,
+                mod_frequency: *mod_frequency,
+                carrier_frequency: *carrier_frequency,
+                delay: *delay,
+                carrier_phase: *carrier_phase,
+                mod_phase: *mod_phase,
+            },
+            Self::Pwl { points } => Self::Pwl {
+                points: points.iter().map(|&(t, v)| (t, map(v))).collect(),
+            },
+        }
+    }
+
     /// Parse a specification at the head of `tokens`, returning the
     /// waveform and the number of tokens it spans. The parentheses can stand apart from the
     /// name and the arguments, or be left out. `level` is the unit of the source.

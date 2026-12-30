@@ -9,7 +9,10 @@ use tyche_core::{Counter, Seed, SplitMix64, UserDomain};
 mod sensitivity;
 pub use sensitivity::DividerSensitivity;
 mod study;
-pub use study::{Extreme, Probe, Samples, Sensitivity, Spread, Study, StudyError};
+pub use study::{
+    Extreme, Probe, SampleFailure, SampleFailureKind, Samples, Sensitivity, Spread, Study,
+    StudyError,
+};
 
 const DIVIDER_DOMAIN: u64 = u64::from_le_bytes(*b"eldivtol");
 type DividerStream = Counter<UserDomain<DIVIDER_DOMAIN>, SplitMix64>;

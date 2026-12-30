@@ -1,6 +1,7 @@
 use super::{ParseError, number::magnitude, value::Unit};
 use crate::{
-    Circuit, Element, LinearSweep, SweepError, SweepRange, TranSpec, analysis::sweep::SweepPlan,
+    Circuit, Element, LinearSweep, SweepError, SweepRange, TranMeasure, TranSpec,
+    analysis::sweep::SweepPlan, analysis::tran::parse_meas_tran,
 };
 use aequitas::Quantity;
 
@@ -9,6 +10,7 @@ pub(super) struct Requests<S> {
     pub sweep: Option<S>,
     directive: Option<TranSpec>,
     command: Option<TranSpec>,
+    pub measures: Vec<TranMeasure>,
     /// Last card of a `.control` block that has not ended.
     open: Option<S>,
 }
@@ -19,8 +21,30 @@ impl<S: Copy> Requests<S> {
             sweep: None,
             directive: None,
             command: None,
+            measures: Vec::new(),
             open: None,
         }
+    }
+
+    fn push_measure(&mut self, rest: &str) -> Result<bool, String> {
+        let meas = parse_meas_tran(rest, |tok| {
+            magnitude(tok)
+                .or_else(|| {
+                    [Unit::Second, Unit::Volt, Unit::Ampere]
+                        .into_iter()
+                        .find_map(|u| u.number(tok).ok())
+                })
+                .ok_or_else(|| format!("invalid measurement numeric literal '{tok}'"))
+        })?;
+        if self
+            .measures
+            .iter()
+            .any(|m| m.name.eq_ignore_ascii_case(&meas.name))
+        {
+            return Err(format!("duplicate measurement name '{}'", meas.name));
+        }
+        self.measures.push(meas);
+        Ok(true)
     }
 
     /// Read a card that asks for an analysis or belongs to a `.control` block. Returns false
@@ -30,6 +54,9 @@ impl<S: Copy> Requests<S> {
         let word = words.next().unwrap_or("");
         let is = |name: &str| word.eq_ignore_ascii_case(name);
         let alone = words.clone().next().is_none();
+        let rest = card
+            .split_once(char::is_whitespace)
+            .map_or("", |(_, r)| r.trim());
         let once = |fresh: bool, what: &str| {
             let error = || format!("duplicate {what}");
             fresh.then_some(true).ok_or_else(error)
@@ -47,8 +74,11 @@ impl<S: Copy> Requests<S> {
                     "tran command in .control",
                 );
             }
+            if is("meas") || is("measure") {
+                return self.push_measure(rest);
+            }
             return Err(format!(
-                "unsupported control command '{word}': only tran is supported"
+                "unsupported control command '{word}': only tran and meas are supported"
             ));
         }
         if is(".dc") {
@@ -57,6 +87,9 @@ impl<S: Copy> Requests<S> {
         if is(".tran") {
             let spec = tran_spec(words)?;
             return once(self.directive.replace(spec).is_none(), ".tran directive");
+        }
+        if is(".meas") || is(".measure") {
+            return self.push_measure(rest);
         }
         if !is(".op") && !is(".control") {
             return Ok(false);
