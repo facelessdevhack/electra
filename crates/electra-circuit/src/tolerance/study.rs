@@ -1,8 +1,15 @@
 //! Tolerances of the parts of a whole circuit.
-use crate::nonlinear::{NewtonOptions, NonlinearCircuit, NonlinearError, Output, Slope, Varied};
-use crate::{Dimensionless, ElectricCurrent, ElectricPotential, Element};
+use crate::nonlinear::{
+    AcExcitation, NewtonOptions, NonlinearCircuit, NonlinearError, Output, Slope,
+    TransientAccuracy, Varied,
+};
+use crate::{
+    Dimensionless, ElectricCurrent, ElectricPotential, Element, Frequency, MeasureDim,
+    MeasureError, TranMeasure, TranSpec,
+};
 use aequitas::{Quantity, systems::si::dimensions};
 use std::{fmt, marker::PhantomData, num::NonZero, sync::Mutex, thread};
+use tyche_core::statistics::SortedSample;
 use tyche_core::{
     CheckedMoments, Counter, SampleVariance, Seed, SplitMix64, StandardNormal, UserDomain,
 };
@@ -47,6 +54,8 @@ pub enum StudyError {
     Nominal(NonlinearError),
     /// One sample has no solution.
     Sample(usize, NonlinearError),
+    /// A registered probe does not match the requested analysis domain (DC, transient, or AC).
+    IncompatibleProbe,
 }
 
 impl fmt::Display for StudyError {
@@ -62,6 +71,7 @@ impl fmt::Display for StudyError {
             }
             Self::Nominal(e) => write!(f, "nominal circuit: {e}"),
             Self::Sample(k, e) => write!(f, "sample {k}: {e}"),
+            Self::IncompatibleProbe => write!(f, "probe does not match the requested analysis"),
         }
     }
 }
@@ -98,10 +108,46 @@ impl<D> Clone for Probe<D> {
 }
 impl<D> Copy for Probe<D> {}
 
+/// Registered probe kind across DC, transient, and AC tolerance analyses.
+#[derive(Clone, Debug)]
+enum StudyOutput {
+    Dc(Output),
+    Tran(TranMeasure),
+    AcVoltageMag(usize),
+}
+
+/// Category of failure recorded for one tolerance sample.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum SampleFailureKind {
+    /// The circuit solver failed on this sample.
+    Solver,
+    /// A transient waveform measurement failed on this sample.
+    Measure(MeasureError),
+}
+
+/// Failure recorded for a single sample without aborting the study.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SampleFailure {
+    /// Zero-based sample index in study draw order.
+    pub sample: usize,
+    /// Whether the failure originated in the solver or in a measurement.
+    pub kind: SampleFailureKind,
+    /// Formatted error message.
+    pub message: String,
+}
+
+impl fmt::Display for SampleFailure {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "sample {}: {}", self.sample, self.message)
+    }
+}
+
 /// Tolerance analysis of a circuit with linear parts, sources and devices.
 ///
-/// Resistors, independent sources and the gains of controlled sources can vary. The
-/// device models stay as they are. Every sample is a checked operating point.
+/// Resistors, independent sources and the gains of controlled sources can vary via
+/// [`Study::vary`]; reactive parts (`C`, `L`) can vary via [`Study::vary_reactive`] for
+/// transient and AC studies. Every sample is checked independently using deterministic
+/// counter-based draws from `tyche_core`.
 ///
 /// ```
 /// use electra_circuit::nonlinear::NonlinearCircuit;
@@ -131,7 +177,8 @@ pub struct Study<'c, 'm> {
     net: &'c NonlinearCircuit<'m>,
     options: NewtonOptions,
     factors: Vec<Factor>,
-    outputs: Vec<Output>,
+    outputs: Vec<StudyOutput>,
+    threads: Option<usize>,
 }
 
 impl<'c, 'm> Study<'c, 'm> {
@@ -143,7 +190,20 @@ impl<'c, 'm> Study<'c, 'm> {
             options,
             factors: Vec::new(),
             outputs: Vec::new(),
+            threads: None,
         }
+    }
+
+    /// Pin the worker thread count used by parallel runners (clamped to at least 1).
+    #[must_use]
+    pub fn with_threads(mut self, threads: usize) -> Self {
+        self.threads = Some(threads.max(1));
+        self
+    }
+
+    fn worker_threads(&self) -> usize {
+        self.threads
+            .unwrap_or_else(|| thread::available_parallelism().map_or(1, NonZero::get))
     }
 
     fn part(&self, name: &str) -> Result<usize, StudyError> {
@@ -204,11 +264,45 @@ impl<'c, 'm> Study<'c, 'm> {
         self.add(vec![part], [0., tolerance.into_base()], spread)
     }
 
+    /// Give reactive parts (`C` or `L`) a common relative tolerance for transient or AC studies.
+    pub fn vary_reactive(
+        &mut self,
+        parts: &[&str],
+        tolerance: Dimensionless,
+        spread: Spread,
+    ) -> Result<&mut Self, StudyError> {
+        let half = [tolerance.into_base(), 0.];
+        let indices: Vec<usize> = parts
+            .iter()
+            .map(|name| self.part(name))
+            .collect::<Result<_, _>>()?;
+        let names = &self.net.linear().part_names;
+        for &part in &indices {
+            if !matches!(
+                self.net.linear().parts[part].element,
+                Element::Capacitor { .. } | Element::Inductor { .. }
+            ) {
+                return Err(StudyError::Tolerance(names.get(part).to_owned()));
+            }
+        }
+        self.add_checked(indices, half, spread, true)
+    }
+
     fn add(
         &mut self,
         parts: Vec<usize>,
         half: [f64; 2],
         spread: Spread,
+    ) -> Result<&mut Self, StudyError> {
+        self.add_checked(parts, half, spread, false)
+    }
+
+    fn add_checked(
+        &mut self,
+        parts: Vec<usize>,
+        half: [f64; 2],
+        spread: Spread,
+        allow_reactive: bool,
     ) -> Result<&mut Self, StudyError> {
         let names = &self.net.linear().part_names;
         let spread_fits = match spread {
@@ -218,10 +312,11 @@ impl<'c, 'm> Study<'c, 'm> {
             }
         };
         for &part in &parts {
-            if matches!(
+            let is_reactive = matches!(
                 self.net.linear().parts[part].element,
                 Element::Capacitor { .. } | Element::Inductor { .. }
-            ) {
+            );
+            if !allow_reactive && is_reactive {
                 return Err(StudyError::Tolerance(names.get(part).to_owned()));
             }
             // All tolerances of a part together must leave its value on its side of zero.
@@ -241,7 +336,7 @@ impl<'c, 'm> Study<'c, 'm> {
         Ok(self)
     }
 
-    fn probe<D>(&mut self, output: Output) -> Probe<D> {
+    fn probe<D>(&mut self, output: StudyOutput) -> Probe<D> {
         self.outputs.push(output);
         Probe {
             index: self.outputs.len() - 1,
@@ -249,25 +344,101 @@ impl<'c, 'm> Study<'c, 'm> {
         }
     }
 
-    /// Watch the voltage of a node.
+    fn find_node(&self, node: &str) -> Result<usize, StudyError> {
+        let mut names = self.net.linear().names.iter();
+        names
+            .position(|name| name.eq_ignore_ascii_case(node))
+            .ok_or_else(|| StudyError::UnknownName(node.to_owned()))
+    }
+
+    /// Watch the DC voltage of a node.
     pub fn voltage(
         &mut self,
         node: &str,
     ) -> Result<Probe<dimensions::ElectricPotential>, StudyError> {
-        let mut names = self.net.linear().names.iter();
-        let node = names
-            .position(|name| name.eq_ignore_ascii_case(node))
-            .ok_or_else(|| StudyError::UnknownName(node.to_owned()))?;
-        Ok(self.probe(Output::Voltage(node)))
+        let node = self.find_node(node)?;
+        Ok(self.probe(StudyOutput::Dc(Output::Voltage(node))))
     }
 
-    /// Watch the current of a linear part, from its first node to its second.
+    /// Watch the DC current of a linear part, from its first node to its second.
     pub fn current(
         &mut self,
         part: &str,
     ) -> Result<Probe<dimensions::ElectricCurrent>, StudyError> {
         let part = self.part(part)?;
-        Ok(self.probe(Output::Current(part)))
+        Ok(self.probe(StudyOutput::Dc(Output::Current(part))))
+    }
+
+    /// Register a time-valued transient measurement (`when`, `trig`/`targ`).
+    pub fn measure_time(
+        &mut self,
+        measure: TranMeasure,
+    ) -> Result<Probe<dimensions::Time>, StudyError> {
+        if measure.output_kind() != MeasureDim::Time {
+            return Err(StudyError::IncompatibleProbe);
+        }
+        Ok(self.probe(StudyOutput::Tran(measure)))
+    }
+
+    /// Register a voltage-valued transient measurement (`max`, `min`, `pp`, `avg`, `rms` on `V(...)`).
+    pub fn measure_voltage(
+        &mut self,
+        measure: TranMeasure,
+    ) -> Result<Probe<dimensions::ElectricPotential>, StudyError> {
+        if measure.output_kind() != MeasureDim::Voltage {
+            return Err(StudyError::IncompatibleProbe);
+        }
+        Ok(self.probe(StudyOutput::Tran(measure)))
+    }
+
+    /// Register a current-valued transient measurement (`max`, `min`, `pp`, `avg`, `rms` on `I(...)`).
+    pub fn measure_current(
+        &mut self,
+        measure: TranMeasure,
+    ) -> Result<Probe<dimensions::ElectricCurrent>, StudyError> {
+        if measure.output_kind() != MeasureDim::Current {
+            return Err(StudyError::IncompatibleProbe);
+        }
+        Ok(self.probe(StudyOutput::Tran(measure)))
+    }
+
+    /// Watch the small-signal AC voltage magnitude `|V(node)|` at the study frequency.
+    pub fn ac_voltage_magnitude(
+        &mut self,
+        node: &str,
+    ) -> Result<Probe<dimensions::ElectricPotential>, StudyError> {
+        let node = self.find_node(node)?;
+        Ok(self.probe(StudyOutput::AcVoltageMag(node)))
+    }
+
+    fn dc_outputs(&self) -> Result<Vec<Output>, StudyError> {
+        self.outputs
+            .iter()
+            .map(|o| match *o {
+                StudyOutput::Dc(out) => Ok(out),
+                _ => Err(StudyError::IncompatibleProbe),
+            })
+            .collect()
+    }
+
+    fn tran_outputs(&self) -> Result<Vec<&TranMeasure>, StudyError> {
+        self.outputs
+            .iter()
+            .map(|o| match o {
+                StudyOutput::Tran(m) => Ok(m),
+                _ => Err(StudyError::IncompatibleProbe),
+            })
+            .collect()
+    }
+
+    fn ac_outputs(&self) -> Result<Vec<usize>, StudyError> {
+        self.outputs
+            .iter()
+            .map(|o| match *o {
+                StudyOutput::AcVoltageMag(node) => Ok(node),
+                _ => Err(StudyError::IncompatibleProbe),
+            })
+            .collect()
     }
 
     /// Change of the probe for a change of each part by its whole nominal value, in the order
@@ -276,10 +447,13 @@ impl<'c, 'm> Study<'c, 'm> {
     /// These are derivatives at the nominal values: a hundredth of one is the effect of one
     /// per cent. The slope of a source without a nominal value is zero.
     pub fn sensitivity<D>(&self, probe: Probe<D>) -> Result<Vec<Sensitivity<'c, D>>, StudyError> {
+        let StudyOutput::Dc(output) = self.outputs[probe.index] else {
+            return Err(StudyError::IncompatibleProbe);
+        };
         let mut solver = Varied::new(self.net, self.options).map_err(StudyError::Nominal)?;
         let mut slopes = Vec::new();
         solver
-            .slopes(self.outputs[probe.index], &mut slopes)
+            .slopes(output, &mut slopes)
             .map_err(|e| StudyError::Nominal(e.into()))?;
         let names = self.net.linear().part_names.iter();
         let slope = |(part, slope): (&'c str, &Slope)| Sensitivity {
@@ -289,38 +463,138 @@ impl<'c, 'm> Study<'c, 'm> {
         Ok(names.zip(&slopes).map(slope).collect())
     }
 
-    /// Every combination of the ends of all tolerances. Bit k of the number of a sample tells
-    /// whether the tolerance that was added as number k is at its upper end.
+    fn corner_settings(factors_len: usize, corner: usize, settings: &mut [f64]) {
+        for (k, setting) in settings.iter_mut().take(factors_len).enumerate() {
+            *setting = if corner >> k & 1 == 1 { 1. } else { -1. };
+        }
+    }
+
+    fn draw_settings(&self, seed: Seed, draw: usize, settings: &mut [f64]) {
+        let sample = u64::try_from(draw).unwrap_or(u64::MAX);
+        for (factor_idx, (setting, factor)) in settings.iter_mut().zip(&self.factors).enumerate() {
+            let factor_key = u64::try_from(factor_idx).unwrap_or(u64::MAX);
+            *setting = match factor.spread {
+                Spread::Uniform => {
+                    2. * StudyUniformStream::unit::<f64>(seed, sample, factor_key) - 1.
+                }
+                Spread::Normal { deviations } => {
+                    normal(seed, sample, factor_key, deviations.into_base())
+                }
+            };
+        }
+    }
+
+    /// Every combination of the ends of all tolerances. Fails on the first non-converging corner.
     pub fn corners(&self) -> Result<Samples, StudyError> {
         if self.factors.len() > MOST_CORNERS {
             return Err(StudyError::TooManyCorners(self.factors.len()));
         }
-        self.run(1 << self.factors.len(), |corner, settings| {
-            for (k, setting) in settings.iter_mut().enumerate() {
-                *setting = if corner >> k & 1 == 1 { 1. } else { -1. };
-            }
-        })
+        let n = self.factors.len();
+        self.run_dc(
+            1 << n,
+            |corner, settings| Self::corner_settings(n, corner, settings),
+            false,
+        )
+    }
+
+    /// Every combination of tolerance corners, recording failed corners instead of aborting.
+    pub fn corners_tolerant(&self) -> Result<Samples, StudyError> {
+        if self.factors.len() > MOST_CORNERS {
+            return Err(StudyError::TooManyCorners(self.factors.len()));
+        }
+        let n = self.factors.len();
+        self.run_dc(
+            1 << n,
+            |corner, settings| Self::corner_settings(n, corner, settings),
+            true,
+        )
     }
 
     /// Draw every tolerance at random. A seed gives the same samples on every run, for any
-    /// number of processors, and more draws extend the same sequence.
+    /// number of processors, and more draws extend the same sequence. Fails on the first error.
     pub fn monte_carlo(&self, seed: u64, draws: usize) -> Result<Samples, StudyError> {
         let seed = Seed::new(seed);
-        self.run(draws, |draw, settings| {
-            let sample = u64::try_from(draw).unwrap_or(u64::MAX);
-            for (factor_idx, (setting, factor)) in
-                settings.iter_mut().zip(&self.factors).enumerate()
-            {
-                let factor_key = u64::try_from(factor_idx).unwrap_or(u64::MAX);
-                *setting = match factor.spread {
-                    Spread::Uniform => {
-                        2. * StudyUniformStream::unit::<f64>(seed, sample, factor_key) - 1.
-                    }
-                    Spread::Normal { deviations } => {
-                        normal(seed, sample, factor_key, deviations.into_base())
-                    }
-                };
-            }
+        self.run_dc(
+            draws,
+            |draw, settings| self.draw_settings(seed, draw, settings),
+            false,
+        )
+    }
+
+    /// Draw every tolerance at random, recording per-sample failures instead of aborting.
+    ///
+    /// Failed rows hold `NaN`; statistical accessors (`mean`, `deviation`, `range`, `quantile`,
+    /// `share`) summarize converged draws only.
+    pub fn monte_carlo_tolerant(&self, seed: u64, draws: usize) -> Result<Samples, StudyError> {
+        let seed = Seed::new(seed);
+        self.run_dc(
+            draws,
+            |draw, settings| self.draw_settings(seed, draw, settings),
+            true,
+        )
+    }
+
+    /// Run a transient analysis at every corner, recording per-corner failures instead of aborting.
+    pub fn transient_corners(
+        &self,
+        spec: TranSpec,
+        accuracy: TransientAccuracy,
+    ) -> Result<Samples, StudyError> {
+        if self.factors.len() > MOST_CORNERS {
+            return Err(StudyError::TooManyCorners(self.factors.len()));
+        }
+        let n = self.factors.len();
+        self.run_transient(spec, accuracy, 1 << n, |corner, settings| {
+            Self::corner_settings(n, corner, settings)
+        })
+    }
+
+    /// Run a seeded transient Monte Carlo study over all registered transient probes.
+    ///
+    /// Draws are counter-addressed via `tyche_core` so results are bit-identical across thread
+    /// counts and prefix-stable as `draws` grows. Failed samples hold `NaN` and are recorded in
+    /// [`Samples::failures`] without aborting the batch.
+    pub fn transient_monte_carlo(
+        &self,
+        spec: TranSpec,
+        accuracy: TransientAccuracy,
+        seed: u64,
+        draws: usize,
+    ) -> Result<Samples, StudyError> {
+        let seed = Seed::new(seed);
+        self.run_transient(spec, accuracy, draws, |draw, settings| {
+            self.draw_settings(seed, draw, settings)
+        })
+    }
+
+    /// Run a small-signal AC solve at every corner, recording per-corner failures instead of aborting.
+    pub fn ac_corners(
+        &self,
+        source: &str,
+        excitation: AcExcitation,
+        frequency: Frequency,
+    ) -> Result<Samples, StudyError> {
+        if self.factors.len() > MOST_CORNERS {
+            return Err(StudyError::TooManyCorners(self.factors.len()));
+        }
+        let n = self.factors.len();
+        self.run_ac(source, excitation, frequency, 1 << n, |corner, settings| {
+            Self::corner_settings(n, corner, settings)
+        })
+    }
+
+    /// Run a seeded small-signal AC Monte Carlo study over registered AC voltage-magnitude probes.
+    pub fn ac_monte_carlo(
+        &self,
+        source: &str,
+        excitation: AcExcitation,
+        frequency: Frequency,
+        seed: u64,
+        draws: usize,
+    ) -> Result<Samples, StudyError> {
+        let seed = Seed::new(seed);
+        self.run_ac(source, excitation, frequency, draws, |draw, settings| {
+            self.draw_settings(seed, draw, settings)
         })
     }
 
@@ -331,8 +605,10 @@ impl<'c, 'm> Study<'c, 'm> {
     /// probe rises or falls with each part over the whole tolerance, as in a linear circuit
     /// whose slopes keep their sign; [`Study::corners`] makes sure for up to 20 tolerances.
     pub fn extremes<D>(&self, probe: Probe<D>) -> Result<[Extreme<D>; 2], StudyError> {
+        let StudyOutput::Dc(output) = self.outputs[probe.index] else {
+            return Err(StudyError::IncompatibleProbe);
+        };
         let mut solver = Varied::new(self.net, self.options).map_err(StudyError::Nominal)?;
-        let output = self.outputs[probe.index];
         let mut changes = self.changes();
         let mut slopes: Vec<Slope> = Vec::new();
         let mut search = |direction: f64| {
@@ -403,15 +679,18 @@ impl<'c, 'm> Study<'c, 'm> {
         }
     }
 
-    fn run(
+    fn run_dc(
         &self,
         count: usize,
         settings: impl Fn(usize, &mut [f64]) + Sync,
+        tolerant: bool,
     ) -> Result<Samples, StudyError> {
-        let width = self.outputs.len();
-        let mut values = vec![0.; count * width];
+        let outputs = self.dc_outputs()?;
+        let width = outputs.len();
+        let mut values = vec![f64::NAN; count * width];
         let batches = Mutex::new(values.chunks_mut((BATCH * width).max(1)).enumerate());
         let failure: Mutex<Option<(usize, StudyError)>> = Mutex::new(None);
+        let collected: Mutex<Vec<SampleFailure>> = Mutex::new(Vec::new());
         // Keep the failure of the first sample, whatever thread reports first.
         let fail = |sample: usize, error: StudyError| {
             if let Ok(mut failure) = failure.lock()
@@ -436,15 +715,26 @@ impl<'c, 'm> Study<'c, 'm> {
                     settings(sample, &mut set);
                     self.apply(&set, &mut changes);
                     if let Err(error) = solver.solve(changes.iter().copied()) {
+                        if tolerant {
+                            values.fill(f64::NAN);
+                            if let Ok(mut list) = collected.lock() {
+                                list.push(SampleFailure {
+                                    sample,
+                                    kind: SampleFailureKind::Solver,
+                                    message: error.to_string(),
+                                });
+                            }
+                            continue;
+                        }
                         return fail(sample, StudyError::Sample(sample, error));
                     }
-                    for (value, output) in values.iter_mut().zip(&self.outputs) {
-                        *value = solver.read(*output);
+                    for (value, &output) in values.iter_mut().zip(&outputs) {
+                        *value = solver.read(output);
                     }
                 }
             }
         };
-        let threads = thread::available_parallelism().map_or(1, NonZero::get);
+        let threads = self.worker_threads();
         let helpers = threads.min(count.div_ceil(BATCH)).saturating_sub(1);
         thread::scope(|scope| {
             for _ in 0..helpers {
@@ -453,10 +743,172 @@ impl<'c, 'm> Study<'c, 'm> {
             }
             work();
         });
-        match failure.into_inner() {
-            Ok(Some((_, error))) => Err(error),
-            _ => Ok(Samples { width, values }),
+        if let Ok(Some((_, error))) = failure.into_inner() {
+            return Err(error);
         }
+        let mut failures = collected.into_inner().unwrap_or_default();
+        failures.sort_unstable_by_key(|f| f.sample);
+        Ok(Samples {
+            width,
+            count,
+            values,
+            failures,
+        })
+    }
+
+    fn run_transient(
+        &self,
+        spec: TranSpec,
+        accuracy: TransientAccuracy,
+        count: usize,
+        settings: impl Fn(usize, &mut [f64]) + Sync,
+    ) -> Result<Samples, StudyError> {
+        let measures = self.tran_outputs()?;
+        let width = measures.len();
+        let mut values = vec![f64::NAN; count * width];
+        let batch_size = BATCH.clamp(1, 16);
+        let batches = Mutex::new(values.chunks_mut((batch_size * width).max(1)).enumerate());
+        let collected: Mutex<Vec<SampleFailure>> = Mutex::new(Vec::new());
+        let work = || {
+            let mut set = vec![0.; self.factors.len()];
+            let mut changes = self.changes();
+            loop {
+                let next = batches.lock().map_or(None, |mut batches| batches.next());
+                let Some((batch, values)) = next else { break };
+                for (row, values) in values.chunks_exact_mut(width).enumerate() {
+                    let sample = batch * batch_size + row;
+                    settings(sample, &mut set);
+                    self.apply(&set, &mut changes);
+                    let varied = self.net.with_scaled_parts(&changes);
+                    let tran = match varied.transient_within(spec, self.options, accuracy) {
+                        Ok(t) => t,
+                        Err(err) => {
+                            values.fill(f64::NAN);
+                            if let Ok(mut list) = collected.lock() {
+                                list.push(SampleFailure {
+                                    sample,
+                                    kind: SampleFailureKind::Solver,
+                                    message: err.to_string(),
+                                });
+                            }
+                            continue;
+                        }
+                    };
+                    let mut failed = None;
+                    for (value, &meas) in values.iter_mut().zip(&measures) {
+                        match tran.measure(meas) {
+                            Ok(val) => *value = val.into_base(),
+                            Err(err) => {
+                                failed = Some(err);
+                                break;
+                            }
+                        }
+                    }
+                    if let Some(err) = failed {
+                        values.fill(f64::NAN);
+                        if let Ok(mut list) = collected.lock() {
+                            list.push(SampleFailure {
+                                sample,
+                                kind: SampleFailureKind::Measure(err.clone()),
+                                message: err.to_string(),
+                            });
+                        }
+                    }
+                }
+            }
+        };
+        let threads = self.worker_threads();
+        let helpers = threads.min(count.div_ceil(batch_size)).saturating_sub(1);
+        thread::scope(|scope| {
+            for _ in 0..helpers {
+                let _ = thread::Builder::new().spawn_scoped(scope, work);
+            }
+            work();
+        });
+        let mut failures = collected.into_inner().unwrap_or_default();
+        failures.sort_unstable_by_key(|f| f.sample);
+        Ok(Samples {
+            width,
+            count,
+            values,
+            failures,
+        })
+    }
+
+    fn run_ac(
+        &self,
+        source: &str,
+        excitation: AcExcitation,
+        frequency: Frequency,
+        count: usize,
+        settings: impl Fn(usize, &mut [f64]) + Sync,
+    ) -> Result<Samples, StudyError> {
+        let nodes = self.ac_outputs()?;
+        let width = nodes.len();
+        let mut values = vec![f64::NAN; count * width];
+        let batches = Mutex::new(values.chunks_mut((BATCH * width).max(1)).enumerate());
+        let collected: Mutex<Vec<SampleFailure>> = Mutex::new(Vec::new());
+        let node_names: Vec<String> = nodes
+            .iter()
+            .map(|&idx| self.net.linear().names.get(idx).to_owned())
+            .collect();
+        let work = || {
+            let mut set = vec![0.; self.factors.len()];
+            let mut changes = self.changes();
+            loop {
+                let next = batches.lock().map_or(None, |mut batches| batches.next());
+                let Some((batch, values)) = next else { break };
+                for (row, values) in values.chunks_exact_mut(width).enumerate() {
+                    let sample = batch * BATCH + row;
+                    settings(sample, &mut set);
+                    self.apply(&set, &mut changes);
+                    let varied = self.net.with_scaled_parts(&changes);
+                    let mags = (|| -> Result<Vec<f64>, NonlinearError> {
+                        let ac = varied
+                            .small_signal(self.options)?
+                            .with_source(source, excitation)?;
+                        let pt = ac.solve(frequency)?;
+                        Ok(node_names
+                            .iter()
+                            .map(|node_name| {
+                                pt.voltage(node_name).map_or(0., |v| v.into_base().norm())
+                            })
+                            .collect())
+                    })();
+                    let mags = match mags {
+                        Ok(m) => m,
+                        Err(err) => {
+                            values.fill(f64::NAN);
+                            if let Ok(mut list) = collected.lock() {
+                                list.push(SampleFailure {
+                                    sample,
+                                    kind: SampleFailureKind::Solver,
+                                    message: err.to_string(),
+                                });
+                            }
+                            continue;
+                        }
+                    };
+                    values.copy_from_slice(&mags);
+                }
+            }
+        };
+        let threads = self.worker_threads();
+        let helpers = threads.min(count.div_ceil(BATCH)).saturating_sub(1);
+        thread::scope(|scope| {
+            for _ in 0..helpers {
+                let _ = thread::Builder::new().spawn_scoped(scope, work);
+            }
+            work();
+        });
+        let mut failures = collected.into_inner().unwrap_or_default();
+        failures.sort_unstable_by_key(|f| f.sample);
+        Ok(Samples {
+            width,
+            count,
+            values,
+            failures,
+        })
     }
 }
 
@@ -497,10 +949,30 @@ pub struct Extreme<D> {
 #[derive(Clone, Debug, PartialEq)]
 pub struct Samples {
     width: usize,
+    count: usize,
     values: Vec<f64>,
+    failures: Vec<SampleFailure>,
 }
 
 impl Samples {
+    /// Total number of draws requested (including failed samples).
+    #[must_use]
+    pub fn total(&self) -> usize {
+        self.count
+    }
+
+    /// Number of draws that succeeded without error.
+    #[must_use]
+    pub fn succeeded(&self) -> usize {
+        self.count.saturating_sub(self.failures.len())
+    }
+
+    /// Per-sample failures sorted by sample index (empty when all samples succeeded).
+    #[must_use]
+    pub fn failures(&self) -> &[SampleFailure] {
+        &self.failures
+    }
+
     fn raw<D>(&self, probe: Probe<D>) -> impl ExactSizeIterator<Item = f64> + '_ {
         assert!(
             probe.index < self.width,
@@ -510,7 +982,11 @@ impl Samples {
         values.step_by(self.width.max(1)).copied()
     }
 
-    /// Values of a probe in the order of the samples.
+    fn finite<D>(&self, probe: Probe<D>) -> impl Iterator<Item = f64> + '_ {
+        self.raw(probe).filter(|v| v.is_finite())
+    }
+
+    /// Values of a probe in the order of the samples (`NaN` for failed samples).
     pub fn values<'a, D: 'a>(
         &'a self,
         probe: Probe<D>,
@@ -518,22 +994,22 @@ impl Samples {
         self.raw(probe).map(Quantity::from_base)
     }
 
-    /// Online sample moments backed by Tyche's translation-stable accumulator.
+    /// Online sample moments backed by Tyche's translation-stable accumulator over converged draws.
     fn moments<D>(&self, probe: Probe<D>) -> CheckedMoments<f64> {
         let mut moments = CheckedMoments::new();
-        for value in self.raw(probe) {
+        for value in self.finite(probe) {
             let _ = moments.update(value);
         }
         moments
     }
 
-    /// Mean value, zero without samples.
+    /// Mean value over converged samples, zero without converged samples.
     #[must_use]
     pub fn mean<D>(&self, probe: Probe<D>) -> Quantity<f64, D> {
         Quantity::from_base(self.moments(probe).mean().unwrap_or(0.))
     }
 
-    /// Standard deviation, estimated with one degree of freedom less than samples.
+    /// Standard deviation over converged samples, estimated with one degree of freedom less than samples.
     #[must_use]
     pub fn deviation<D>(&self, probe: Probe<D>) -> Quantity<f64, D> {
         let std_dev = self
@@ -543,42 +1019,44 @@ impl Samples {
         Quantity::from_base(std_dev)
     }
 
-    /// Least and largest value.
+    /// Least and largest converged value.
     #[must_use]
     pub fn range<D>(&self, probe: Probe<D>) -> [Quantity<f64, D>; 2] {
         let start = [f64::INFINITY, f64::NEG_INFINITY];
         let ends = self
-            .raw(probe)
+            .finite(probe)
             .fold(start, |[low, high], v| [low.min(v), high.max(v)]);
         ends.map(Quantity::from_base)
     }
 
-    /// Value below which a part of the samples lies, with a straight line between
-    /// neighbours. `None` without samples or for a part outside 0 to 1.
+    /// Type-7 linearly interpolated quantile over converged samples via Tyche's [`SortedSample`].
+    /// `None` without converged samples or for a part outside `0..=1`.
     pub fn quantile<D>(&self, probe: Probe<D>, part: Dimensionless) -> Option<Quantity<f64, D>> {
         let part = part.into_base();
-        let mut sorted: Vec<f64> = self.raw(probe).collect();
+        let mut sorted: Vec<f64> = self.finite(probe).collect();
         if sorted.is_empty() || !(0. ..=1.).contains(&part) {
             return None;
         }
         sorted.sort_unstable_by(f64::total_cmp);
-        let place = part * (sorted.len() - 1) as f64;
-        let below = place as usize;
-        let above = (below + 1).min(sorted.len() - 1);
-        let (low, high) = (sorted[below], sorted[above]);
-        Some(Quantity::from_base(
-            (high - low).mul_add(place - below as f64, low),
-        ))
+        let q = SortedSample::new(&sorted)
+            .ok()?
+            .linear_fraction(part)
+            .ok()?;
+        Some(Quantity::from_base(q))
     }
 
-    /// Part of the samples from `low` to `high`, both included. This is the yield of a
+    /// Fraction of converged samples from `low` to `high`, both included. This is the yield of a
     /// specification.
     #[must_use]
     pub fn share<D>(&self, probe: Probe<D>, [low, high]: [Quantity<f64, D>; 2]) -> Dimensionless {
-        let inside = self
-            .raw(probe)
-            .filter(|v| (*low.as_base()..=*high.as_base()).contains(v));
-        let count = self.raw(probe).len().max(1);
-        Dimensionless::from_base(inside.count() as f64 / count as f64)
+        let mut inside = 0usize;
+        let mut count = 0usize;
+        for v in self.finite(probe) {
+            count += 1;
+            if (*low.as_base()..=*high.as_base()).contains(&v) {
+                inside += 1;
+            }
+        }
+        Dimensionless::from_base(inside as f64 / count.max(1) as f64)
     }
 }

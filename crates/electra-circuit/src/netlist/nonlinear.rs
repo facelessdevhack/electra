@@ -22,7 +22,8 @@ use crate::analysis::mna::nonlinear::{
 };
 use crate::semiconductor::{Bipolar, DiodeModel, EkvMosfet, Mosfet, ThermodynamicTemperature};
 use crate::{
-    Dimensionless, ElectricConductance, ElectricCurrent, ElectricPotential, TranSpec, Transient,
+    Dimensionless, ElectricConductance, ElectricCurrent, ElectricPotential, TranMeasure, TranSpec,
+    Transient,
 };
 use electra_ac::Complex64;
 use std::collections::{HashMap, HashSet};
@@ -75,6 +76,7 @@ pub struct NonlinearDeck {
     temperature: ThermodynamicTemperature,
     ac: Option<AcSpec>,
     tran: Option<TranSpec>,
+    measures: Vec<TranMeasure>,
     noise: Option<(NoiseSpec, AcSpec)>,
     pz: Option<PoleZeroSpec>,
     ic: InitialConditions,
@@ -1032,6 +1034,7 @@ impl NonlinearDeck {
         let [mut dc, mut tran, mut ac, mut noise_req, mut pz_req] =
             [const { Request([const { None }; 2]) }; 5];
         let mut ic = InitialConditions::default();
+        let mut measures: Vec<TranMeasure> = Vec::new();
         let mut control: Option<Origin> = None;
         let mut ended = false;
         for Line { origin, text: card } in &lines {
@@ -1093,6 +1096,27 @@ impl NonlinearDeck {
                 pz_req.put(inside, origin, rest).map_err(err)?;
             } else if request("options") || request("option") {
                 settings.read(rest, params).map_err(err)?;
+            } else if request("meas") || request("measure") {
+                let meas = crate::analysis::tran::parse_meas_tran(rest, |tok| {
+                    params.eval_token(tok).or_else(|e| {
+                        [
+                            super::value::Unit::Second,
+                            super::value::Unit::Volt,
+                            super::value::Unit::Ampere,
+                        ]
+                        .into_iter()
+                        .find_map(|u| u.number(tok).ok())
+                        .ok_or(e)
+                    })
+                })
+                .map_err(err)?;
+                if measures
+                    .iter()
+                    .any(|m| m.name.eq_ignore_ascii_case(&meas.name))
+                {
+                    return Err(err(format!("duplicate measurement name '{}'", meas.name)));
+                }
+                measures.push(meas);
             } else if inside {
                 return Err(err(format!("unsupported .control command '{word}'")));
             } else if is(".ic") {
@@ -1165,6 +1189,7 @@ impl NonlinearDeck {
             temperature,
             ac,
             tran: None,
+            measures,
             noise,
             pz,
             ic,
@@ -1345,6 +1370,12 @@ impl NonlinearDeck {
         self.tran
     }
 
+    /// Transient measurement statements (`.meas tran`) parsed from the deck.
+    #[must_use]
+    pub fn tran_measures(&self) -> &[TranMeasure] {
+        &self.measures
+    }
+
     /// Parsed `.noise` specification and frequency sweep, if present.
     #[must_use]
     pub fn noise_spec(&self) -> Option<(&NoiseSpec, AcSpec)> {
@@ -1371,7 +1402,9 @@ impl NonlinearDeck {
 
     /// Construct a [`NonlinearCircuit`] borrowing this deck's built semiconductor models.
     pub fn build(&self) -> Result<NonlinearCircuit<'_>, NonlinearError> {
-        let base = flat::parse(&self.linear_deck).map_err(|e| NonlinearError::Source(e.message))?;
+        let mut base =
+            flat::parse(&self.linear_deck).map_err(|e| NonlinearError::Source(e.message))?;
+        base.measures = self.measures.clone();
         let mut net = NonlinearCircuit::new(base);
         for dev in &self.devices {
             match dev {

@@ -101,3 +101,17 @@ Dispositions:
 - **Zero new external direct dependencies**: All parity modules are pure Rust using only workspace crates and the 5 Atlas providers (`aequitas 0.14.4`, `eunomia 0.14.1`, `athena-core 0.9.0`, `proteus-mat 0.8.3`, `tyche-core 0.8.0`) plus `std`. Enforced by `scripts/check-dependencies.py`.
 - **No cross-repo redundancy**: Dimensional analysis lives solely in `aequitas`, linear solver traits/GMRES in `athena-core`, complex scalar primitives in `eunomia`, validated thermophysical and Ohmic electromagnetic material properties in `proteus-mat` (`electra-ac::conductor::Metal::{from_ohmic_medium, ohmic_medium}` and `electra-board-field::thermal::*_with_material`), deterministic PRNG in `tyche-core`, and direct sparse provider adapters in `integrations/leto-direct`.
 - **Diagnostic precision**: Electra enforces normalized KCL/source-balance residuals strictly tighter than ngspice 42 defaults. CODATA 2018 `k/q` is used in production; ngspice 42 reference comparisons scale temperature by the CODATA 2014/2018 ratio (`3.4e-7`) to isolate device-model agreement.
+
+## 7. Periodic / RF Analyses Scope Decision (#179)
+
+Electra's periodic/RF surface covers the analyses needed by board-level, power-electronics, and MEMS/PMUT workflows without growing a separate Spectre-class RF deck engine:
+
+- **Shipped**:
+  - **Harmonic Balance (single-tone and two-tone)**: `electra_circuit::nonlinear::HarmonicBalanceSpec` / `TwoToneHbSpec` (`analysis/mna/nonlinear/hb.rs`).
+  - **Periodic Steady-State shooting & Floquet stability**: `electra_circuit::nonlinear::ShootingSpec` / `ShootingResult` (`analysis/mna/nonlinear/tran/pss.rs`).
+  - **Phase Noise / PNoise conversion matrix & ISF**: `electra_circuit::nonlinear::pnoise` (`analysis/mna/nonlinear/pnoise.rs`).
+  - **S-parameters & Touchstone**: `electra_ac::touchstone` (`.s1p`, `.s2p`, `.sNp`, mixed-mode, renormalization, cascade/de-embed) and Relaxed Vector Fitting (`electra_ac::vector_fit`).
+- **Explicitly out of current scope (deferred)**:
+  - **`.PAC`, `.PXF`, and `.QPSS`** multi-tone small-signal periodic transfer analyses have no current board/transducer consumer and are deferred until a concrete consumer requires them.
+  - **`.SP` deck directive**: standalone Touchstone export in `electra-ac::touchstone` covers S-parameter generation; stamping measured Touchstone n-ports directly into `electra-circuit` MNA solves is tracked separately in `#275`.
+

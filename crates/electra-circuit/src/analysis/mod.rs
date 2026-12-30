@@ -13,6 +13,9 @@ pub use stats::{
     SensitivityEntry, corner_analysis, dc_sensitivity, monte_carlo,
 };
 pub use sweep::{DcSample, DcSweep, LinearSweep, SourceValue, SweepError, SweepRange};
-pub use tran::{TranError, TranSample, TranSpec, TranStats, Transient};
+pub use tran::{
+    CrossingEdge, CrossingSpec, MeasureDim, MeasureError, MeasureKind, MeasureValue, MeasuredValue,
+    TranError, TranMeasure, TranSample, TranSignal, TranSpec, TranStats, Transient,
+};
 
 pub(crate) mod mna;

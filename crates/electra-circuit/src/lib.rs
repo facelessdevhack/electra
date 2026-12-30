@@ -23,10 +23,11 @@ pub use aequitas::systems::si::quantities::{
 pub use analysis::mna::{MnaError, MnaOptions, MnaPoint, MnaSample, MnaSweep};
 pub use analysis::mna::{direct, nonlinear};
 pub use analysis::{
-    AcSpec, AcSweepKind, CornerResult, CornerSpec, DcResult, DcSample, DcSweep, LinearSweep,
+    AcSpec, AcSweepKind, CornerResult, CornerSpec, CrossingEdge, CrossingSpec, DcResult, DcSample,
+    DcSweep, LinearSweep, MeasureDim, MeasureError, MeasureKind, MeasureValue, MeasuredValue,
     MonteCarloResult, MonteCarloSpec, NodeStats, ParamDistribution, SensitivityEntry, SourceValue,
-    SweepError, SweepRange, TranError, TranSample, TranSpec, TranStats, Transient, corner_analysis,
-    dc_sensitivity, monte_carlo,
+    SweepError, SweepRange, TranError, TranMeasure, TranSample, TranSignal, TranSpec, TranStats,
+    Transient, corner_analysis, dc_sensitivity, monte_carlo,
 };
 pub use electra_ac::Frequency;
 use electra_network::Branch;
@@ -76,6 +77,7 @@ pub struct Circuit {
     constraints: constraints::Constraints,
     sweep: Option<analysis::sweep::SweepPlan>,
     tran: Option<analysis::tran::TranSpec>,
+    measures: Vec<analysis::tran::TranMeasure>,
     branches: Vec<Resistor>,
     parts: Vec<Part>,
     controlled: Vec<device::Controlled>,
@@ -100,6 +102,12 @@ impl Circuit {
         self.tran
     }
 
+    /// Transient measurement statements (`.meas tran`) parsed from the deck.
+    #[must_use]
+    pub fn tran_measures(&self) -> &[TranMeasure] {
+        &self.measures
+    }
+
     /// Whether DC analysis requires the general modified nodal solver.
     pub fn requires_mna(&self) -> bool {
         !self.controlled.is_empty()
@@ -118,6 +126,7 @@ impl Circuit {
             constraints: constraints::Constraints::General,
             sweep: None,
             tran: None,
+            measures: Vec::new(),
             branches: self.branches.clone(),
             parts: self.parts.clone(),
             controlled: self.controlled.clone(),
