@@ -477,3 +477,90 @@ fn expanded_mems_inertial_acoustic_rf_optical_env() {
     assert!(teg.max_power(dt).into_base() > 0.0);
     assert!(teg.figure_of_merit_zt(1e-5, 300.0).into_base() > 0.0);
 }
+
+#[test]
+fn regression_issue_296_and_298_choke_dc_switch_and_supercap_validation() {
+    // Issue #296: CommonModeChoke leakage L_dm must sit outside R_core, and C_iw must affect .s4p DM response.
+    let choke = CommonModeChoke::new(ChokeSpec {
+        cm_inductance: Inductance::from_base(1e-3),
+        leakage_inductance: Inductance::from_base(10e-6),
+        r_dc: ElectricalImpedance::from_base(0.5),
+        r_core: ElectricalImpedance::from_base(100.0),
+        interwinding_c: Capacitance::from_base(100e-12),
+    })
+    .unwrap();
+    let f_hi = Frequency::from_base(10e6);
+    let z_cm_hi = choke.cm_impedance(f_hi).unwrap().into_base();
+    // At 10 MHz, w * L_dm = 628 Ohm sits in series outside R_core = 100 Ohm.
+    assert!(
+        z_cm_hi.im > 600.0,
+        "expected series leakage reactance outside R_core: {z_cm_hi:?}"
+    );
+
+    let choke_no_ciw = CommonModeChoke::new(ChokeSpec {
+        interwinding_c: Capacitance::from_base(0.0),
+        ..*choke.spec()
+    })
+    .unwrap();
+    let s4_with = choke
+        .to_touchstone_4p(&[f_hi], ElectricalImpedance::from_base(50.0))
+        .unwrap();
+    let s4_without = choke_no_ciw
+        .to_touchstone_4p(&[f_hi], ElectricalImpedance::from_base(50.0))
+        .unwrap();
+    let diff = (s4_with.points[0].1[0] - s4_without.points[0].1[0]).norm();
+    assert!(
+        diff > 1e-3,
+        "interwinding_c must change 4-port S-parameters: diff={diff}"
+    );
+
+    // Issue #298: open OhmicSeries RF MEMS switch at DC (0 Hz) must return exact [1, 0, 0, 1] (no NaN).
+    let sw_ohmic = RfMemsSwitch {
+        kind: RfMemsSwitchKind::OhmicSeries,
+        area: Area::from_base(1e-8),
+        air_gap: Length::from_base(2e-6),
+        stiffness: SpringStiffness::from_base(15.0),
+        mechanical_resonance: Frequency::from_base(50_000.0),
+        on_resistance: ElectricalImpedance::from_base(1.0),
+        up_capacitance: Capacitance::from_base(40e-15),
+        down_capacitance: Capacitance::from_base(2.5e-12),
+    };
+    let s_dc = sw_ohmic.s_parameters(
+        Frequency::from_base(0.0),
+        ElectricalImpedance::from_base(50.0),
+        false,
+    );
+    assert!((s_dc[0].re - 1.0).abs() < 1e-12 && s_dc[0].im == 0.0);
+    assert!(s_dc[1].norm() == 0.0 && s_dc[2].norm() == 0.0);
+    assert!((s_dc[3].re - 1.0).abs() < 1e-12 && s_dc[3].im == 0.0);
+
+    // Issue #298: Supercapacitor::impedance must reject non-finite bias voltages.
+    let sc = Supercapacitor::new(SupercapacitorSpec {
+        kind: SupercapacitorKind::Edlc,
+        immediate_c0: Capacitance::from_base(1.0),
+        immediate_kv_f_per_v: 0.2,
+        immediate_r: ElectricalImpedance::from_base(0.1),
+        delayed_r: ElectricalImpedance::from_base(1.0),
+        delayed_c: Capacitance::from_base(0.5),
+        longterm_r: ElectricalImpedance::from_base(5.0),
+        longterm_c: Capacitance::from_base(0.3),
+        leakage_r: ElectricalImpedance::from_base(1e4),
+        rated_voltage: ElectricPotential::from_base(2.7),
+        mass: Mass::from_base(0.01),
+    })
+    .unwrap();
+    assert!(
+        sc.impedance(
+            Frequency::from_base(10.0),
+            ElectricPotential::from_base(f64::NAN)
+        )
+        .is_err()
+    );
+    assert!(
+        sc.impedance(
+            Frequency::from_base(10.0),
+            ElectricPotential::from_base(f64::INFINITY)
+        )
+        .is_err()
+    );
+}

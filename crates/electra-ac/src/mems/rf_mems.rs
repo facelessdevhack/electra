@@ -281,6 +281,14 @@ impl RfMemsSwitch {
         let w = TAU * frequency.into_base();
         match self.kind {
             RfMemsSwitchKind::OhmicSeries => {
+                if !closed && w == 0.0 {
+                    return [
+                        Complex64::new(1.0, 0.0),
+                        Complex64::new(0.0, 0.0),
+                        Complex64::new(0.0, 0.0),
+                        Complex64::new(1.0, 0.0),
+                    ];
+                }
                 let zs = if closed {
                     Complex64::new(self.on_resistance.into_base(), 0.0)
                 } else {

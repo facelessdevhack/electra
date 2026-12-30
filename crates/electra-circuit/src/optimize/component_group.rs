@@ -291,19 +291,18 @@ where
     let cont_x = map(cont_u).clamp(spec.lower, spec.upper);
 
     let (sel_x, sel_f, feasible) = if let Some(series) = spec.series {
-        let [lo, hi] = series.snap_neighbors(cont_x);
+        let cands = in_bounds_neighbors(series, cont_x, spec.lower, spec.upper);
         let mut best: Option<(f64, f64, bool)> = None;
-        for cand in [lo, hi] {
-            let clamped = cand.clamp(spec.lower, spec.upper);
-            let f_cand = eval_objective(clamped)?;
+        for cand in cands {
+            let f_cand = eval_objective(cand)?;
             evals += 1;
-            let ok = is_feasible(clamped) && f_cand.is_finite();
+            let ok = is_feasible(cand) && f_cand.is_finite();
             best = match best {
-                None => Some((clamped, f_cand, ok)),
+                None => Some((cand, f_cand, ok)),
                 Some((bx, bf, bok)) => {
                     let take = (ok && !bok) || (ok == bok && f_cand < bf);
                     if take {
-                        Some((clamped, f_cand, ok))
+                        Some((cand, f_cand, ok))
                     } else {
                         Some((bx, bf, bok))
                     }
@@ -758,21 +757,32 @@ where
                 let mut snapped = cand.continuous.clone();
                 for (i, &(lo, hi, series)) in cont_spec.iter().enumerate() {
                     if let Some(s) = series {
-                        let [lo_n, hi_n] = s.snap_neighbors(snapped[i]);
+                        let orig = snapped[i];
+                        let cands = in_bounds_neighbors(s, orig, lo, hi);
                         let mut best_opt: Option<GroupParetoCandidate> = None;
-                        for n_val in [lo_n, hi_n] {
+                        for n_val in cands {
                             let mut trial = snapped.clone();
-                            trial[i] = n_val.clamp(lo, hi);
+                            trial[i] = n_val;
                             if let Some(t) =
                                 eval_cand(trial, cand.discrete.clone(), &mut eval, &mut evals)
                             {
                                 let take = match &best_opt {
                                     None => true,
                                     Some(b) => {
-                                        deb_dominates(&t, b)
-                                            || (t.total_violation < b.total_violation)
-                                            || (t.total_violation == b.total_violation
-                                                && t.objectives[0] < b.objectives[0])
+                                        if t.total_violation < b.total_violation {
+                                            true
+                                        } else if t.total_violation > b.total_violation {
+                                            false
+                                        } else if deb_dominates(&t, b) {
+                                            true
+                                        } else if deb_dominates(b, &t) {
+                                            false
+                                        } else {
+                                            // Preserve Pareto spread by picking the neighbor closest to the pre-snap value.
+                                            let dt = (t.continuous[i] / orig).ln().abs();
+                                            let db = (b.continuous[i] / orig).ln().abs();
+                                            dt < db
+                                        }
                                     }
                                 };
                                 if take {
@@ -798,6 +808,51 @@ where
         evaluations: evals,
         feasible_count,
     })
+}
+
+fn in_bounds_neighbors(series: PreferredSeries, value: f64, lower: f64, upper: f64) -> Vec<f64> {
+    let eps = 1e-12;
+    let in_range = |x: f64| x.is_finite() && x >= lower * (1.0 - eps) && x <= upper * (1.0 + eps);
+    let [lo, hi] = series.snap_neighbors(value);
+    let mut out = Vec::with_capacity(2);
+    if in_range(lo) {
+        out.push(lo);
+    }
+    if in_range(hi) && (hi - lo).abs() > eps * lo.max(1e-30) {
+        out.push(hi);
+    }
+    if !out.is_empty() {
+        return out;
+    }
+    // No immediate neighbor fell in bounds: scan the nearest in-bounds E-series values.
+    let exp_lo = lower.log10().floor() as i32 - 1;
+    let exp_hi = upper.log10().ceil() as i32 + 1;
+    let mut best_below: Option<f64> = None;
+    let mut best_above: Option<f64> = None;
+    for exp in exp_lo..=exp_hi {
+        let scale = 10.0_f64.powi(exp);
+        for &m in series.mantissas() {
+            let v = m * scale;
+            if !in_range(v) {
+                continue;
+            }
+            if v <= value {
+                best_below = Some(v);
+            } else if best_above.is_none() {
+                best_above = Some(v);
+            }
+        }
+    }
+    if let Some(b) = best_below {
+        out.push(b);
+    }
+    if let Some(a) = best_above {
+        out.push(a);
+    }
+    if out.is_empty() {
+        out.push(value.clamp(lower, upper));
+    }
+    out
 }
 
 fn tournament_select<'a>(
@@ -1270,9 +1325,17 @@ pub fn optimize_afe_group(
         || spec.min_bandwidth.into_base() <= 0.0
         || !spec.temperature.into_base().is_finite()
         || spec.temperature.into_base() <= 0.0
+        || !spec.opamps.iter().all(|(op, pq)| {
+            op.gbw.into_base().is_finite()
+                && op.gbw.into_base() > 0.0
+                && op.voltage_noise_v_per_rt_hz.is_finite()
+                && op.voltage_noise_v_per_rt_hz >= 0.0
+                && pq.is_finite()
+                && *pq >= 0.0
+        })
     {
         return Err(OptimizeError::InvalidSpec(
-            "AFE optimization requires >= 1 op-amp, target_gain >= 1, min_bandwidth > 0, and temperature > 0".into(),
+            "AFE optimization requires >= 1 valid op-amp (gbw > 0, noise >= 0, pq >= 0), target_gain >= 1, min_bandwidth > 0, and temperature > 0".into(),
         ));
     }
     const K_B: f64 = 1.380_649e-23;
@@ -1407,9 +1470,18 @@ pub fn optimize_rf_stage_group(
         || spec.frequency.into_base() <= 0.0
         || !spec.z0.into_base().is_finite()
         || spec.z0.into_base() <= 0.0
+        || !spec.devices.iter().all(|d| {
+            d.gm_s.is_finite()
+                && d.gm_s > 0.0
+                && d.c_in_f.is_finite()
+                && d.c_in_f >= 0.0
+                && d.r_in_ohm.is_finite()
+                && d.r_in_ohm >= 0.0
+                && d.nf_min_db.is_finite()
+        })
     {
         return Err(OptimizeError::InvalidSpec(
-            "RF stage optimization requires >= 1 device, frequency > 0, and z0 > 0".into(),
+            "RF stage optimization requires >= 1 valid device (gm_s > 0, c_in_f >= 0, r_in_ohm >= 0, finite nf_min_db), frequency > 0, and z0 > 0".into(),
         ));
     }
     let w = TAU * spec.frequency.into_base();

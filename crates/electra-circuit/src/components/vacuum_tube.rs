@@ -123,7 +123,7 @@ impl Triode {
             self.kvb
         );
         let e1 = format!(
-            "(({vp_pos}) / {:.17e}) * ln(1 + exp(min({arg}, 40)))",
+            "(({vp_pos}) / {:.17e}) * (max({arg}, 0) + ln(1 + exp(-abs({arg}))))",
             self.kp
         );
         let expr_str = format!(
@@ -224,7 +224,7 @@ impl Pentode {
             self.mu.recip()
         );
         let e1 = format!(
-            "(({vg2_p}) / {:.17e}) * ln(1 + exp(min({arg}, 40)))",
+            "(({vg2_p}) / {:.17e}) * (max({arg}, 0) + ln(1 + exp(-abs({arg}))))",
             self.kp
         );
         let ip_str = format!(
