@@ -1,7 +1,7 @@
 //! One card grammar for flat reading and subcircuit linking.
 use super::{
     number::magnitude,
-    value::Unit,
+    value::{Unit, is_unit_token, parse_plain_number},
     waveform::{Defaults, Waveform, opens},
 };
 
@@ -26,12 +26,15 @@ impl<N, B> Input<N, B> {
     }
 }
 
-/// The value position of a card: a literal or parameter token, or the DC
-/// value computed from a waveform specification that carries none.
+/// The value position of a card: a literal or parameter/expression token, a spaced
+/// quantity literal (`10 kOhm`), or the DC value computed from a waveform specification
+/// that carries none.
 #[derive(Clone, Copy)]
 pub(super) enum Magnitude<'a> {
-    /// A deck token, bound literally or through a parameter.
+    /// A deck token, bound literally or through a parameter/expression.
     Token(&'a str),
+    /// A spaced quantity literal (`number` followed by a standalone `unit` token).
+    Spaced(&'a str, &'a str),
     /// A base-unit value computed while reading the card.
     Value(f64),
 }
@@ -46,7 +49,7 @@ pub(super) struct Device<'a> {
 }
 
 impl<'a> Device<'a> {
-    pub fn read(name: &str, mut words: std::str::SplitWhitespace<'a>) -> Result<Self, String> {
+    pub fn read(name: &str, words: &[&'a str]) -> Result<Self, String> {
         let unit = Unit::device(name)?;
         let kind = name.as_bytes()[0].to_ascii_uppercase();
         let missing = || {
@@ -54,22 +57,29 @@ impl<'a> Device<'a> {
                 "{name}: expected output terminals, control operands for the source type, and one value"
             )
         };
+        let mut idx = 0usize;
+        let next = |idx: &mut usize| -> Option<&'a str> {
+            let word = words.get(*idx).copied()?;
+            *idx += 1;
+            Some(word)
+        };
         let ports = [
-            words.next().ok_or_else(missing)?,
-            words.next().ok_or_else(missing)?,
+            next(&mut idx).ok_or_else(missing)?,
+            next(&mut idx).ok_or_else(missing)?,
         ];
         let input = match kind {
             b'E' | b'G' => Input::Potential([
-                words.next().ok_or_else(missing)?,
-                words.next().ok_or_else(missing)?,
+                next(&mut idx).ok_or_else(missing)?,
+                next(&mut idx).ok_or_else(missing)?,
             ]),
-            b'F' | b'H' => Input::Branch(words.next().ok_or_else(missing)?),
+            b'F' | b'H' => Input::Branch(next(&mut idx).ok_or_else(missing)?),
             _ => Input::Independent,
         };
+        let rest = &words[idx..];
         if matches!(kind, b'V' | b'I') {
-            let source = Source::read(words, unit).map_err(|e| format!("{name}: {e}"))?;
+            let source = Source::read(rest, unit).map_err(|e| format!("{name}: {e}"))?;
             let magnitude = if let Some(level) = source.level {
-                Magnitude::Token(level)
+                level.into_magnitude()
             } else if let Some(ref waveform) = source.waveform {
                 Magnitude::Value(waveform.start(Defaults::PARSE))
             } else {
@@ -83,17 +93,44 @@ impl<'a> Device<'a> {
                 waveform: source.waveform,
             });
         }
-        let magnitude = words.next().ok_or_else(missing)?;
-        if words.next().is_some() {
-            return Err(format!("{name}: unexpected trailing fields"));
-        }
+        let magnitude = match rest {
+            [] => return Err(missing()),
+            [token] => Magnitude::Token(token),
+            [num, unit_tok] if parse_plain_number(num).is_some() && is_unit_token(unit_tok) => {
+                Magnitude::Spaced(num, unit_tok)
+            }
+            _ => return Err(format!("{name}: unexpected trailing fields")),
+        };
         Ok(Self {
             ports,
             input,
             unit,
-            magnitude: Magnitude::Token(magnitude),
+            magnitude,
             waveform: None,
         })
+    }
+}
+
+/// Unread constant DC level of an independent source.
+#[derive(Clone, Copy)]
+pub(super) enum SourceLevel<'a> {
+    Token(&'a str),
+    Spaced(&'a str, &'a str),
+}
+
+impl<'a> SourceLevel<'a> {
+    pub fn into_magnitude(self) -> Magnitude<'a> {
+        match self {
+            Self::Token(t) => Magnitude::Token(t),
+            Self::Spaced(n, u) => Magnitude::Spaced(n, u),
+        }
+    }
+
+    pub fn number(self, unit: Unit) -> Result<f64, String> {
+        match self {
+            Self::Token(t) => unit.number(t),
+            Self::Spaced(n, u) => unit.number_spaced(n, u),
+        }
     }
 }
 
@@ -101,7 +138,7 @@ impl<'a> Device<'a> {
 /// `[[DC] value] [SIN|PULSE|PWL(...)] [AC magnitude [degrees]]`.
 pub(super) struct Source<'a> {
     /// Unread constant value.
-    pub level: Option<&'a str>,
+    pub level: Option<SourceLevel<'a>>,
     /// Magnitude in the unit of the source, and phase in degrees.
     pub phasor: Option<(f64, f64)>,
     /// Transient waveform specification.
@@ -109,8 +146,7 @@ pub(super) struct Source<'a> {
 }
 
 impl<'a> Source<'a> {
-    pub fn read(words: std::str::SplitWhitespace<'a>, unit: Unit) -> Result<Self, String> {
-        let tokens: Vec<&'a str> = words.collect();
+    pub fn read(tokens: &[&'a str], unit: Unit) -> Result<Self, String> {
         let mut source = Self {
             level: None,
             phasor: None,
@@ -121,12 +157,20 @@ impl<'a> Source<'a> {
             let word = tokens[at];
             if word.eq_ignore_ascii_case("AC") {
                 at += 1;
-                let size = *tokens.get(at).ok_or("expected a magnitude after AC")?;
-                let size = unit.number(size)?;
+                let size_tok = *tokens.get(at).ok_or("expected a magnitude after AC")?;
+                let size = if parse_plain_number(size_tok).is_some()
+                    && tokens.get(at + 1).is_some_and(|u| is_unit_token(u))
+                {
+                    let unit_tok = tokens[at + 1];
+                    at += 2;
+                    unit.number_spaced(size_tok, unit_tok)?
+                } else {
+                    at += 1;
+                    unit.number(size_tok)?
+                };
                 if size < 0. {
                     return Err("negative AC magnitude".into());
                 }
-                at += 1;
                 let phase = tokens.get(at).and_then(|word| magnitude(word));
                 if phase.is_some() {
                     at += 1;
@@ -155,15 +199,33 @@ impl<'a> Source<'a> {
                 if opens(next) {
                     continue;
                 }
-                if source.level.replace(next).is_some() {
+                let level = if parse_plain_number(next).is_some()
+                    && tokens.get(at + 1).is_some_and(|u| is_unit_token(u))
+                {
+                    let unit_tok = tokens[at + 1];
+                    at += 2;
+                    SourceLevel::Spaced(next, unit_tok)
+                } else {
+                    at += 1;
+                    SourceLevel::Token(next)
+                };
+                if source.level.replace(level).is_some() {
                     return Err("duplicate DC value".into());
                 }
-                at += 1;
                 continue;
             }
             if source.level.is_none() && source.phasor.is_none() && source.waveform.is_none() {
-                source.level = Some(word);
-                at += 1;
+                let level = if parse_plain_number(word).is_some()
+                    && tokens.get(at + 1).is_some_and(|u| is_unit_token(u))
+                {
+                    let unit_tok = tokens[at + 1];
+                    at += 2;
+                    SourceLevel::Spaced(word, unit_tok)
+                } else {
+                    at += 1;
+                    SourceLevel::Token(word)
+                };
+                source.level = Some(level);
             } else {
                 return Err(format!("unexpected field '{word}'"));
             }

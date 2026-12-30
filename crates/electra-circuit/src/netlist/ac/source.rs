@@ -12,14 +12,15 @@ pub(super) fn prescribe(
     boundary: &mut [Option<ElectricPotential<Complex64>>],
 ) -> Result<(), ParseError> {
     let error = |s| ParseError::new(line, s);
-    let source = Source::read(fields, Unit::Volt).map_err(|e| ParseError::new(line, e))?;
+    let tokens: Vec<&str> = fields.collect();
+    let source = Source::read(&tokens, Unit::Volt).map_err(|e| ParseError::new(line, e))?;
     let Some((amplitude, phase)) = source.phasor else {
         return Err(error("expected AC magnitude [phase_degrees]"));
     };
     // The constant part has no effect at a nonzero frequency, but it must be a number.
     if let Some(level) = source.level {
-        Unit::Volt
-            .number(level)
+        level
+            .number(Unit::Volt)
             .map_err(|e| ParseError::new(line, e))?;
     }
     let (target, sign) = match (a, b) {

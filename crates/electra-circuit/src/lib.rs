@@ -12,6 +12,7 @@ mod netlist;
 pub mod optimize;
 pub mod quantum;
 pub mod raw;
+pub mod receiver;
 pub mod semiconductor;
 pub mod tolerance;
 pub mod transient;
@@ -23,11 +24,13 @@ pub use aequitas::systems::si::quantities::{
 pub use analysis::mna::{MnaError, MnaOptions, MnaPoint, MnaSample, MnaSweep};
 pub use analysis::mna::{direct, nonlinear};
 pub use analysis::{
-    AcSpec, AcSweepKind, CornerResult, CornerSpec, CrossingEdge, CrossingSpec, DcResult, DcSample,
-    DcSweep, LinearSweep, MeasureDim, MeasureError, MeasureKind, MeasureValue, MeasuredValue,
-    MonteCarloResult, MonteCarloSpec, NodeStats, ParamDistribution, SensitivityEntry, SourceValue,
-    SweepError, SweepRange, TranError, TranMeasure, TranSample, TranSignal, TranSpec, TranStats,
-    Transient, corner_analysis, dc_sensitivity, monte_carlo,
+    AcSpec, AcSweepKind, CompareOp, CornerResult, CornerSpec, CrossingEdge, CrossingSpec, DcResult,
+    DcSample, DcSweep, LinearSweep, MeasureDim, MeasureError, MeasureKind, MeasureValue,
+    MeasuredValue, MonteCarloResult, MonteCarloSpec, NodeStats, ParamDistribution,
+    RobustnessReport, SensitivityEntry, SignalDim, SourceValue, StlError, StlExpr, StlFormula,
+    StlPredicate, StlTrace, StlValue, SweepError, SweepRange, TimeInterval, TranError, TranMeasure,
+    TranSample, TranSignal, TranSpec, TranStats, Transient, corner_analysis, dc_sensitivity,
+    monte_carlo, stl,
 };
 pub use electra_ac::Frequency;
 use electra_network::Branch;

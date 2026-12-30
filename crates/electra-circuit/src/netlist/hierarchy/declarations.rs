@@ -1,43 +1,53 @@
 use super::{
-    parameters::{Parameter, declare, identifier},
-    source::{Deck, Span},
+    parameters::{
+        CompiledParam, RawParameter, assignment, compile_block_params, declare_raw, identifier,
+        parse_param_assignments,
+    },
+    source::{Deck, Loc, Span},
 };
 use crate::{
     TranMeasure, TranSpec,
     names::Folded,
-    netlist::{FileError, control::Requests},
+    netlist::{FileError, control::Requests, split_brace_fields_into},
 };
 use std::collections::HashMap;
 
 pub(super) struct Block<'a> {
     pub name: &'a str,
     pub pins: Vec<&'a str>,
-    pub params: Vec<Parameter<'a>>,
+    pub raw_params: Vec<RawParameter<'a>>,
+    pub params: Vec<CompiledParam<'a>>,
+    pub eval_order: Vec<usize>,
     pub formals: usize,
     pub cards: Vec<Span>,
 }
+
 impl<'a> Block<'a> {
     fn new(name: &'a str) -> Self {
         Self {
             name,
             pins: Vec::new(),
+            raw_params: Vec::new(),
             params: Vec::new(),
+            eval_order: Vec::new(),
             formals: 0,
             cards: Vec::new(),
         }
     }
-    fn header(mut words: std::str::SplitWhitespace<'a>) -> Result<Self, String> {
-        let name = words.next().ok_or("missing .subckt name")?;
+
+    fn header(words: &[&'a str], at: Loc) -> Result<Self, String> {
+        let name = *words.first().ok_or("missing .subckt name")?;
         identifier(name)?;
         let mut block = Self::new(name);
         let mut parameters = false;
-        for word in words {
+        for &word in &words[1..] {
             if word.eq_ignore_ascii_case("params:") && !parameters {
                 parameters = true;
                 continue;
             }
             if parameters {
-                declare(&mut block.params, word)?;
+                let (key, val) = assignment(word)?;
+                declare_raw(&mut block.raw_params, key, val, at)?;
             } else {
                 identifier(word)?;
                 if word == "0"
@@ -49,7 +59,7 @@ impl<'a> Block<'a> {
                 block.pins.push(word);
             }
         }
-        block.formals = block.params.len();
+        block.formals = block.raw_params.len();
         Ok(block)
     }
 }
@@ -61,6 +71,7 @@ pub(super) struct Definitions<'a> {
     pub tran: Option<TranSpec>,
     pub measures: Vec<TranMeasure>,
 }
+
 impl<'a> Definitions<'a> {
     pub fn read(deck: &'a Deck, cards: Vec<Span>) -> Result<Self, FileError> {
         let mut d = Self {
@@ -72,6 +83,7 @@ impl<'a> Definitions<'a> {
         };
         let mut scope = 0;
         let mut requests = Requests::new();
+        let mut fields = Vec::with_capacity(8);
         for span in cards {
             let card = deck.text(span);
             let err = |msg: String| deck.error(span.at, msg);
@@ -81,16 +93,18 @@ impl<'a> Definitions<'a> {
                 }
                 continue;
             }
-            let mut words = card.split_whitespace();
-            let Some(word) = words.next() else { continue };
+            let first = card.split_whitespace().next();
+            let Some(word) = first else { continue };
             if word.eq_ignore_ascii_case(".subckt") {
-                let b = Block::header(words).map_err(err)?;
+                split_brace_fields_into(card, &mut fields).map_err(err)?;
+                let b = Block::header(&fields[1..], span.at).map_err(err)?;
                 scope = d.blocks.len();
                 if d.ids.insert(Folded(b.name), scope).is_some() {
                     return Err(err(format!("duplicate subcircuit {}", b.name)));
                 }
                 d.blocks.push(b);
             } else if word.eq_ignore_ascii_case(".ends") {
+                let mut words = card.split_whitespace().skip(1);
                 if words
                     .next()
                     .is_some_and(|name| !name.eq_ignore_ascii_case(d.blocks[scope].name))
@@ -100,16 +114,20 @@ impl<'a> Definitions<'a> {
                 }
                 scope = 0;
             } else if word.eq_ignore_ascii_case(".param") {
-                let mut words = words.peekable();
-                if words.peek().is_none() {
-                    return Err(err("empty .param declaration".into()));
-                }
-                for token in words {
-                    declare(&mut d.blocks[scope].params, token).map_err(err)?;
+                let body = card[word.len()..].trim();
+                let pairs = parse_param_assignments(body).map_err(err)?;
+                for (name, raw) in pairs {
+                    declare_raw(&mut d.blocks[scope].raw_params, name, raw, span.at)
+                        .map_err(err)?;
                 }
             } else {
                 d.blocks[scope].cards.push(span);
             }
+        }
+        for block in &mut d.blocks {
+            let (params, eval_order) = compile_block_params(&block.raw_params, deck)?;
+            block.params = params;
+            block.eval_order = eval_order;
         }
         d.sweep = requests.sweep;
         d.tran = requests

@@ -10,6 +10,7 @@ mod measure;
 mod scheme;
 mod solve;
 mod start;
+pub mod stl;
 mod system;
 mod ties;
 
@@ -21,6 +22,10 @@ pub use measure::{
 };
 pub(crate) use solve::Probes;
 pub use solve::{TranError, TranSample, TranStats, Transient};
+pub use stl::{
+    CompareOp, RobustnessReport, SignalDim, StlError, StlExpr, StlFormula, StlPredicate, StlTrace,
+    StlValue, TimeInterval,
+};
 
 use crate::Time;
 

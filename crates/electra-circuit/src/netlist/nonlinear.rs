@@ -181,7 +181,7 @@ fn computes(card: &str) -> bool {
         words.clone().count() == 0
             || words
                 .map(|word| word.split_once('='))
-                .any(|pair| pair.is_none_or(|(_, value)| Value::literal(value).is_err()))
+                .any(|pair| pair.is_none_or(|(_, value)| Value::literal_dim(value).is_err()))
     };
     braced.any(operator) || strip_directive(card, ".param").is_some_and(bare)
 }
@@ -631,19 +631,21 @@ fn excitation(kind: u8, words: &str) -> Result<Option<AcExcitation>, String> {
         Unit::Ampere
     };
     // The nodes come before the values. The linear reader reports missing ones.
-    let mut fields = words.split_whitespace();
-    let (Some(_), Some(_), Some(_)) = (fields.next(), fields.next(), fields.clone().next()) else {
+    let fields: Vec<&str> = words.split_whitespace().collect();
+    if fields.len() < 3 {
         return Ok(None);
-    };
-    Ok(Source::read(fields, unit)?.phasor.map(|(size, degrees)| {
-        let (sin, cos) = degrees.to_radians().sin_cos();
-        let phasor = Complex64::new(size * cos, size * sin);
-        if kind == b'V' {
-            AcExcitation::Voltage(ElectricPotential::from_base(phasor))
-        } else {
-            AcExcitation::Current(ElectricCurrent::from_base(phasor))
-        }
-    }))
+    }
+    Ok(Source::read(&fields[2..], unit)?
+        .phasor
+        .map(|(size, degrees)| {
+            let (sin, cos) = degrees.to_radians().sin_cos();
+            let phasor = Complex64::new(size * cos, size * sin);
+            if kind == b'V' {
+                AcExcitation::Voltage(ElectricPotential::from_base(phasor))
+            } else {
+                AcExcitation::Current(ElectricCurrent::from_base(phasor))
+            }
+        }))
 }
 
 /// A device card whose model waits for the temperatures of the whole deck.

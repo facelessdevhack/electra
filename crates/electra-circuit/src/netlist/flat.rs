@@ -16,6 +16,7 @@ pub(super) fn parse(text: &str) -> Result<Circuit, ParseError> {
     let mut names = HashSet::with_capacity(deck.iter().count());
     let mut ended = false;
     let mut requests = Requests::new();
+    let mut fields = Vec::with_capacity(8);
     for (line, card) in deck.iter() {
         let err = |msg| ParseError::new(line, msg);
         if ended {
@@ -28,14 +29,30 @@ pub(super) fn parse(text: &str) -> Result<Circuit, ParseError> {
             ended = true;
             continue;
         }
-        let mut fields = card.split_whitespace();
-        let Some(name) = fields.next() else { continue };
+        super::split_brace_fields_into(card, &mut fields).map_err(err)?;
+        let Some(&name) = fields.first() else {
+            continue;
+        };
         if !names.insert(Folded(name)) {
             return Err(ParseError::new(line, "duplicate element name"));
         }
-        let card = Device::read(name, fields).map_err(err)?;
+        let card = Device::read(name, &fields[1..]).map_err(err)?;
         let value = match card.magnitude {
+            super::device::Magnitude::Token(token)
+                if token.starts_with('{') && token.ends_with('}') =>
+            {
+                let expr = super::value::DimExpr::compile(token, |name| {
+                    Err(format!("unknown local parameter {name}"))
+                })
+                .map_err(err)?;
+                expr.eval(&[])
+                    .and_then(|v| v.into_unit(card.unit))
+                    .map_err(err)?
+            }
             super::device::Magnitude::Token(token) => card.unit.value(token).map_err(err)?,
+            super::device::Magnitude::Spaced(num, unit_tok) => {
+                card.unit.value_spaced(num, unit_tok).map_err(err)?
+            }
             super::device::Magnitude::Value(base) => card.unit.base(base),
         };
         let mut intern = |label| {

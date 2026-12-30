@@ -5,7 +5,7 @@ use crate::{
         Cards,
         number::magnitude,
         title::{hint, title},
-        value::Unit,
+        value::{Unit, is_unit_token, parse_plain_number},
     },
 };
 use electra_ac::{
@@ -68,18 +68,29 @@ fn parse(text: &str) -> Result<AcDeck, ParseError> {
             super::source::prescribe(a, b, fields, line, &mut deck.boundary)?;
             continue;
         }
-        let token = fields.next();
-        let x = match (kind, token) {
-            (b'R', Some(token)) => Unit::Ohm
-                .number(token)
-                .map_err(|e| ParseError::new(line, e))?,
-            (b'C', Some(token)) => Unit::Farad
-                .number(token)
-                .map_err(|e| ParseError::new(line, e))?,
-            (b'L', Some(token)) => Unit::Henry
-                .number(token)
-                .map_err(|e| ParseError::new(line, e))?,
-            _ => value(token, line)?,
+        let first = fields.next();
+        let second = fields.next();
+        if fields.next().is_some() {
+            return Err(error("unexpected trailing field"));
+        }
+        let unit = match kind {
+            b'R' => Some(Unit::Ohm),
+            b'C' => Some(Unit::Farad),
+            b'L' => Some(Unit::Henry),
+            _ => None,
+        };
+        let x = match (unit, first, second) {
+            (Some(u), Some(token), None) => {
+                u.number(token).map_err(|e| ParseError::new(line, e))?
+            }
+            (Some(u), Some(num), Some(unit_tok))
+                if parse_plain_number(num).is_some() && is_unit_token(unit_tok) =>
+            {
+                u.number_spaced(num, unit_tok)
+                    .map_err(|e| ParseError::new(line, e))?
+            }
+            (Some(_), Some(_), Some(_)) => return Err(error("unexpected trailing field")),
+            _ => value(first, line)?,
         };
         let element = match kind {
             b'R' => PassiveElement::resistor(ElectricalImpedance::from_base(x)),
@@ -89,9 +100,6 @@ fn parse(text: &str) -> Result<AcDeck, ParseError> {
         .map_err(|e| ParseError::new(line, e.to_string()))?;
         deck.branches
             .push((line, PassiveBranch::new(a, b, element)));
-        if fields.next().is_some() {
-            return Err(error("unexpected trailing field"));
-        }
     }
     if deck.branches.is_empty() {
         return Err(ParseError::new(1, "AC deck requires a passive branch"));

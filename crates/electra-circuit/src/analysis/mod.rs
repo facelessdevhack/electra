@@ -14,8 +14,10 @@ pub use stats::{
 };
 pub use sweep::{DcSample, DcSweep, LinearSweep, SourceValue, SweepError, SweepRange};
 pub use tran::{
-    CrossingEdge, CrossingSpec, MeasureDim, MeasureError, MeasureKind, MeasureValue, MeasuredValue,
-    TranError, TranMeasure, TranSample, TranSignal, TranSpec, TranStats, Transient,
+    CompareOp, CrossingEdge, CrossingSpec, MeasureDim, MeasureError, MeasureKind, MeasureValue,
+    MeasuredValue, RobustnessReport, SignalDim, StlError, StlExpr, StlFormula, StlPredicate,
+    StlTrace, StlValue, TimeInterval, TranError, TranMeasure, TranSample, TranSignal, TranSpec,
+    TranStats, Transient, stl,
 };
 
 pub(crate) mod mna;
